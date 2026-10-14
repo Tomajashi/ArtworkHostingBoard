@@ -1,0 +1,616 @@
+"""System endpoints: health, auth, stats, queue control, settings, models, rules."""
+
+from __future__ import annotations
+
+import datetime as dt
+import logging
+import re
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from sqlalchemy import delete, func, select, text, update
+from sqlalchemy.orm import Session
+
+from .. import overrides
+from ..db import engine, get_session
+from ..enums import JobStatus, JobType, TagCategory
+from ..ml.store import REGISTRY, delete_model, disk_usage, registry_summary
+from ..models import ArtistRule, Cluster, Detection, Image, Job, Stats, Tag
+from ..overrides import BOOL_KEYS, CHOICE_KEYS, DEFAULTS, NUMERIC_KEYS
+from ..pipeline import queue
+from ..search.query import RATING_LEVELS, SORTS
+from ..settings import settings
+from ..tasks.handlers import compute_stats, reset_models
+from ..tasks.worker import set_worker_paused, worker_paused
+from .deps import (
+    SESSION_COOKIE,
+    SESSION_MAX_AGE,
+    current_user,
+    make_token,
+    verify_password,
+)
+from .schemas import ArtistRuleInput, EnqueueInput, JobOut, LoginInput, SettingsPatch
+
+log = logging.getLogger(__name__)
+router = APIRouter(tags=["system"])
+Db = Annotated[Session, Depends(get_session)]
+
+VERSION = "0.1.0"
+
+
+# ---------------------------------------------------------------------------- health / auth
+
+
+@router.get("/healthz")
+def healthz() -> dict[str, str]:
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("select 1"))
+    except Exception as exc:  # pragma: no cover - depends on infra
+        raise HTTPException(status_code=503, detail=f"database unavailable: {exc}") from exc
+    return {"status": "ok", "database": "ok"}
+
+
+@router.get("/api/config")
+def public_config() -> dict[str, Any]:
+    """Everything the SPA needs before it can authenticate."""
+    return {
+        "version": VERSION,
+        "auth_mode": settings.auth_mode,
+        "safe_mode_default": settings.safe_mode_default,
+        "safe_rating_ceiling": settings.safe_rating_ceiling,
+        "page_size_default": settings.page_size_default,
+        "page_size_max": settings.page_size_max,
+        "tag_categories": [c.value for c in TagCategory],
+        "job_types": [j.value for j in JobType],
+        "sorts": sorted(SORTS),
+        "rating_levels": list(RATING_LEVELS),
+        "tagger_models": sorted(k for k, s in REGISTRY.items() if s.kind == "tagger"),
+    }
+
+
+@router.post("/api/login")
+def login(body: LoginInput, response: Response) -> dict[str, Any]:
+    if settings.auth_mode != "password":
+        raise HTTPException(
+            status_code=400,
+            detail=f"auth_mode is {settings.auth_mode}; the password login is disabled",
+        )
+    if not verify_password(body.password, settings.password_hash):
+        log.warning("failed login attempt")
+        raise HTTPException(status_code=401, detail="invalid password")
+    token = make_token("owner")
+    response.set_cookie(
+        SESSION_COOKIE,
+        token,
+        max_age=SESSION_MAX_AGE,
+        httponly=True,
+        samesite="lax",
+        secure=False,
+    )
+    return {"ok": True, "user": "owner"}
+
+
+@router.post("/api/logout")
+def logout(response: Response) -> dict[str, bool]:
+    response.delete_cookie(SESSION_COOKIE, httponly=True, samesite="lax")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------- stats / queue
+
+
+def _queue_counts(session: Session) -> dict[str, int]:
+    counts = {status.value: 0 for status in JobStatus}
+    for status, total in session.execute(
+        select(Job.status, func.count()).group_by(Job.status)
+    ).all():
+        key = status.value if hasattr(status, "value") else str(status)
+        counts[key] = int(total)
+    return counts
+
+
+def _by_type(session: Session, statuses: list[JobStatus]) -> list[dict[str, Any]]:
+    rows = session.execute(
+        select(Job.type, func.count())
+        .where(Job.status.in_(statuses))
+        .group_by(Job.type)
+        .order_by(func.count().desc())
+    ).all()
+    out = []
+    for job_type, total in rows:
+        key = job_type.value if hasattr(job_type, "value") else str(job_type)
+        out.append({"type": key, "count": int(total)})
+    return out
+
+
+@router.get("/api/stats")
+def stats_snapshot(session: Db, refresh: bool = False) -> dict[str, Any]:
+    row = session.get(Stats, 1)
+    data = row.data if (row and row.data) else None
+    if data is None or refresh:
+        data = compute_stats(session)
+        if row is None:
+            row = Stats(id=1, data=data)
+            session.add(row)
+        else:
+            row.data = data
+        session.commit()
+    data["queue"] = _queue_counts(session)
+    data["by_stage"] = _by_type(session, [JobStatus.pending, JobStatus.running])
+    data["worker_paused"] = worker_paused(session)
+    return data
+
+
+@router.get("/api/queue")
+def list_queue(
+    session: Db,
+    status: str | None = Query(None),
+    type: str | None = Query(None, alias="type"),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+) -> dict[str, Any]:
+    stmt = select(Job)
+    if status:
+        try:
+            stmt = stmt.where(Job.status == JobStatus(status))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if type:
+        try:
+            stmt = stmt.where(Job.type == JobType(type))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    total = int(session.execute(select(func.count()).select_from(stmt.subquery())).scalar() or 0)
+    rows = (
+        session.execute(
+            stmt.order_by(Job.priority.desc(), Job.created_at.asc()).limit(limit).offset(offset)
+        )
+        .scalars()
+        .all()
+    )
+    return {
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "paused": worker_paused(session),
+        "counts": _queue_counts(session),
+        "items": [JobOut.model_validate(job) for job in rows],
+    }
+
+
+@router.get("/api/queue/running")
+def running_jobs(session: Db) -> list[JobOut]:
+    rows = (
+        session.execute(
+            select(Job).where(Job.status == JobStatus.running).order_by(Job.started_at.desc())
+        )
+        .scalars()
+        .all()
+    )
+    return [JobOut.model_validate(job) for job in rows]
+
+
+def _set_paused(session: Session, value: bool) -> dict[str, Any]:
+    set_worker_paused(session, value)
+    return {"paused": value, "worker_paused": worker_paused(session)}
+
+
+@router.post("/api/queue/pause")
+def pause_queue(session: Db) -> dict[str, Any]:
+    """Stop claiming new work and park every queued job (spec section 8)."""
+    parked = queue.pause_all(session)
+    session.commit()
+    result = _set_paused(session, True)
+    result["parked"] = parked
+    return result
+
+
+@router.post("/api/queue/resume")
+def resume_queue(session: Db) -> dict[str, Any]:
+    restored = queue.resume_all(session)
+    session.commit()
+    result = _set_paused(session, False)
+    result["resumed"] = restored
+    return result
+
+
+@router.post("/api/queue/cancel")
+def cancel_queue(session: Db) -> dict[str, Any]:
+    cancelled = queue.cancel_all(session)
+    session.commit()
+    return {"cancelled": cancelled}
+
+
+@router.post("/api/queue/retry-failed")
+def retry_failed(session: Db) -> dict[str, int]:
+    now = dt.datetime.now(dt.UTC)
+    result = session.execute(
+        update(Job)
+        .where(Job.status == JobStatus.failed)
+        .values(status=JobStatus.pending, attempts=0, error=None, run_after=now)
+    )
+    session.commit()
+    return {"retried": int(result.rowcount or 0)}
+
+
+@router.delete("/api/queue/failed")
+def clear_failed(session: Db) -> dict[str, int]:
+    result = session.execute(delete(Job).where(Job.status == JobStatus.failed))
+    session.commit()
+    return {"deleted": int(result.rowcount or 0)}
+
+
+@router.get("/api/jobs/{job_id}", response_model=JobOut)
+def get_job(session: Db, job_id: int) -> Job:
+    job = session.get(Job, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="job not found")
+    return job
+
+
+@router.post("/api/jobs/{job_id}/cancel", response_model=JobOut)
+def cancel_job(session: Db, job_id: int) -> Job:
+    job = session.get(Job, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="job not found")
+    if job.status not in (JobStatus.pending, JobStatus.running):
+        raise HTTPException(status_code=409, detail=f"job is {job.status.value}")
+    job.status = JobStatus.cancelled
+    job.finished_at = dt.datetime.now(dt.UTC)
+    session.commit()
+    return job
+
+
+@router.post("/api/jobs/{job_id}/retry", response_model=JobOut)
+def retry_job(session: Db, job_id: int) -> Job:
+    job = session.get(Job, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="job not found")
+    if job.status not in (JobStatus.failed, JobStatus.cancelled):
+        raise HTTPException(status_code=409, detail=f"job is {job.status.value}")
+    job.status = JobStatus.pending
+    job.attempts = 0
+    job.error = None
+    job.run_after = dt.datetime.now(dt.UTC)
+    session.commit()
+    return job
+
+
+@router.delete("/api/jobs/{job_id}")
+def delete_job(session: Db, job_id: int) -> dict[str, Any]:
+    job = session.get(Job, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="job not found")
+    if job.status in (JobStatus.pending, JobStatus.running):
+        raise HTTPException(status_code=409, detail="cancel the job before deleting it")
+    session.delete(job)
+    session.commit()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------- enqueue
+
+
+def _enqueue(
+    session: Session,
+    job_type: JobType,
+    payload: dict[str, Any],
+    *,
+    priority: int = 50,
+    dedupe_key: str | None = None,
+) -> dict[str, Any]:
+    job = queue.enqueue(session, job_type, payload, priority=priority, dedupe_key=dedupe_key)
+    session.commit()
+    if job is None:
+        return {"queued": False, "reason": "an identical job is already waiting"}
+    return {"queued": True, "job": JobOut.model_validate(job)}
+
+
+@router.post("/api/enqueue")
+def enqueue_generic(session: Db, body: EnqueueInput) -> dict[str, Any]:
+    try:
+        job_type = JobType(body.type)
+    except ValueError as exc:
+        choices = ", ".join(j.value for j in JobType)
+        raise HTTPException(status_code=422, detail=f"unknown job type; use: {choices}") from exc
+    return _enqueue(session, job_type, body.payload, priority=body.priority)
+
+
+@router.post("/api/scan")
+def scan_now(
+    session: Db,
+    backfill: bool = Query(True),
+    rescan: bool = Query(False, description="re-hash files whose mtime changed"),
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"backfill": backfill}
+    if rescan:
+        return _enqueue(session, JobType.rescan, payload, priority=90, dedupe_key="rescan")
+    return _enqueue(session, JobType.scan, payload, priority=90, dedupe_key="scan")
+
+
+@router.post("/api/backfill")
+def backfill(
+    session: Db,
+    stages: str = Query("tag,detect,embed"),
+    limit: int | None = Query(None, ge=1),
+) -> dict[str, Any]:
+    wanted = tuple(s.strip() for s in stages.split(",") if s.strip())
+    valid = {s.value for s in (JobType.tag, JobType.detect, JobType.embed)}
+    bad = [s for s in wanted if s not in valid]
+    if bad:
+        raise HTTPException(status_code=422, detail=f"unknown stage(s): {', '.join(bad)}")
+    return _enqueue(
+        session,
+        JobType.backfill,
+        {"stages": list(wanted), "limit": limit},
+        priority=60,
+        dedupe_key="backfill",
+    )
+
+
+@router.post("/api/export")
+def export_now(
+    session: Db,
+    sidecar_dir: str | None = Query(None),
+    webp: bool = Query(False),
+    limit: int | None = Query(None, ge=1),
+) -> dict[str, Any]:
+    if not settings.export_path and not sidecar_dir:
+        raise HTTPException(status_code=409, detail="EXPORT_PATH is not configured")
+    return _enqueue(
+        session,
+        JobType.export,
+        {"sidecar_dir": sidecar_dir, "webp": webp, "limit": limit},
+        priority=40,
+        dedupe_key="export",
+    )
+
+
+@router.post("/api/dedup")
+def dedup_now(session: Db) -> dict[str, Any]:
+    return _enqueue(session, JobType.dedup, {}, priority=30, dedupe_key="dedup")
+
+
+@router.post("/api/cluster")
+def cluster_now(session: Db, limit: int | None = Query(None, ge=1)) -> dict[str, Any]:
+    return _enqueue(session, JobType.cluster, {"limit": limit}, priority=70, dedupe_key="cluster")
+
+
+# ---------------------------------------------------------------------------- settings
+
+
+def _settings_schema() -> list[dict[str, Any]]:
+    """Describes each tunable so the UI can render the right input."""
+    fields: list[dict[str, Any]] = []
+    for key, (_kind, low, high) in NUMERIC_KEYS.items():
+        kind = "int" if _kind == "int" else "float"
+        fields.append(
+            {
+                "key": key,
+                "kind": kind,
+                "min": low,
+                "max": high,
+                "default": DEFAULTS.get(key),
+            }
+        )
+    for key, choices in CHOICE_KEYS.items():
+        fields.append(
+            {
+                "key": key,
+                "kind": "choice",
+                "choices": list(choices),
+                "default": DEFAULTS.get(key),
+            }
+        )
+    for key in BOOL_KEYS:
+        fields.append({"key": key, "kind": "bool", "default": DEFAULTS.get(key)})
+    fields.sort(key=lambda f: f["key"])
+    return fields
+
+
+@router.get("/api/settings")
+def get_settings_page(session: Db) -> dict[str, Any]:
+    stored = overrides.load_overrides(session)
+    live = overrides.current_values()
+    return {
+        "values": live,
+        "overrides": stored,
+        "defaults": dict(DEFAULTS),
+        "schema": _settings_schema(),
+    }
+
+
+@router.put("/api/settings")
+def patch_settings(session: Db, body: SettingsPatch) -> dict[str, Any]:
+    if not body.values:
+        raise HTTPException(status_code=422, detail="no values supplied")
+    applied, rejected = overrides.set_overrides(session, body.values)
+    if any(key in overrides.MODEL_KEYS for key in applied):
+        reset_models()
+    return {"applied": applied, "rejected": rejected}
+
+
+@router.delete("/api/settings/{key}")
+def reset_setting(session: Db, key: str) -> dict[str, Any]:
+    if key not in overrides.RUNTIME_KEYS:
+        raise HTTPException(status_code=404, detail="unknown setting")
+    removed = overrides.clear_override(session, key)
+    overrides.apply_overrides(session)
+    if key in overrides.MODEL_KEYS:
+        reset_models()
+    return {"ok": removed}
+
+
+# ---------------------------------------------------------------------------- models
+
+
+@router.get("/api/models")
+def list_models() -> dict[str, Any]:
+    return {
+        "models": registry_summary(),
+        "disk_bytes": disk_usage(),
+        "models_path": str(settings.models_path),
+        "allow_download": settings.allow_model_download,
+        "use_gpu": settings.use_gpu,
+        "providers": list(settings.onnx_providers),
+        "selected": {key: getattr(settings, key) for key in overrides.MODEL_KEYS},
+        "keys": {
+            kind: sorted(k for k, s in REGISTRY.items() if s.kind == kind)
+            for kind in ("tagger", "detector", "embed")
+        },
+    }
+
+
+@router.delete("/api/models/{key}")
+def remove_model(key: str) -> dict[str, Any]:
+    if not delete_model(key):
+        raise HTTPException(status_code=404, detail="model directory not found")
+    reset_models()
+    return {"ok": True}
+
+
+@router.post("/api/models/reset")
+def reload_models() -> dict[str, bool]:
+    """Drop cached ONNX sessions so the next job picks up new model settings."""
+    reset_models()
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------- artist rules
+
+
+@router.get("/api/rules")
+def list_rules(session: Db) -> list[dict[str, Any]]:
+    rows = (
+        session.execute(
+            select(ArtistRule).order_by(ArtistRule.priority.asc(), ArtistRule.name.asc())
+        )
+        .scalars()
+        .all()
+    )
+    return [_rule_out(rule) for rule in rows]
+
+
+def _rule_out(rule: ArtistRule) -> dict[str, Any]:
+    return {
+        "id": rule.id,
+        "name": rule.name,
+        "kind": rule.kind,
+        "pattern": rule.pattern,
+        "group": rule.group,
+        "enabled": rule.enabled,
+        "priority": rule.priority,
+    }
+
+
+@router.post("/api/rules")
+def create_rule(session: Db, body: ArtistRuleInput) -> dict[str, Any]:
+    try:
+        re.compile(body.pattern)
+    except re.error as exc:
+        raise HTTPException(status_code=422, detail=f"invalid regex: {exc}") from exc
+    rule = ArtistRule(
+        name=body.name,
+        kind=body.kind,
+        pattern=body.pattern,
+        group=body.group,
+        enabled=body.enabled,
+        priority=body.priority,
+    )
+    session.add(rule)
+    session.commit()
+    return _rule_out(rule)
+
+
+@router.put("/api/rules/{rule_id}")
+def update_rule(session: Db, rule_id: int, body: ArtistRuleInput) -> dict[str, Any]:
+    rule = session.get(ArtistRule, rule_id)
+    if rule is None:
+        raise HTTPException(status_code=404, detail="rule not found")
+    try:
+        re.compile(body.pattern)
+    except re.error as exc:
+        raise HTTPException(status_code=422, detail=f"invalid regex: {exc}") from exc
+    rule.name = body.name
+    rule.kind = body.kind
+    rule.pattern = body.pattern
+    rule.group = body.group
+    rule.enabled = body.enabled
+    rule.priority = body.priority
+    session.commit()
+    return _rule_out(rule)
+
+
+@router.delete("/api/rules/{rule_id}")
+def delete_rule(session: Db, rule_id: int) -> dict[str, bool]:
+    rule = session.get(ArtistRule, rule_id)
+    if rule is None:
+        raise HTTPException(status_code=404, detail="rule not found")
+    session.delete(rule)
+    session.commit()
+    return {"ok": True}
+
+
+@router.post("/api/rules/apply")
+def apply_rule(session: Db, limit: int | None = Query(None, ge=1)) -> dict[str, Any]:
+    return _enqueue(
+        session,
+        JobType.artist_import,
+        {"limit": limit},
+        priority=45,
+        dedupe_key="artist_import",
+    )
+
+
+@router.post("/api/rules/bulk-assign")
+def bulk_assign(
+    session: Db,
+    folder: str = Query(..., min_length=1),
+    artist: str = Query(..., min_length=1),
+    limit: int | None = Query(None, ge=1),
+) -> dict[str, Any]:
+    from ..pipeline.artist_rules import bulk_assign_folder
+
+    try:
+        tagged = bulk_assign_folder(session, folder, artist, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"images": tagged, "artist": artist, "folder": folder}
+
+
+# --------------------------------------------------------------------- system info
+
+
+@router.get("/api/system/info")
+def system_info(session: Db, user: Annotated[Any, Depends(current_user)]) -> dict[str, Any]:
+    return {
+        "version": VERSION,
+        "user": user.name,
+        "authenticated": user.authenticated,
+        "auth_mode": settings.auth_mode,
+        "paths": {
+            "library": str(settings.library_path),
+            "data": str(settings.data_path),
+            "models": str(settings.models_path),
+            "export": str(settings.export_path) if settings.export_path else None,
+            "thumbs": str(settings.thumb_dir),
+        },
+        "database": engine.dialect.name,
+        "gpu": settings.use_gpu,
+        "providers": list(settings.onnx_providers),
+        "models": {key: getattr(settings, key) for key in overrides.MODEL_KEYS},
+        "worker": {
+            "paused": worker_paused(session),
+            "concurrency": settings.worker_concurrency,
+            "throttle_ms": settings.worker_throttle_ms,
+            "scan_interval_minutes": settings.scan_interval_minutes,
+        },
+        "counts": {
+            "images": int(session.execute(select(func.count(Image.id))).scalar() or 0),
+            "tags": int(session.execute(select(func.count(Tag.id))).scalar() or 0),
+            "detections": int(session.execute(select(func.count(Detection.id))).scalar() or 0),
+            "clusters": int(session.execute(select(func.count(Cluster.id))).scalar() or 0),
+        },
+        "queue": _queue_counts(session),
+    }

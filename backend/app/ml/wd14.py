@@ -1,0 +1,168 @@
+"""WD14-style tagger (SmilingWolf ONNX models).
+
+Preprocessing follows SmilingWolf's reference ONNX space: square-resize to the model's
+input size, float32 NHWC in **BGR** channel order with values 0-255 (the models were
+exported from Keras pipelines that consumed cv2's BGR arrays). The graph already ends in
+sigmoid, so the raw output can be thresholded directly.
+"""
+
+from __future__ import annotations
+
+import csv
+import logging
+from dataclasses import dataclass, field
+from functools import lru_cache
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+from app.enums import TagCategory
+from app.ml.store import input_name, model_file, onnx_session
+from app.settings import settings
+
+log = logging.getLogger(__name__)
+
+CATEGORY_GENERAL = 0
+CATEGORY_CHARACTER = 4
+CATEGORY_RATING = 9
+
+
+@dataclass
+class TagPrediction:
+    general: dict[str, float] = field(default_factory=dict)
+    characters: dict[str, float] = field(default_factory=dict)
+    rating: dict[str, float] = field(default_factory=dict)
+    model: str = ""
+
+    def top(self, n: int = 20) -> list[tuple[str, float]]:
+        merged = [(t, s) for t, s in self.general.items()]
+        merged.sort(key=lambda x: x[1], reverse=True)
+        return merged[:n]
+
+
+@dataclass
+class TagVocabulary:
+    names: list[str]
+    categories: list[int]
+    # index -> name, split by category, in model output order
+    general_idx: list[int]
+    character_idx: list[int]
+    rating_idx: list[int]
+
+
+@lru_cache(maxsize=4)
+def load_vocabulary(key: str) -> TagVocabulary:
+    path = model_file(key, "selected_tags.csv")
+    names: list[str] = []
+    cats: list[int] = []
+    with path.open(newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            names.append(row["name"])
+            cats.append(int(row["category"]))
+    return TagVocabulary(
+        names=names,
+        categories=cats,
+        general_idx=[i for i, c in enumerate(cats) if c == CATEGORY_GENERAL],
+        character_idx=[i for i, c in enumerate(cats) if c == CATEGORY_CHARACTER],
+        rating_idx=[i for i, c in enumerate(cats) if c == CATEGORY_RATING],
+    )
+
+
+class Wd14Tagger:
+    """One ONNX session shared by all workers in the process."""
+
+    def __init__(self, key: str | None = None) -> None:
+        self.key = key or settings.tagger_model
+        self._session = None
+        self._vocab: TagVocabulary | None = None
+        self._size: int | None = None
+        self._input: str | None = None
+
+    # -- setup ---------------------------------------------------------------
+    def load(self) -> None:
+        if self._session is not None:
+            return
+        onnx_path = model_file(self.key, "model.onnx")
+        self._session = onnx_session(onnx_path)
+        self._vocab = load_vocabulary(self.key)
+        self._input = input_name(self._session)
+        self._size = self._resolve_size()
+        log.info(
+            "Tagger %s ready: input=%s size=%d tags=%d (general=%d character=%d rating=%d)",
+            self.key,
+            self._input,
+            self._size,
+            len(self._vocab.names),
+            len(self._vocab.general_idx),
+            len(self._vocab.character_idx),
+            len(self._vocab.rating_idx),
+        )
+
+    def _resolve_size(self) -> int:
+        shape = self._session.get_inputs()[0].shape  # type: ignore[union-attr]
+        for dim in shape[1:3]:
+            if isinstance(dim, int) and dim > 0:
+                return dim
+        return 448
+
+    # -- inference -----------------------------------------------------------
+    def preprocess(self, image: Image.Image) -> np.ndarray:
+        size = self._size or 448
+        rgb = image.convert("RGB").resize((size, size), Image.Resampling.BILINEAR)
+        arr = np.asarray(rgb, dtype=np.float32)[..., ::-1]  # RGB -> BGR, keeps 0-255
+        return arr
+
+    def run(self, images: list[Image.Image]) -> list[TagPrediction]:
+        if not images:
+            return []
+        self.load()
+        batch = np.stack([self.preprocess(img) for img in images]).astype(np.float32)
+        outputs: list[Any] = self._session.run(None, {self._input: batch})  # type: ignore[union-attr]
+        scores = outputs[0]
+        if scores.ndim == 1:
+            scores = scores.reshape(1, -1)
+
+        vocab = self._vocab
+        assert vocab is not None
+        results: list[TagPrediction] = []
+        # Keep everything above a low floor: thresholds are applied when image_tags are
+        # materialised, so retuning a threshold never needs re-inference.
+        floor = 0.05
+        for row in scores:
+            pred = TagPrediction(model=self.key)
+            for i in vocab.general_idx:
+                v = float(row[i])
+                if v >= floor:
+                    pred.general[vocab.names[i]] = v
+            for i in vocab.character_idx:
+                v = float(row[i])
+                if v >= floor:
+                    pred.characters[vocab.names[i]] = v
+            for i in vocab.rating_idx:
+                pred.rating[vocab.names[i]] = float(row[i])
+            results.append(pred)
+        return results
+
+    # -- helpers -------------------------------------------------------------
+    def category_of(self, name: str) -> TagCategory:
+        vocab = self._vocab or load_vocabulary(self.key)
+        try:
+            idx = vocab.names.index(name)
+        except ValueError:
+            return TagCategory.general
+        if vocab.categories[idx] == CATEGORY_CHARACTER:
+            return TagCategory.character
+        if vocab.categories[idx] == CATEGORY_RATING:
+            return TagCategory.meta
+        return TagCategory.general
+
+
+def rating_from_scores(scores: dict[str, float]) -> tuple[float, float, float, float]:
+    """Map WD14 rating scores to (general, sensitive, questionable, explicit)."""
+    return (
+        float(scores.get("general", 0.0)),
+        float(scores.get("sensitive", 0.0)),
+        float(scores.get("questionable", 0.0)),
+        float(scores.get("explicit", 0.0)),
+    )

@@ -1,0 +1,192 @@
+"""Runtime-tunable settings.
+
+Env/config-file values are the defaults; anything saved on the settings page lands in
+``settings_kv`` and is re-applied to the in-process ``settings`` object. The API applies
+overrides on each request that reads them, and the worker re-applies them before every job,
+so retuning thresholds never needs a restart.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from .models import SettingKV
+from .settings import settings
+
+log = logging.getLogger(__name__)
+
+# key -> (kind, minimum, maximum). ``None`` bounds mean "unbounded".
+NUMERIC_KEYS: dict[str, tuple[str, float | None, float | None]] = {
+    "general_threshold": ("float", 0.0, 1.0),
+    "character_threshold": ("float", 0.0, 1.0),
+    "score_store_limit": ("int", 10, 5000),
+    "detector_score_threshold": ("float", 0.0, 1.0),
+    "detector_max_crops": ("int", 1, 100),
+    "min_crop_pixels": ("int", 8, 1024),
+    "embed_batch_size": ("int", 1, 256),
+    "cluster_min_size": ("int", 1, 50),
+    "inbox_min_size": ("int", 1, 50),
+    "cluster_batch": ("int", 100, 20000),
+    "cluster_cosine_eps": ("float", 0.01, 2.0),
+    "cluster_name_majority": ("float", 0.0, 1.0),
+    "assign_confirm_diff": ("float", 0.0, 2.0),
+    "assign_suggest_diff": ("float", 0.0, 2.0),
+    "assign_confirm_sim": ("float", 0.0, 1.0),
+    "assign_suggest_sim": ("float", 0.0, 1.0),
+    "knn_k": ("int", 1, 100),
+    "weak_label_min_sim": ("float", 0.0, 1.0),
+    "auto_accept_confidence": ("float", 0.0, 1.0),
+    "worker_throttle_ms": ("int", 0, 60000),
+    "scan_interval_minutes": ("int", 0, 24 * 60),
+    "batch_images": ("int", 1, 128),
+    "thumb_size": ("int", 64, 1024),
+    "preview_size": ("int", 256, 4096),
+    "page_size_default": ("int", 1, 500),
+    "page_size_max": ("int", 1, 1000),
+}
+
+# key -> allowed values (validated case-insensitively, stored as written).
+CHOICE_KEYS: dict[str, tuple[str, ...]] = {
+    "cluster_method": ("optics", "dbscan", "cosine"),
+    "safe_rating_ceiling": ("general", "sensitive", "questionable", "explicit"),
+    "detector_backend": ("auto", "imgutils", "onnx", "whole_image"),
+    "embed_backend": ("auto", "imgutils", "onnx", "fallback"),
+    "tagger_model": ("wd-eva02-large-tagger-v3", "wd-swinv2-tagger-v3", "wd-v1-4-moat-tagger-v2"),
+}
+
+BOOL_KEYS: tuple[str, ...] = ("safe_mode_default", "use_gpu")
+
+# Free-text model keys: changing any of these means the loaded ONNX sessions are stale.
+MODEL_KEYS: tuple[str, ...] = ("tagger_model", "detector_model", "embed_model")
+
+RUNTIME_KEYS: tuple[str, ...] = tuple(
+    dict.fromkeys(tuple(NUMERIC_KEYS) + tuple(CHOICE_KEYS) + BOOL_KEYS + MODEL_KEYS)
+)
+
+# Env/config defaults, captured before any DB override is applied, so the settings
+# page can show "default vs current".
+DEFAULTS: dict[str, Any] = {key: getattr(settings, key) for key in RUNTIME_KEYS}
+
+
+def coerce(key: str, raw: Any) -> Any:
+    """Convert a request/DB value into the type the settings field expects.
+
+    Raises ValueError when the value is out of range or not an allowed choice.
+    """
+    if key in BOOL_KEYS:
+        if isinstance(raw, bool):
+            return raw
+        text = str(raw).strip().lower()
+        if text in {"1", "true", "yes", "on"}:
+            return True
+        if text in {"0", "false", "no", "off"}:
+            return False
+        raise ValueError(f"{key} must be a boolean")
+    if key in CHOICE_KEYS:
+        text = str(raw).strip()
+        allowed = CHOICE_KEYS[key]
+        for option in allowed:
+            if text.lower() == option.lower():
+                return option
+        raise ValueError(f"{key} must be one of {', '.join(allowed)}")
+    if key in MODEL_KEYS:
+        text = str(raw).strip()
+        if not text or len(text) > 128:
+            raise ValueError(f"{key} must be a non-empty model key")
+        return text
+    if key not in NUMERIC_KEYS:
+        raise ValueError(f"{key} is not a runtime-tunable setting")
+    kind, low, high = NUMERIC_KEYS[key]
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{key} must be a number") from exc
+    if kind == "int":
+        value = int(round(value))
+    if low is not None and value < low:
+        raise ValueError(f"{key} must be >= {low}")
+    if high is not None and value > high:
+        raise ValueError(f"{key} must be <= {high}")
+    return value
+
+
+def load_overrides(session: Session) -> dict[str, Any]:
+    """Read settings_kv and return the valid, coerced subset of overrides."""
+    out: dict[str, Any] = {}
+    for key, value in session.execute(
+        select(SettingKV.key, SettingKV.value).where(SettingKV.key.in_(RUNTIME_KEYS))
+    ).all():
+        try:
+            out[key] = coerce(key, value)
+        except ValueError as exc:
+            log.warning("ignoring stored setting override: %s", exc)
+    return out
+
+
+def apply_overrides(session: Session) -> dict[str, Any]:
+    """Push DB overrides onto the live settings object. Returns what was applied."""
+    applied = load_overrides(session)
+    for key, value in applied.items():
+        setattr(settings, key, value)
+    return applied
+
+
+def set_overrides(
+    session: Session, values: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Persist validated overrides. Returns (applied, rejected)."""
+    applied: dict[str, Any] = {}
+    rejected: dict[str, str] = {}
+    for key, raw in values.items():
+        try:
+            value = coerce(key, raw)
+        except ValueError as exc:
+            rejected[key] = str(exc)
+            continue
+        rendered = json.dumps(value) if isinstance(value, bool) else str(value)
+        row = session.get(SettingKV, key)
+        if row is None:
+            session.add(SettingKV(key=key, value=rendered))
+        else:
+            row.value = rendered
+        setattr(settings, key, value)
+        applied[key] = value
+    session.commit()
+    return applied, rejected
+
+
+def clear_override(session: Session, key: str) -> bool:
+    """Delete one override; the env default becomes live again after reload."""
+    from .models import SettingKV
+
+    row = session.get(SettingKV, key)
+    if row is None:
+        return False
+    session.delete(row)
+    session.commit()
+    return True
+
+
+def current_values() -> dict[str, Any]:
+    """The live value of every runtime-tunable key (env default + applied overrides)."""
+    return {key: getattr(settings, key) for key in RUNTIME_KEYS}
+
+
+__all__ = [
+    "BOOL_KEYS",
+    "CHOICE_KEYS",
+    "MODEL_KEYS",
+    "NUMERIC_KEYS",
+    "RUNTIME_KEYS",
+    "apply_overrides",
+    "clear_override",
+    "coerce",
+    "current_values",
+    "load_overrides",
+    "set_overrides",
+]

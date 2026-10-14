@@ -1,0 +1,62 @@
+[project]
+name = "artwork-board"
+version = "0.1.0"
+description = "Self-hosted anime artwork library with automatic character recognition"
+requires-python = ">=3.12,<3.14"
+
+dependencies = [
+    "fastapi==0.118.0",
+    "uvicorn[standard]==0.32.1",
+    "sqlalchemy==2.0.36",
+    "alembic==1.14.0",
+    "psycopg[binary,pool]==3.2.3",
+    "pgvector==0.3.6",
+    "pydantic==2.10.3",
+    "pydantic-settings==2.6.1",
+    "python-multipart==0.0.12",
+    "onnxruntime==1.20.1",
+    "numpy==2.1.3",
+    "pillow==11.0.0",
+    "pillow-heif==0.20.0",
+    "imagehash==4.3.1",
+    "scikit-learn==1.5.2",
+    "scipy==1.14.1",
+    "httpx==0.28.1",
+    "tqdm==4.67.1",
+    "typer==0.15.1",
+    "jinja2==3.1.4",
+]
+
+[project.optional-dependencies]
+# libvips is a system dependency; only useful inside the container image.
+vips = ["pyvips==2.2.3"]
+gpu = ["onnxruntime-gpu==1.20.1"]
+dev = [
+    "pytest==8.3.4",
+    "pytest-asyncio==0.24.0",
+    "ruff==0.8.3",
+    "httpx==0.28.1",
+]
+
+[project.scripts]
+board = "app.cli:app"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["B008", "SIM108"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["app*"]

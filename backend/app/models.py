@@ -1,0 +1,452 @@
+"""SQLAlchemy models for the whole schema (see docs/ARCHITECTURE.md)."""
+
+from __future__ import annotations
+
+import datetime as dt
+from typing import Any
+
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from .db import Base
+from .enums import (
+    ClusterState,
+    DetectionStatus,
+    JobStatus,
+    JobType,
+    PathFlag,
+    TagCategory,
+    TagSource,
+    TagStatus,
+    pg_enum,
+)
+
+EMBED_DIM = 768  # CCIP ViT-B/16 output size
+
+# JSONB on Postgres; the generic JSON type on SQLite so dict/list values are
+# serialised instead of rejected by the driver.
+JsonType = JSONB().with_variant(JSON(), "sqlite")
+
+# BIGSERIAL on Postgres; plain rowid INTEGER on SQLite (BIGINT PKs do not autoincrement)
+BigIntPK = BigInteger().with_variant(Integer, "sqlite")
+
+
+def utcnow() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
+class Image(Base):
+    """A unique piece of artwork, identified by content hash (never by path)."""
+
+    __tablename__ = "images"
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True)
+    sha256: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    phash: Mapped[str | None] = mapped_column(String(16), index=True)
+    phash_int: Mapped[int | None] = mapped_column(BigInteger, index=True)
+    width: Mapped[int] = mapped_column(Integer)
+    height: Mapped[int] = mapped_column(Integer)
+    format: Mapped[str] = mapped_column(String(16))
+    has_alpha: Mapped[bool] = mapped_column(Boolean, default=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
+    duration_ms: Mapped[int | None] = mapped_column(Integer)  # animated sources
+
+    # WD14 rating scores, kept denormalised for fast rating filtering
+    rating_general: Mapped[float] = mapped_column(Float, default=0.0)
+    rating_sensitive: Mapped[float] = mapped_column(Float, default=0.0)
+    rating_questionable: Mapped[float] = mapped_column(Float, default=0.0)
+    rating_explicit: Mapped[float] = mapped_column(Float, default=0.0)
+    # argmax of the four scores, materialised so `rating:` filters and safe mode are cheap
+    rating: Mapped[str] = mapped_column(String(16), default="general", index=True)
+
+    # pipeline bookkeeping: which model produced each stage, so upgrades can re-run just a stage
+    tag_model: Mapped[str | None] = mapped_column(String(64))
+    detect_model: Mapped[str | None] = mapped_column(String(64))
+    embed_model: Mapped[str | None] = mapped_column(String(64))
+    tagged_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    detected_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+
+    person_count: Mapped[int] = mapped_column(Integer, default=0)
+    has_embedding: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    dup_group: Mapped[str | None] = mapped_column(String(32), index=True)  # near-duplicate grouping
+    favorite: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+
+    added_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    paths: Mapped[list[ImagePath]] = relationship(
+        back_populates="image", cascade="all, delete-orphan"
+    )
+    tags: Mapped[list[ImageTag]] = relationship(
+        back_populates="image", cascade="all, delete-orphan"
+    )
+    detections: Mapped[list[Detection]] = relationship(
+        back_populates="image", cascade="all, delete-orphan"
+    )
+
+    @property
+    def best_path(self) -> str:
+        for p in self.paths:
+            if p.flag == PathFlag.ok:
+                return p.path
+        return self.paths[0].path if self.paths else ""
+
+
+class ImagePath(Base):
+    """Where an image currently lives. One image can appear at several paths."""
+
+    __tablename__ = "image_paths"
+    __table_args__ = (UniqueConstraint("path", name="uq_image_paths_path"),)
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True)
+    image_id: Mapped[int] = mapped_column(ForeignKey("images.id", ondelete="CASCADE"), index=True)
+    path: Mapped[str] = mapped_column(String(1024))
+    mtime: Mapped[float] = mapped_column(Float, default=0.0)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
+    flag: Mapped[PathFlag] = mapped_column(
+        pg_enum(PathFlag, "path_flag"), default=PathFlag.ok, index=True
+    )
+    error: Mapped[str | None] = mapped_column(Text)
+    first_seen_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    last_seen_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    image: Mapped[Image] = relationship(back_populates="paths")
+
+
+class ImageScore(Base):
+    """Raw WD14 output. Thresholds are applied at read time, so they can be retuned."""
+
+    __tablename__ = "image_scores"
+
+    image_id: Mapped[int] = mapped_column(
+        ForeignKey("images.id", ondelete="CASCADE"), primary_key=True
+    )
+    model: Mapped[str] = mapped_column(String(64))
+    general: Mapped[dict[str, float]] = mapped_column(JsonType, default=dict)
+    character: Mapped[dict[str, float]] = mapped_column(JsonType, default=dict)
+    rating: Mapped[dict[str, float]] = mapped_column(JsonType, default=dict)
+
+
+class Tag(Base):
+    __tablename__ = "tags"
+    __table_args__ = (UniqueConstraint("name", "category", name="uq_tags_name_category"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(256), index=True)
+    category: Mapped[TagCategory] = mapped_column(
+        pg_enum(TagCategory, "tag_category"), default=TagCategory.general, index=True
+    )
+    display_name: Mapped[str | None] = mapped_column(String(256))
+    series_tag_id: Mapped[int | None] = mapped_column(ForeignKey("tags.id", ondelete="SET NULL"))
+    merged_into_id: Mapped[int | None] = mapped_column(ForeignKey("tags.id", ondelete="SET NULL"))
+    description: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    aliases: Mapped[list[TagAlias]] = relationship(
+        back_populates="tag", cascade="all, delete-orphan"
+    )
+    count: Mapped[TagCount | None] = relationship(back_populates="tag", uselist=False)
+
+    @property
+    def pretty(self) -> str:
+        return self.display_name or self.name.replace("_", " ")
+
+
+class TagAlias(Base):
+    __tablename__ = "tag_aliases"
+    __table_args__ = (UniqueConstraint("alias", name="uq_tag_aliases_alias"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tag_id: Mapped[int] = mapped_column(ForeignKey("tags.id", ondelete="CASCADE"), index=True)
+    alias: Mapped[str] = mapped_column(String(256))
+    tag: Mapped[Tag] = relationship(back_populates="aliases")
+
+
+class TagImplication(Base):
+    """character -> series, general -> general (kept for future use)."""
+
+    __tablename__ = "tag_implications"
+    __table_args__ = (UniqueConstraint("tag_id", "implied_tag_id", name="uq_tag_implications"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tag_id: Mapped[int] = mapped_column(ForeignKey("tags.id", ondelete="CASCADE"), index=True)
+    implied_tag_id: Mapped[int] = mapped_column(
+        ForeignKey("tags.id", ondelete="CASCADE"), index=True
+    )
+
+
+class TagCount(Base):
+    """Denormalised counts so autocomplete and query chips stay fast at 500k images."""
+
+    __tablename__ = "tag_counts"
+
+    tag_id: Mapped[int] = mapped_column(ForeignKey("tags.id", ondelete="CASCADE"), primary_key=True)
+    total: Mapped[int] = mapped_column(Integer, default=0)
+    confirmed: Mapped[int] = mapped_column(Integer, default=0)
+    suggested: Mapped[int] = mapped_column(Integer, default=0)
+    tag: Mapped[Tag] = relationship(back_populates="count")
+
+
+class ImageTag(Base):
+    __tablename__ = "image_tags"
+    __table_args__ = (
+        UniqueConstraint("image_id", "tag_id", name="uq_image_tags_image_tag"),
+        Index("ix_image_tags_tag_status_image", "tag_id", "status", "image_id"),
+        Index("ix_image_tags_image_status", "image_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True)
+    image_id: Mapped[int] = mapped_column(ForeignKey("images.id", ondelete="CASCADE"))
+    tag_id: Mapped[int] = mapped_column(ForeignKey("tags.id", ondelete="CASCADE"))
+    source: Mapped[TagSource] = mapped_column(
+        pg_enum(TagSource, "tag_source"), default=TagSource.wd14
+    )
+    status: Mapped[TagStatus] = mapped_column(
+        pg_enum(TagStatus, "tag_status"), default=TagStatus.confirmed
+    )
+    confidence: Mapped[float] = mapped_column(Float, default=1.0)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    image: Mapped[Image] = relationship(back_populates="tags")
+    tag: Mapped[Tag] = relationship(lazy="joined")
+
+
+class Cluster(Base):
+    __tablename__ = "clusters"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    size: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    cohesion: Mapped[float] = mapped_column(Float, default=0.0)
+    suggested_name: Mapped[str | None] = mapped_column(String(256))
+    suggested_score: Mapped[float] = mapped_column(Float, default=0.0)
+    state: Mapped[ClusterState] = mapped_column(
+        pg_enum(ClusterState, "cluster_state"), default=ClusterState.new, index=True
+    )
+    named_tag_id: Mapped[int | None] = mapped_column(
+        ForeignKey("tags.id", ondelete="SET NULL"), index=True
+    )
+    centroid: Mapped[list[float] | None] = mapped_column(Vector(EMBED_DIM))
+    review_needed: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    named_tag: Mapped[Tag | None] = relationship(foreign_keys=[named_tag_id], lazy="joined")
+
+
+class Detection(Base):
+    """One detected person/head in an image, with its identity embedding."""
+
+    __tablename__ = "detections"
+    __table_args__ = (
+        Index("ix_detections_status_cluster", "status", "cluster_id"),
+        Index("ix_detections_char", "character_tag_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True)
+    image_id: Mapped[int] = mapped_column(ForeignKey("images.id", ondelete="CASCADE"), index=True)
+    # normalised bbox (0..1) so it survives thumbnail scaling
+    x: Mapped[float] = mapped_column(Float)
+    y: Mapped[float] = mapped_column(Float)
+    w: Mapped[float] = mapped_column(Float)
+    h: Mapped[float] = mapped_column(Float)
+    detector: Mapped[str] = mapped_column(String(32), default="person")
+    detector_score: Mapped[float] = mapped_column(Float, default=0.0)
+    embedding: Mapped[list[float] | None] = mapped_column(Vector(EMBED_DIM))
+    cluster_id: Mapped[int | None] = mapped_column(
+        ForeignKey("clusters.id", ondelete="SET NULL"), index=True
+    )
+    character_tag_id: Mapped[int | None] = mapped_column(
+        ForeignKey("tags.id", ondelete="SET NULL"), index=True
+    )
+    status: Mapped[DetectionStatus] = mapped_column(
+        pg_enum(DetectionStatus, "detection_status"), default=DetectionStatus.unassigned, index=True
+    )
+    source: Mapped[TagSource] = mapped_column(
+        pg_enum(TagSource, "detection_source"), default=TagSource.cluster
+    )
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    weak_label: Mapped[str | None] = mapped_column(String(256))
+    embed_model: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    image: Mapped[Image] = relationship(back_populates="detections")
+    cluster: Mapped[Cluster | None] = relationship(lazy="joined")
+    character_tag: Mapped[Tag | None] = relationship(foreign_keys=[character_tag_id], lazy="joined")
+
+
+class Job(Base):
+    """Postgres-backed queue. Claimed with SELECT ... FOR UPDATE SKIP LOCKED."""
+
+    __tablename__ = "jobs"
+    __table_args__ = (
+        Index("ix_jobs_claim", "status", "run_after", "priority"),
+        Index(
+            "uq_jobs_dedupe",
+            "dedupe_key",
+            unique=True,
+            postgresql_where=text("status IN ('pending','running')"),
+            sqlite_where=text("status IN ('pending','running')"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True)
+    type: Mapped[JobType] = mapped_column(pg_enum(JobType, "job_type"), index=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(JsonType, default=dict)
+    dedupe_key: Mapped[str | None] = mapped_column(String(128))
+    status: Mapped[JobStatus] = mapped_column(
+        pg_enum(JobStatus, "job_status"), default=JobStatus.pending, index=True
+    )
+    priority: Mapped[int] = mapped_column(Integer, default=50)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=4)
+    error: Mapped[str | None] = mapped_column(Text)
+    run_after: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    progress_done: Mapped[int] = mapped_column(Integer, default=0)
+    progress_total: Mapped[int] = mapped_column(Integer, default=0)
+    eta_seconds: Mapped[float | None] = mapped_column(Float)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    started_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ArtistRule(Base):
+    """How to derive artist tags from paths / sidecars / embedded metadata."""
+
+    __tablename__ = "artist_rules"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(128))
+    kind: Mapped[str] = mapped_column(
+        String(32), default="folder_regex"
+    )  # folder|filename|sidecar|embedded
+    pattern: Mapped[str] = mapped_column(String(512))
+    group: Mapped[int] = mapped_column(Integer, default=1)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    priority: Mapped[int] = mapped_column(Integer, default=50)
+
+
+class Collection(Base):
+    __tablename__ = "collections"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), unique=True)
+    description: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    images: Mapped[list[CollectionImage]] = relationship(
+        back_populates="collection", cascade="all, delete-orphan"
+    )
+
+
+class CollectionImage(Base):
+    __tablename__ = "collection_images"
+    __table_args__ = (UniqueConstraint("collection_id", "image_id", name="uq_collection_image"),)
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True)
+    collection_id: Mapped[int] = mapped_column(
+        ForeignKey("collections.id", ondelete="CASCADE"), index=True
+    )
+    image_id: Mapped[int] = mapped_column(ForeignKey("images.id", ondelete="CASCADE"), index=True)
+    added_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    collection: Mapped[Collection] = relationship(back_populates="images")
+
+
+class SavedSearch(Base):
+    __tablename__ = "saved_searches"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), unique=True)
+    query: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class SettingKV(Base):
+    """User-tunable settings that override env defaults at runtime (thresholds etc.)."""
+
+    __tablename__ = "settings_kv"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class Stats(Base):
+    """Single-row cache of library-wide counters for the dashboard."""
+
+    __tablename__ = "stats"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    data: Mapped[dict[str, Any]] = mapped_column(JsonType, default=dict)
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+__all__ = [
+    "ArtistRule",
+    "Cluster",
+    "Collection",
+    "CollectionImage",
+    "Detection",
+    "EMBED_DIM",
+    "Image",
+    "ImagePath",
+    "ImageScore",
+    "ImageTag",
+    "Job",
+    "SavedSearch",
+    "SettingKV",
+    "Stats",
+    "Tag",
+    "TagAlias",
+    "TagCount",
+    "TagImplication",
+]
