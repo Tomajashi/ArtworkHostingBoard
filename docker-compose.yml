@@ -1,0 +1,86 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-board}
+      POSTGRES_USER: ${POSTGRES_USER:-board}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-this-password}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    restart: unless-stopped
+
+  app:
+    build:
+      context: .
+      args:
+        INSTALL_GPU: ${INSTALL_GPU:-0}
+    image: artwork-hosting-board:local
+    environment: &app-env
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://board:change-this-password@db:5432/board}
+      LIBRARY_PATH: /library
+      DATA_PATH: /data
+      MODELS_PATH: /models
+      EXPORT_PATH: /export
+      AUTH_MODE: ${AUTH_MODE:-none}
+      PASSWORD_HASH: ${PASSWORD_HASH:-}
+      SESSION_SECRET: ${SESSION_SECRET:-replace-this-with-a-long-random-value}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      TAGGER_MODEL: ${TAGGER_MODEL:-wd-eva02-large-tagger-v3}
+      DETECTOR_MODEL: ${DETECTOR_MODEL:-person_detect_v1.1_n}
+      EMBED_MODEL: ${EMBED_MODEL:-ccip-caformer-24-randaug-pruned}
+      GENERAL_THRESHOLD: ${GENERAL_THRESHOLD:-0.35}
+      CHARACTER_THRESHOLD: ${CHARACTER_THRESHOLD:-0.85}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+      WORKER_THROTTLE_MS: ${WORKER_THROTTLE_MS:-0}
+      SCAN_INTERVAL_MINUTES: ${SCAN_INTERVAL_MINUTES:-30}
+      USE_GPU: ${USE_GPU:-false}
+      ALLOW_MODEL_DOWNLOAD: ${ALLOW_MODEL_DOWNLOAD:-true}
+      HF_TOKEN: ${HF_TOKEN:-}
+      SAFE_MODE_DEFAULT: ${SAFE_MODE_DEFAULT:-false}
+      SAFE_RATING_CEILING: ${SAFE_RATING_CEILING:-sensitive}
+      PUID: ${PUID:-568}
+      PGID: ${PGID:-568}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ${LIBRARY_HOST_PATH:-./library}:/library:ro
+      - ${DATA_HOST_PATH:-./data}:/data
+      - ${MODELS_HOST_PATH:-./models}:/models
+      - ${EXPORT_HOST_PATH:-./export}:/export
+    ports:
+      - "${PORT:-8000}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
+  worker:
+    image: artwork-hosting-board:local
+    command: ["board", "worker"]
+    environment: *app-env
+    volumes:
+      - ${LIBRARY_HOST_PATH:-./library}:/library:ro
+      - ${DATA_HOST_PATH:-./data}:/data
+      - ${MODELS_HOST_PATH:-./models}:/models
+      - ${EXPORT_HOST_PATH:-./export}:/export
+    depends_on:
+      db:
+        condition: service_healthy
+      app:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:

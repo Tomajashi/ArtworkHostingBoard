@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import sys
 from pathlib import Path
-from typing import Optional
 
 import typer
 
@@ -38,7 +36,12 @@ def _echo(data) -> None:
 def _progress(label: str):
     """A one-line progress callback for long CLI jobs."""
 
-    def cb(done: int, total: int) -> None:
+    def cb(progress, total: int | None = None) -> None:
+        if total is None:
+            done = int(getattr(progress, "walked", getattr(progress, "done", 0)))
+            total = int(getattr(progress, "total", done))
+        else:
+            done = int(progress)
         typer.echo(f"\r{label}: {done}/{total}", nl=False, err=True)
         if done >= total:
             typer.echo("", err=True)
@@ -60,7 +63,7 @@ def init_db_command(
 
 @app.command("passwd")
 def passwd_command(
-    password: Optional[str] = typer.Argument(None, help="Omit to be prompted (no echo)."),
+    password: str | None = typer.Argument(None, help="Omit to be prompted (no echo)."),
 ) -> None:
     """Print a PASSWORD_HASH line for your .env."""
     from .api.deps import hash_password
@@ -74,7 +77,12 @@ def passwd_command(
 @app.command("config")
 def config_command() -> None:
     """Show the effective settings (env + defaults, before UI overrides)."""
-    _echo(settings.model_dump(mode="json"))
+    data = settings.model_dump(mode="json")
+    for key in ("password_hash", "session_secret", "hf_token"):
+        if data.get(key):
+            data[key] = "<redacted>"
+    data["database_url"] = data["database_url"].split("@")[-1]
+    _echo(data)
 
 
 # --------------------------------------------------------------------------- library
@@ -82,7 +90,7 @@ def config_command() -> None:
 
 @app.command("scan")
 def scan_command(
-    root: Optional[Path] = typer.Option(None, "--root", help="Defaults to LIBRARY_PATH."),
+    root: Path | None = typer.Option(None, "--root", help="Defaults to LIBRARY_PATH."),
     quiet: bool = typer.Option(False, help="Suppress the per-batch progress line."),
 ) -> None:
     """Walk the library and register new/changed files."""
@@ -106,10 +114,10 @@ def stats_command() -> None:
 
 @app.command("export")
 def export_command(
-    sidecar_dir: Optional[Path] = typer.Option(
+    sidecar_dir: Path | None = typer.Option(
         None, "--sidecars", help="Also write <name>.tags.txt files here."
     ),
-    limit: Optional[int] = typer.Option(None, min=1, help="Only the first N images."),
+    limit: int | None = typer.Option(None, min=1, help="Only the first N images."),
 ) -> None:
     """Hardlink the library into EXPORT_PATH organised by artist."""
     from .pipeline.exporter import export_library
@@ -167,7 +175,7 @@ def worker_command(
     types: list[str] = typer.Option(  # noqa: B008
         None, "--type", help=f"Restrict to job types ({', '.join(JOB_TYPES)})."
     ),
-    concurrency: Optional[int] = typer.Option(None, min=1, max=16),
+    concurrency: int | None = typer.Option(None, min=1, max=16),
 ) -> None:
     """Run the queue worker until interrupted (this is the second container)."""
     from .tasks.worker import run_worker
@@ -226,7 +234,7 @@ def backfill_command(
     stages: list[str] = typer.Option(  # noqa: B008
         None, "--stage", help=f"Which stages to backfill ({', '.join(JOB_TYPES)})."
     ),
-    limit: Optional[int] = typer.Option(None, min=1),
+    limit: int | None = typer.Option(None, min=1),
 ) -> None:
     """Queue work for images a stage has never produced results for."""
     from .pipeline.scan import enqueue_missing_work
@@ -290,7 +298,7 @@ def models_remove(key: str = typer.Argument(help="Model key to delete from the c
 
 @rules_app.command("apply")
 def rules_apply(
-    limit: Optional[int] = typer.Option(None, min=1, help="Only N untagged images."),
+    limit: int | None = typer.Option(None, min=1, help="Only N untagged images."),
 ) -> None:
     """Run artist rules (and sidecars) over images with no artist tag."""
     from .pipeline.artist_rules import apply_rules
@@ -304,7 +312,7 @@ def rules_apply(
 def rules_bulk(
     folder: str = typer.Argument(help="Library-relative folder, e.g 'pixiv/7825782'."),
     artist: str = typer.Argument(help="Artist tag name."),
-    limit: Optional[int] = typer.Option(None, min=1, help="Cap the images touched."),
+    limit: int | None = typer.Option(None, min=1, help="Cap the images touched."),
 ) -> None:
     """Tag every image under a folder with one artist (the manual fallback)."""
     from .pipeline.artist_rules import bulk_assign_folder
@@ -322,7 +330,7 @@ def rules_bulk(
 def eval_command(
     limit: int = typer.Option(500, min=1, help="How many sample images to process."),
     out: Path = typer.Option(Path("eval-report.html"), help="HTML report path."),
-    labels: Optional[Path] = typer.Option(
+    labels: Path | None = typer.Option(
         None, "--labels", help="CSV of ground truth: image_id,kind,name (enables precision)."
     ),
     sample: str = typer.Option("random", "--sample", help="'random' or 'oldest'."),
@@ -352,4 +360,4 @@ def eval_command(
 
 
 if __name__ == "__main__":
-    app(sys.argv[1:] if len(sys.argv) > 1 else ["--help"])
+    app()

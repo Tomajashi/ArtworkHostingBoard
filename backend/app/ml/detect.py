@@ -49,7 +49,12 @@ class Box:
         return Box(x0, y0, x1, y1, self.score)
 
     def normalized(self, width: int, height: int) -> tuple[float, float, float, float]:
-        return (self.x0 / width, self.y0 / height, self.x1 / width, self.y1 / height)
+        return (
+            self.x0 / width,
+            self.y0 / height,
+            (self.x1 - self.x0) / width,
+            (self.y1 - self.y0) / height,
+        )
 
 
 class Detector(Protocol):
