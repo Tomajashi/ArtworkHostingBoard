@@ -143,3 +143,87 @@ def test_folders_to_index_do_not_hide_videos(client, clip, monkeypatch):
     _path, image_id = clip
     monkeypatch.setattr(settings, "scan_folders", "elsewhere")
     assert [i["id"] for i in client.get("/api/search?q=").json()["items"]] == [image_id]
+
+
+# ------------------------------------------------------------------- tagging from frames
+
+
+class ColourTagger:
+    """Stands in for WD14: "sees" each frame's dominant colour."""
+
+    key = "fake-tagger"
+
+    def __init__(self):
+        self.calls: list[int] = []
+
+    def run(self, images):
+        from app.ml.wd14 import TagPrediction
+
+        self.calls.append(len(images))
+        out = []
+        for img in images:
+            r, g, b = img.getpixel((5, 5))[:3]
+            pred = TagPrediction(model=self.key, rating={"general": 0.6, "explicit": 0.05})
+            if r > 180 and g < 100:  # red second: the character, and a strong general tag
+                pred.characters["rem_(re:zero)"] = 0.95
+                pred.general["red_theme"] = 0.9
+                pred.general["one_frame_only"] = 0.6
+            elif g > 150 and r < 100:  # green
+                pred.general["red_theme"] = 0.1
+            elif b > 180:  # blue: the explicit scene
+                pred.general["night"] = 0.8
+                pred.rating = {"general": 0.1, "explicit": 0.8}
+            else:  # yellow
+                pred.general["night"] = 0.5
+            out.append(pred)
+        return out
+
+
+def _run_tag_jobs(session, monkeypatch, tagger):
+    from app.enums import JobType
+    from app.pipeline import queue
+    from app.tasks import handlers
+
+    monkeypatch.setattr(handlers, "get_tagger", lambda: tagger)
+    job = queue.claim(session, types=[JobType.tag])
+    session.commit()
+    handlers.handle_tag(session, job)
+    session.commit()
+
+
+def _tag_names(client, image_id) -> set[str]:
+    detail = client.get(f"/api/images/{image_id}").json()
+    return {t["name"] for group in detail["tags"].values() for t in group}
+
+
+def test_merging_frames_follows_the_video_rules():
+    from app.ml.wd14 import TagPrediction, merge_predictions
+
+    merged = merge_predictions(
+        [
+            TagPrediction(general={"a": 0.9, "b": 0.6}, characters={"x": 0.9}, rating={"e": 0.1}),
+            TagPrediction(general={"a": 0.5}, characters={"x": 0.4, "y": 0.86}, rating={"e": 0.7}),
+            TagPrediction(general={"a": 0.1}, rating={"e": 0.2}),
+        ]
+    )
+    assert merged.general == {"a": pytest.approx(0.7), "b": pytest.approx(0.3)}  # mean of best 2
+    assert merged.characters == {"x": 0.9, "y": 0.86}  # best frame
+    assert merged.rating == {"e": 0.7}  # most explicit frame
+
+
+def test_videos_are_tagged_from_frames_sampled_across_them(client, session, clip, monkeypatch):
+    _path, image_id = clip
+    monkeypatch.setattr(settings, "video_sample_frames", 4)
+    tagger = ColourTagger()
+    _run_tag_jobs(session, monkeypatch, tagger)
+
+    assert sorted(tagger.calls) == [5]  # the picture and 4 video frames in one batch
+    names = _tag_names(client, image_id)
+    assert "rem_(re:zero)" in names  # seen in one scene: still in the video
+    assert {"red_theme", "night"} <= names
+    assert "one_frame_only" not in names  # 0.6 in one frame only: (0.6 + 0) / 2 < 0.35
+    video = session.get(Image, image_id)
+    session.refresh(video)
+    assert video.rating == "explicit"  # the blue scene decides, for safe mode
+    assert video.tag_model == "fake-tagger" and video.tagged_at is not None
+    assert thumbs.thumb_path(image_id, settings.preview_size).is_file()

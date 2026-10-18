@@ -146,6 +146,17 @@ def open_source(image: Image):
         raise StageError(str(exc)) from exc
 
 
+def open_video_frames(image: Image):
+    """The frames the models look at for a video (sampled across its whole length)."""
+    from ..pipeline.video import sample_frames
+
+    path = resolve_source(image)
+    try:
+        return path, sample_frames(path, settings.video_sample_frames)
+    except ImageReadError as exc:
+        raise StageError(str(exc)) from exc
+
+
 def claim_more(session: Session, job_type: JobType, limit: int) -> list[Job]:
     """ONNX throughput is far better in batches, so opportunistically grab sibling jobs."""
     extra: list[Job] = []
@@ -290,25 +301,33 @@ def handle_tag(session: Session, job: Job) -> None:
         raise
     thr = tags.effective_thresholds(session)
 
-    ready: list[tuple[Job, Image, Path, Any]] = []
+    # each entry: the job, its image, the source path, and one picture (or a video's frames)
+    ready: list[tuple[Job, Image, Path, list[Any]]] = []
     for item in jobs:
         try:
             image = load_image(session, int(item.payload["image_id"]))
-            if image.media_kind == "video":  # frame sampling arrives in a later step
-                queue.complete(session, item)
+            if image.media_kind == "video":
+                path, frames = open_video_frames(image)
+                ready.append((item, image, path, [f.image for f in frames]))
                 continue
             path, pil = open_source(image)
         except (StageError, KeyError, TypeError, ValueError) as exc:
             queue.fail(session, item, str(exc))  # per-image retry; siblings carry on
             continue
-        ready.append((item, image, path, pil))
+        ready.append((item, image, path, [pil]))
     if not ready:
         session.commit()
         return
 
+    from ..ml.wd14 import merge_predictions
+
     started = time.monotonic()
     try:
-        preds = tagger.run([item[3] for item in ready])
+        flat = tagger.run([pic for item in ready for pic in item[3]])  # one batched pass
+        preds, at = [], 0
+        for item in ready:
+            preds.append(merge_predictions(flat[at : at + len(item[3])]))
+            at += len(item[3])
     except Exception:
         # Do not strand the siblings in "running" until the stale reaper finds them.
         for item, *_rest in ready:
@@ -318,7 +337,7 @@ def handle_tag(session: Session, job: Job) -> None:
         raise
     elapsed = time.monotonic() - started
 
-    for (_job, image, path, pil), pred in zip(ready, preds, strict=True):
+    for (_job, image, path, pics), pred in zip(ready, preds, strict=True):
         tags.store_scores(session, image, pred, tagger.key)
         tags.apply_tag_predictions(session, image, pred, thresholds=thr)
         apply_rating(image, pred.rating)
@@ -326,7 +345,10 @@ def handle_tag(session: Session, job: Job) -> None:
         image.tagged_at = dt.datetime.now(dt.UTC)
         try:
             thumbs.build_thumbs(
-                path, image.id, (settings.thumb_size, settings.preview_size), decoded=pil
+                path,
+                image.id,
+                (settings.thumb_size, settings.preview_size),
+                decoded=pics[0] if image.media_kind != "video" else None,  # videos: poster
             )
         except Exception as exc:  # non-fatal: the API builds missing thumbnails lazily
             log.warning("thumbnail build failed for image %d: %s", image.id, exc)
