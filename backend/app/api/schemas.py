@@ -71,6 +71,7 @@ class DetectionOut(ORMModel):
     weak_label: str | None = None
     cluster_id: int | None = None
     has_embedding: bool = False
+    frame_ms: int | None = None
 
 
 class ImageOut(ORMModel):

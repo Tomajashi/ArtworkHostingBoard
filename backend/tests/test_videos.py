@@ -18,14 +18,16 @@ from app.settings import settings
 COLOURS = [(220, 40, 40), (40, 200, 60), (50, 80, 230), (240, 220, 40)]
 
 
-def write_video(path: Path, *, seconds: int = 4, fps: int = 8, size=(160, 120), colours=COLOURS):
-    """A small MPEG-4 clip: one solid colour per second (the encoder ships with PyAV)."""
+def write_video(
+    path: Path, *, seconds: int = 4, fps: int = 8, size=(160, 120), colours=COLOURS, codec="mpeg4"
+):
+    """A small clip: one solid colour per second (both encoders ship with PyAV)."""
     import av
     import numpy as np
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with av.open(str(path), "w") as out:
-        stream = out.add_stream("mpeg4", rate=fps)
+        stream = out.add_stream(codec, rate=fps)
         stream.width, stream.height = size
         stream.pix_fmt = "yuv420p"
         stream.gop_size = fps  # a keyframe every second, like real encodes

@@ -29,6 +29,7 @@ type LocationPage = {
   client_root: string;
   client_root_is_default: boolean;
   base_path: string;
+  videos?: { enabled: boolean; mounted_at: string; source: string; readable: boolean; count: number; sample_frames: number };
 };
 type Folders = { under: string; parent: string | null; folders: Array<{ name: string; path: string; included: boolean }>; truncated: boolean };
 
@@ -53,6 +54,7 @@ export function LibraryPanel() {
     <div className="panel library-panel" data-testid="library-panel">
       <h2>Library</h2>
       <LocationSection page={p} />
+      {p.videos && <VideoSection videos={p.videos} />}
       <FoldersSection chosen={p.scan_folders} />
       <ClientPathSection page={p} />
       <WebAddressSection basePath={p.base_path} />
@@ -188,6 +190,35 @@ function LocationSection({ page }: { page: LocationPage }) {
           </button>
         </div>
       )}
+    </section>
+  );
+}
+
+function VideoSection({ videos }: { videos: NonNullable<LocationPage["videos"]> }) {
+  return (
+    <section className="library-section" data-testid="video-library">
+      <h3>Video library</h3>
+      {videos.enabled ? (
+        <dl className="kv">
+          <dt>Videos</dt>
+          <dd>
+            <code>{videos.source || videos.mounted_at}</code> → {videos.mounted_at} · {videos.readable ? "✓ readable" : "✗ not readable"}
+          </dd>
+          <dt>Indexed</dt>
+          <dd>
+            {videos.count.toLocaleString()} video(s) · tagged and searched for characters from {videos.sample_frames} frames each (Tuning →
+            Videos)
+          </dd>
+        </dl>
+      ) : (
+        <p className="muted">
+          No video library is mounted. Point <code>VIDEO_HOST_PATH</code> at a folder, or add <code>docker-compose.smb-videos.yml</code>{" "}
+          with <code>SMB_VIDEO_SHARE</code> for a share on the NAS (docs/DOCKER_SETUP.md, “Video library”).
+        </p>
+      )}
+      <p className="muted">
+        Find videos with <code>type:video</code>; characters found in them appear in the inbox next to picture crops.
+      </p>
     </section>
   );
 }

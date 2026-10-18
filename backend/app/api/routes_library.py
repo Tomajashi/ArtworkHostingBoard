@@ -248,6 +248,7 @@ def detection_out(detection: Detection) -> dict[str, Any]:
         "weak_label": detection.weak_label,
         "cluster_id": detection.cluster_id,
         "has_embedding": detection.embedding is not None,
+        "frame_ms": detection.frame_ms,
     }
 
 
