@@ -114,12 +114,11 @@ def stats_command() -> None:
 
 @app.command("export")
 def export_command(
-    sidecar_dir: Path | None = typer.Option(
-        None, "--sidecars", help="Also write <name>.tags.txt files here."
-    ),
+    by: str = typer.Option("character", help="Folders by: character,artist,series."),
+    sidecars: bool = typer.Option(False, help="Also write <id>.json tag files."),
     limit: int | None = typer.Option(None, min=1, help="Only the first N images."),
 ) -> None:
-    """Hardlink the library into EXPORT_PATH organised by artist."""
+    """Link the library into EXPORT_PATH, one folder per character (and/or artist)."""
     from .pipeline.exporter import export_library
 
     init_db()
@@ -127,7 +126,8 @@ def export_command(
         _echo(
             export_library(
                 session,
-                sidecar_dir=str(sidecar_dir) if sidecar_dir else None,
+                by=tuple(b.strip() for b in by.split(",") if b.strip()),
+                sidecars=sidecars,
                 limit=limit,
             )
         )
@@ -136,35 +136,157 @@ def export_command(
 @app.command("duplicates")
 def duplicates_command(
     limit: int = typer.Option(50, min=1, max=500, help="Groups to show."),
+    regroup: bool = typer.Option(False, help="Recompute near-duplicate groups first."),
 ) -> None:
-    """List exact perceptual-hash groups (nothing is ever auto-deleted)."""
+    """List near-duplicate groups (nothing is ever auto-deleted)."""
     from sqlalchemy import func, select
 
     from .models import Image
 
     init_db()
     with session_scope() as session:
+        if regroup:
+            from .tasks.handlers import near_duplicate_groups
+
+            rows = session.execute(
+                select(Image.id, Image.phash_int).where(Image.phash_int.isnot(None))
+            ).all()
+            groups_raw = near_duplicate_groups(
+                [(int(a), int(b)) for a, b in rows], settings.dedup_max_distance
+            )
+            session.execute(Image.__table__.update().values(dup_group=None))
+            for members in groups_raw:
+                session.execute(
+                    Image.__table__.update()
+                    .where(Image.id.in_(members))
+                    .values(dup_group=f"dup:{members[0]}")
+                )
         rows = session.execute(
-            select(Image.phash, func.count(Image.id))
-            .where(Image.phash.is_not(None))
-            .group_by(Image.phash)
-            .having(func.count(Image.id) > 1)
+            select(Image.dup_group, func.count(Image.id))
+            .where(Image.dup_group.is_not(None))
+            .group_by(Image.dup_group)
             .order_by(func.count(Image.id).desc())
             .limit(limit)
         ).all()
         groups = [
             {
-                "phash": phash,
+                "group": group,
                 "count": count,
                 "image_ids": list(
                     session.execute(
-                        select(Image.id).where(Image.phash == phash).order_by(Image.id)
+                        select(Image.id).where(Image.dup_group == group).order_by(Image.id)
                     ).scalars()
                 ),
             }
-            for phash, count in rows
+            for group, count in rows
         ]
     _echo({"groups": groups})
+
+
+@app.command("doctor")
+def doctor_command(
+    sample: int = typer.Option(20, min=0, max=500, help="Files to read for a speed test."),
+) -> None:
+    """Check mounts, permissions, database and models (run this first on a NAS)."""
+    import os
+    import time
+
+    from .db import engine
+    from .ml.store import model_available
+    from .pipeline.scan import iter_files
+
+    report: dict = {"uid": os.getuid() if hasattr(os, "getuid") else None}
+    report["gid"] = os.getgid() if hasattr(os, "getgid") else None
+    report["groups"] = os.getgroups() if hasattr(os, "getgroups") else None
+    problems: list[str] = []
+
+    lib = settings.library_path
+    report["library"] = {"path": str(lib), "exists": lib.exists()}
+    if lib.exists():
+        report["library"]["readable"] = os.access(lib, os.R_OK | os.X_OK)
+        report["library"]["writable"] = os.access(lib, os.W_OK)
+        if report["library"]["writable"]:
+            problems.append("library is writable: mount it read-only (:ro) for safety")
+        try:
+            top = sorted(p.name for p in lib.iterdir())[:15]
+        except OSError as exc:
+            top = [f"<cannot list: {exc}>"]
+            problems.append(f"cannot list the library: {exc}")
+        report["library"]["top_level"] = top
+        if not top:
+            problems.append("library is empty: is the NAS share mounted on the host?")
+        if sample:
+            started, read_bytes, files = time.monotonic(), 0, 0
+            for path, _st in iter_files(lib):
+                try:
+                    with path.open("rb") as fh:
+                        read_bytes += len(fh.read())
+                    files += 1
+                except OSError as exc:
+                    problems.append(f"cannot read {path}: {exc}")
+                    break
+                if files >= sample:
+                    break
+            elapsed = max(time.monotonic() - started, 1e-6)
+            report["library"]["read_test"] = {
+                "files": files,
+                "mb": round(read_bytes / 1e6, 1),
+                "mb_per_s": round(read_bytes / 1e6 / elapsed, 1),
+            }
+    else:
+        problems.append(f"{lib} does not exist inside the container (check the volume)")
+
+    for name, path in (("data", settings.data_path), ("models", settings.models_path)):
+        writable = path.exists() and os.access(path, os.W_OK)
+        report[name] = {"path": str(path), "writable": writable}
+        if not writable:
+            problems.append(f"{path} is not writable by uid {report['uid']} (check PUID/PGID)")
+    if settings.export_path:
+        writable = settings.export_path.exists() and os.access(settings.export_path, os.W_OK)
+        report["export"] = {"path": str(settings.export_path), "writable": writable}
+        if not writable:
+            problems.append(f"EXPORT_PATH {settings.export_path} is not writable")
+
+    try:
+        with engine.connect() as conn:
+            conn.exec_driver_sql("select 1")
+        report["database"] = {"ok": True, "url": settings.database_url.split("@")[-1]}
+    except Exception as exc:  # noqa: BLE001
+        report["database"] = {"ok": False, "error": str(exc)[:300]}
+        problems.append("database unreachable")
+
+    report["models"] = {
+        key: model_available(key)
+        for key in (settings.tagger_model, settings.detector_model, settings.embed_model)
+    }
+    for key, ok in report["models"].items():
+        if not ok:
+            problems.append(f"model {key} missing and downloads are disabled")
+    try:
+        import onnxruntime as ort
+
+        report["onnx_providers"] = {
+            "available": ort.get_available_providers(),
+            "requested": settings.onnx_providers,
+        }
+        missing = [p for p in settings.onnx_providers if p not in ort.get_available_providers()]
+        if missing:
+            problems.append(f"ONNX provider(s) {missing} not in this image; CPU will be used")
+    except Exception as exc:  # noqa: BLE001
+        problems.append(f"onnxruntime import failed: {exc}")
+
+    report["problems"] = problems
+    _echo(report)
+    raise SystemExit(1 if problems else 0)
+
+
+@app.command("migrate")
+def migrate_command() -> None:
+    """Apply database migrations (the API also does this at startup)."""
+    from .db import migrate
+
+    migrate()
+    typer.echo("Database is at the latest revision.")
 
 
 # --------------------------------------------------------------------------- processing
@@ -262,12 +384,19 @@ def models_list() -> None:
 
 @models_app.command("download")
 def models_download(
-    key: str = typer.Argument(help="Model key, or 'all'."),
+    key: str = typer.Argument(
+        "default", help="Model key, 'default' (the three selected models) or 'all'."
+    ),
 ) -> None:
     """Fetch ONNX weights into MODELS_PATH (offline installs: run this once with internet)."""
-    from .ml.store import registry_summary
+    from .ml.store import REGISTRY
 
-    keys = [m["key"] for m in registry_summary()] if key == "all" else [key]
+    if key == "all":
+        keys = sorted(REGISTRY)
+    elif key == "default":
+        keys = [settings.tagger_model, settings.detector_model, settings.embed_model]
+    else:
+        keys = [key]
     for model_key in keys:
         typer.echo(f"Downloading {model_key} -> {settings.models_path}")
         _download_one(model_key)

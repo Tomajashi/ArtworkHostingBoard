@@ -1,60 +1,71 @@
 # Architecture
 
-Artwork Hosting Board is a single Python application image with separate API and worker
-processes. PostgreSQL 16 with pgvector stores metadata, tag relations, durable jobs and
-character embeddings. The React/Vite single-page app is built into the API image and served
-from the same origin; model files, thumbnails and the external library are mounted separately.
+One Python image with two processes (API, worker) and PostgreSQL 16 + pgvector. The
+React/Vite SPA is built into the API image and served from the same origin.
 
 ```text
-read-only library -> API scan request -> images / image_paths -> jobs table
-                                               |                 |
-                                               |                 +-> worker processes
-                                               |                    WD14 -> tag scores/tags
-                                               |                    detector -> detections
-                                               |                    CCIP -> embeddings
-                                               |                    cluster/assign -> character tags
-                                               +-> REST search -> React gallery
+                 NAS share (NFS / SMB / bind mount, read-only)
+                               │ /library
+   ┌───────────────────────────┴───────────────────────────┐
+   │ worker (board worker)                                 │
+   │  scan ── one read: sha256 + pHash + 256px thumb       │
+   │    └─▶ tag job: WD14 → raw scores, tags, rating, 1280px preview, weak label
+   │    └─▶ detect job: person boxes → CCIP embedding per crop (same decode)
+   │           └─▶ assign (debounced): kNN vs named characters → confirmed / suggested
+   │  periodic: cluster (OPTICS on CCIP differences) → weak-label merge → assign
+   │  periodic: scan, stats; on demand: dedup, artist import, export, calibrate
+   └───────────────┬───────────────────────────────────────┘
+                   │ jobs table (FOR UPDATE SKIP LOCKED), heartbeat
+             PostgreSQL + pgvector (HNSW on detection embeddings)
+                   │
+   ┌───────────────┴───────────────────────────────────────┐
+   │ app (uvicorn): REST API + SPA, migrations at startup  │
+   │  search (booru grammar → SQL, keyset pagination)      │
+   │  characters inbox / review / spot-check / calibration │
+   │  thumbnails, crops (cached in /data), originals       │
+   └───────────────────────────────────────────────────────┘
 ```
 
-## Data ownership and flow
+## Data ownership
 
-- `images.sha256` is the content identity. `image_paths` is an appendable, soft-missing list
-  so moves and duplicate paths do not invalidate tags.
-- Tag scores are retained separately from visible `image_tags`. Raising or lowering
-  thresholds can therefore be done without re-running the tagger.
-- Detections own normalized `x,y,w,h` boxes and embeddings. A box is independently assigned
-  to a character; image-level character tags are synchronized from those assignments.
-- Confirmed/ignored human decisions are frozen against routine clustering. Naming a cluster
-  propagates its character to member detections and queues incremental assignment.
-- Jobs are durable and deduplicated in PostgreSQL. `FOR UPDATE SKIP LOCKED` allows multiple
-  workers without a broker; retry backoff and stale-job reaping cover process restarts.
+- `images.sha256` is the identity; `image_paths` lists every place the content lives
+  (soft-flagged `missing`, never deleted). `images.file_mtime` is denormalised for sorting.
+- `image_scores` keeps raw WD14 scores; `image_tags` is the materialisation at the current
+  thresholds. Changing a threshold re-materialises from scores without inference.
+- `image_tags.status`: `confirmed` (searchable), `suggested` (review only), `rejected`
+  (a human removed it; a tombstone that every writer respects).
+- `detections` own a normalised box, a CCIP embedding, an optional cluster and character.
+  Character tags on an image are derived from its detections by `sync_character_tags`
+  after every change. WD14/imported character tags coexist with derived ones.
+- `clusters`: `new` (inbox), `named` (a character's reference set; its centroid and
+  confirmed crops drive kNN assignment), `ignored`.
+- Human decisions are frozen: clustering only touches `unassigned` crops that are in no
+  cluster; a full re-cluster only dissolves unnamed clusters.
+
+## Matching rules
+
+- Cluster: CCIP metric-head difference matrix, OPTICS(`max_eps`=calibrated 0.1836,
+  `min_samples`=2), clusters smaller than `cluster_min_size` stay in the pool.
+- Name suggestion: majority of weak labels (solo image, one detection, WD14 character
+  score ≥ 0.85). Clusters dominated by the same weak label are merged, never auto-named.
+- Assign: distance to each named centroid, refined by the median of the k nearest
+  confirmed crops. ≤ `assign_confirm_diff` → confirmed, ≤ `assign_suggest_diff` →
+  suggested, otherwise back to the pool. A tag the user rejected on that image is skipped.
 
 ## Runtime
 
-- `board init-db` is a convenience for fresh installations; schema changes are versioned
-  through Alembic under `backend/migrations`.
-- `board scan` indexes paths only. The worker runs inference and writes thumbnail derivatives
-  to `/data`; it never writes to `/library`.
-- Model files are resolved under `/models/<key>`. Downloads are only attempted when
-  `ALLOW_MODEL_DOWNLOAD=true`. `board models download all` can pre-seed an offline volume.
-- The default detector and CCIP paths consume ONNX files directly. Backends can be switched
-  to compatible local implementations using environment settings.
-- SQLite supports local development and tests, but vector similarity and production queue
-  concurrency are intended for PostgreSQL/pgvector.
+- The API runs `alembic upgrade head` at startup under a Postgres advisory lock; the worker
+  waits for the API to be healthy. SQLite (dev/tests) uses `create_all`.
+- Models resolve under `/models/<key>/`; downloads only when `ALLOW_MODEL_DOWNLOAD=true`.
+  The ONNX code paths match dghs-imgutils numerically (`backend/scripts/verify_models.py`).
+- The worker writes a heartbeat (DB row + `/data/cache/worker.heartbeat`) every 30 s; the
+  UI shows worker status and the container healthcheck uses the file.
+- Scanning is polling (size + mtime) at `SCAN_INTERVAL_MINUTES`; see ADR 0005 for the
+  NAS safety rails.
 
-## Resource boundaries
+## Resource bounds
 
-The scanner streams filesystem paths in batches. Inference stages batch only bounded image
-sets (`BATCH_IMAGES`, `EMBED_BATCH_SIZE`); the evaluation CLI caps its input at the requested
-sample size. Original media is path-checked against `LIBRARY_PATH` before serving. Thumbnails
-are generated separately and served by image ID.
-
-## Known limitations
-
-- Phase 0 metrics are meaningful only for the user's own representative library and labels.
-  The CLI report explicitly marks unmeasured values and uses model calibration when labeled
-  same/different pairs are unavailable; it is not a substitute for human spot-checking.
-- SQLite local mode does not provide pgvector similarity search. Use PostgreSQL for production.
-- Near-duplicate grouping currently uses exact pHash groups; it does not delete or rewrite
-  any media.
-- Semantic text/image search and VLM captions remain outside the required phases.
+The scanner streams directory entries in batches of 500; inference batches are bounded by
+`BATCH_IMAGES` / `EMBED_BATCH_SIZE`; clustering takes `CLUSTER_BATCH` crops per pass
+(N×N matrix). Originals are path-checked against `LIBRARY_PATH` before serving; all
+content routes require authentication unless `AUTH_MODE=none`.

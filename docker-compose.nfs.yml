@@ -1,0 +1,39 @@
+# Library on a remote NAS over NFS (TrueNAS, Synology, QNAP, Unraid, any Linux server).
+#
+#   docker compose -f docker-compose.yml -f docker-compose.nfs.yml up -d
+#
+# Needs in .env:  NAS_HOST=192.168.1.10   NFS_EXPORT=/mnt/tank/art
+# The Docker host needs the NFS client (Debian/Ubuntu: `apt install nfs-common`).
+# On the NAS, export the share read-only to the Docker host's IP; "maproot/mapall" is not
+# needed because the app only reads. Docker mounts the share itself when the containers
+# start, so nothing has to be in /etc/fstab, and a NAS that is down blocks startup instead
+# of silently indexing an empty folder.
+#
+# Changed an option below? Docker caches volume options: run
+#   docker compose down && docker volume rm <project>_nas_library
+services:
+  app:
+    volumes:
+      - nas_library:/library:ro
+  worker:
+    volumes:
+      - nas_library:/library:ro
+
+volumes:
+  nas_library:
+    driver: local
+    driver_opts:
+      type: nfs
+      # soft + timeo: a NAS that disappears returns I/O errors (the scanner copes) instead
+      # of hanging the worker forever. Use nfsvers=3 for older appliances.
+      o: "addr=${NAS_HOST:?set NAS_HOST in .env},nfsvers=${NFS_VERSION:-4.1},ro,soft,timeo=150,retrans=3,noatime,rsize=1048576"
+      device: ":${NFS_EXPORT:?set NFS_EXPORT in .env}"
+
+  # Optional: write the folder-per-character export back to the NAS (read-write export).
+  # Uncomment, then replace the /export line in both services with `- nas_export:/export`.
+  # nas_export:
+  #   driver: local
+  #   driver_opts:
+  #     type: nfs
+  #     o: "addr=${NAS_HOST},nfsvers=${NFS_VERSION:-4.1},rw,soft,timeo=150,retrans=3"
+  #     device: ":${NFS_EXPORT_RW}"

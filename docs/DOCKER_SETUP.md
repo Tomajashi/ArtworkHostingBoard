@@ -1,0 +1,396 @@
+# Docker setup guide (with a NAS)
+
+This guide gets Artwork Hosting Board running in Docker with your art living on a NAS.
+It covers the two common layouts, every way of reaching the NAS, GPUs, and day-2 tasks.
+
+- [1. What runs](#1-what-runs)
+- [2. Pick a layout](#2-pick-a-layout)
+- [3. Quick start (any Linux host)](#3-quick-start-any-linux-host)
+- [4. Connecting the library on a NAS](#4-connecting-the-library-on-a-nas)
+- [5. Platform recipes](#5-platform-recipes): TrueNAS SCALE · Synology · Unraid · Proxmox · Windows/macOS
+- [6. GPU acceleration](#6-gpu-acceleration)
+- [7. Reverse proxy and login](#7-reverse-proxy-and-login)
+- [8. Keeping the NAS responsive](#8-keeping-the-nas-responsive)
+- [9. Operations: updates, backups, offline models](#9-operations)
+- [10. Troubleshooting](#10-troubleshooting)
+
+---
+
+## 1. What runs
+
+| Container | Image | Job |
+| --- | --- | --- |
+| `db` | `pgvector/pgvector:0.8.0-pg16` | PostgreSQL + pgvector: metadata, job queue, embeddings |
+| `app` | this repo (`ACCEL=cpu/cuda/openvino`) | Web UI + REST API on port 8000, runs DB migrations |
+| `worker` | same image, `board worker` | Scans the library, runs WD14 / person detection / CCIP, clusters |
+
+Volumes (host path → container path):
+
+| Host (`.env`) | Container | Access | Where to put it |
+| --- | --- | --- | --- |
+| `LIBRARY_HOST_PATH` (or an NFS/SMB volume) | `/library` | **read-only** | your NAS share |
+| `DATA_HOST_PATH` | `/data` | read-write | local disk/SSD (thumbnails, crops, cache) |
+| `MODELS_HOST_PATH` | `/models` | read-write | anywhere; ~1.5 GB with default models |
+| `EXPORT_HOST_PATH` | `/export` | read-write | optional folder-per-character export |
+| `POSTGRES_HOST_PATH` | `/var/lib/postgresql/data` | read-write | **local disk only** — never SMB |
+
+The app never writes to `/library`. Sizing for the default models on CPU: 4 cores and
+8 GB RAM is comfortable (the EVA02 tagger alone uses ~3 GB). `/data` needs roughly
+70–200 KB per image (256 px grid thumbnail + 1280 px preview) plus ~10 KB per detected
+person, i.e. about 10–20 GB per 100k images.
+
+## 2. Pick a layout
+
+**A. Docker runs on the NAS itself** (TrueNAS SCALE, Synology DSM 7.2+, Unraid, QNAP).
+The art is a local folder to Docker: use a plain bind mount (`LIBRARY_HOST_PATH`). Fastest
+and simplest. The NAS CPU does the inference, so see [section 8](#8-keeping-the-nas-responsive).
+
+**B. Docker runs on another machine** (a Proxmox VM, a mini PC, a desktop with a GPU).
+The art is reached over the network with **NFS** (recommended for Linux hosts) or
+**SMB/CIFS** (works everywhere, including Docker Desktop on Windows/macOS). The compose
+overlay files make Docker mount the share itself, so no `/etc/fstab` editing is needed.
+
+## 3. Quick start (any Linux host)
+
+```bash
+# 1. Docker Engine + compose plugin (Debian/Ubuntu)
+curl -fsSL https://get.docker.com | sh
+sudo usermod -aG docker "$USER"   # log out and back in
+
+# 2. Get the app
+git clone https://github.com/Tomajashi/ArtworkHostingBoard.git
+cd ArtworkHostingBoard
+cp .env.example .env
+```
+
+Edit `.env` — the minimum:
+
+```ini
+POSTGRES_PASSWORD=pick-a-long-random-string
+LIBRARY_HOST_PATH=/path/to/your/art      # layout A; for layout B see section 4
+PUID=1000                                # a user that can READ the art
+PGID=1000
+TZ=Europe/Berlin
+```
+
+Find the right `PUID`/`PGID`: run `ls -ln /path/to/your/art` and use the numeric owner,
+or `id someuser` for a user that can read it. The container joins extra groups listed in
+`EXTRA_GIDS` (e.g. the NAS "media" group) if the files are group-readable only.
+
+```bash
+# 3. Create the writable folders with the right owner, then start
+mkdir -p data models export postgres
+sudo chown -R 1000:1000 data models export     # = PUID:PGID
+docker compose up -d --build                   # first build takes a few minutes
+
+# 4. Check everything can see the library before indexing
+docker compose exec worker board doctor
+```
+
+`board doctor` prints the uid/gid in use, whether `/library` is readable (and warns if it
+is writable), a read-speed test, writable volumes, database and model status. Fix every
+item under `problems` first.
+
+5. Open `http://<host>:8000`. With the default `AUTH_MODE=password` the first visit asks
+   you to choose a password. (Prefer to set it up front? `docker compose run --rm app
+   board passwd` prints a `PASSWORD_HASH=` line for `.env`.)
+6. **Processing → Scan library now.** The grid fills as soon as files are hashed
+   (thumbnails are made during the scan). Tagging and detection follow in the background;
+   the Processing page shows per-stage progress and an ETA. The first job downloads the
+   models (~1.5 GB) from Hugging Face unless you pre-seeded them ([section 9](#9-operations)).
+7. When crops have been clustered, **Characters → Inbox** shows groups to name. Name a
+   cluster once and every image it appears in is tagged.
+
+Prefer a prebuilt image over building? Set `APP_IMAGE=ghcr.io/tomajashi/artworkhostingboard:latest`
+in `.env` and run `docker compose pull && docker compose up -d` (images are published by
+the CI workflow on every push to `main`; `:latest-cuda` and `:latest-openvino` variants too).
+
+## 4. Connecting the library on a NAS
+
+### 4a. Bind mount (Docker on the NAS, or a share already mounted on the host)
+
+```ini
+LIBRARY_HOST_PATH=/mnt/tank/media/art       # TrueNAS
+LIBRARY_HOST_PATH=/volume1/art              # Synology
+LIBRARY_HOST_PATH=/mnt/user/art             # Unraid
+```
+
+The compose file appends `:ro`. Several shares? Mount each under `/library/<name>`
+with a small `docker-compose.override.yml` (picked up automatically):
+
+```yaml
+services:
+  app:
+    volumes:
+      - /mnt/tank/art:/library/art:ro
+      - /mnt/tank/downloads/pixiv:/library/pixiv:ro
+  worker:
+    volumes:
+      - /mnt/tank/art:/library/art:ro
+      - /mnt/tank/downloads/pixiv:/library/pixiv:ro
+```
+
+(Leave `LIBRARY_HOST_PATH` pointing at an empty folder in this case.) If one of those
+shares disappears, its files are **not** flagged missing; the scanner logs a warning
+instead.
+
+### 4b. NFS (Docker on another Linux machine) — recommended
+
+On the NAS, export the art folder **read-only** to the Docker host's IP:
+
+- **TrueNAS SCALE**: Shares → UNIX (NFS) → Add → path `/mnt/tank/media/art`,
+  *Read Only* ✓, Networks/Hosts = the Docker host. No maproot needed (only reads).
+- **Synology**: Control Panel → Shared Folder → *art* → Edit → NFS Permissions → Create:
+  hostname = Docker host IP, privilege *Read only*, squash *No mapping*, security *sys*.
+  Enable NFS v4.1 under File Services → NFS.
+- **QNAP**: Control Panel → Shared Folders → Edit Shared Folder Permission → NFS host
+  access → read only.
+
+On the Docker host:
+
+```bash
+sudo apt install nfs-common
+showmount -e 192.168.1.10                 # should list your export
+```
+
+`.env`:
+
+```ini
+NAS_HOST=192.168.1.10
+NFS_EXPORT=/mnt/tank/media/art            # Synology: /volume1/art
+NFS_VERSION=4.1                           # use 3 for older appliances
+```
+
+Start with the NFS overlay (every `docker compose` command needs both `-f` flags, or put
+`COMPOSE_FILE=docker-compose.yml:docker-compose.nfs.yml` in `.env`):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.nfs.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.nfs.yml exec worker board doctor
+```
+
+The volume uses `soft,timeo=150`: if the NAS goes away the worker gets I/O errors (and
+retries later) instead of hanging forever. File ownership on NFS is the NAS's numeric
+uid/gid, so `PUID`/`PGID` (or `EXTRA_GIDS`) must be able to read those files.
+
+### 4c. SMB / CIFS (Windows shares, any NAS, Docker Desktop)
+
+Create a NAS user with **read-only** access to the share, then on the Docker host:
+
+```bash
+sudo apt install cifs-utils     # Linux hosts only; Docker Desktop already has it
+```
+
+`.env`:
+
+```ini
+NAS_HOST=192.168.1.10
+SMB_SHARE=art                   # may include a sub-folder: art/anime
+SMB_USERNAME=artreader
+SMB_PASSWORD=no-commas-please
+SMB_VERSION=3.0                 # 2.1 for very old NAS firmware
+```
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.smb.yml up -d --build
+```
+
+The overlay mounts with `uid=PUID,gid=PGID,file_mode=0444`, so the app can always read
+what the SMB user can read. The password ends up in the Docker volume definition
+(`docker volume inspect`); use a dedicated read-only account.
+
+> Changed NFS/SMB settings later? Docker caches volume options. Run
+> `docker compose down`, `docker volume rm artworkhostingboard_nas_library`, then up again.
+
+### 4d. Host mount + bind mount (alternative)
+
+If you prefer the host OS to mount the share (e.g. it is shared with other containers),
+add it to `/etc/fstab` and bind-mount it as in 4a:
+
+```fstab
+192.168.1.10:/mnt/tank/media/art  /mnt/art  nfs4  ro,soft,timeo=150,_netdev,x-systemd.automount  0 0
+//192.168.1.10/art  /mnt/art  cifs  ro,credentials=/root/.smb-art,uid=1000,gid=1000,vers=3.0,_netdev,x-systemd.automount  0 0
+```
+
+Then protect against "the mount failed and Docker saw an empty folder":
+
+```bash
+touch /mnt/art/.artwork-board            # on the share, once
+echo "LIBRARY_SENTINEL=.artwork-board" >> .env
+```
+
+With a sentinel set, a scan refuses to run unless that file is visible. Even without it,
+the scanner refuses to flag files missing when the library is empty or when more than
+half of it vanished in one pass (`SCAN_MISSING_GUARD`).
+
+### Things that live on the NAS that you do *not* want indexed
+
+Synology `@eaDir` thumbnail folders, `#recycle`, `#snapshot`, `.zfs`, `.snapshot`,
+`$RECYCLE.BIN`, macOS `._*` files and similar are skipped by default (`SCAN_EXCLUDE`).
+
+## 5. Platform recipes
+
+### TrueNAS SCALE (24.10 Electric Eel or newer)
+
+1. **Datasets** (Datasets → Add Dataset), e.g. `tank/apps/artwork-board/{postgres,data,models,export}`.
+   Set owner of `data`, `models`, `export` to `apps` (568:568). Leave `postgres` to the
+   container (it chowns it to uid 999).
+2. **Read access to the art**: Datasets → your art dataset → Edit Permissions → add an
+   ACL entry for user `apps` (or a group you then put in `EXTRA_GIDS`) with *Read*. Do
+   not grant write.
+3. **Apps → Discover Apps → ⋮ → Install via YAML**, paste
+   [`deploy/truenas/docker-compose.yaml`](../deploy/truenas/docker-compose.yaml) and
+   replace every `CHANGE_ME` and path. It uses the prebuilt image from GHCR (the YAML
+   installer cannot build images).
+4. Open `http://truenas:30880`, set the password, run a scan.
+5. GPU: Apps → Configuration → Settings → *Install NVIDIA Drivers*, switch both images to
+   `:latest-cuda` and uncomment the worker `deploy:` block.
+
+Using the shell instead of the UI also works: put the repo on a dataset and follow
+section 3 with `PUID=568 PGID=568`.
+
+### Synology DSM 7.2+ (Container Manager)
+
+1. Create `/volume1/docker/artwork-board/{data,models,export,postgres}` in File Station.
+2. Find a user that can read the art: SSH in and run `id youruser` (typically
+   `uid=1026 gid=100(users)`). Use those as `PUID`/`PGID`.
+3. Copy the repo to `/volume1/docker/artwork-board/app`, create `.env` there with
+   `LIBRARY_HOST_PATH=/volume1/art` and the `/volume1/docker/artwork-board/...` paths.
+4. Container Manager → Project → Create → set path to the `app` folder → it detects
+   `docker-compose.yml` → Build. (Or `sudo docker compose up -d --build` over SSH.)
+5. Low-power Celeron/Ryzen-embedded models: use `TAGGER_MODEL=wd-swinv2-tagger-v3`,
+   `ONNX_THREADS=2`, and expect the first indexing run to take days for a large library.
+
+### Unraid
+
+Use the *Docker Compose Manager* plugin (or the CLI). `PUID=99`, `PGID=100`,
+`LIBRARY_HOST_PATH=/mnt/user/art`, and keep `DATA_HOST_PATH`/`POSTGRES_HOST_PATH` on the
+cache pool (`/mnt/cache/appdata/artwork-board/...`), not the array.
+
+### Proxmox VE
+
+- **VM (recommended)**: Debian 12 VM, 4+ vCPU, 8 GB RAM, Docker per section 3, library over
+  **NFS** (section 4b). GPU: PCIe passthrough of the card to the VM, install the NVIDIA
+  driver + Container Toolkit inside, then section 6.
+- **LXC**: an *unprivileged* container cannot mount NFS/SMB itself. Mount the share on the
+  Proxmox host (fstab, section 4d) and bind it in: `pct set <id> -mp0 /mnt/art,mp=/mnt/art,ro=1`.
+  In an unprivileged LXC host uids are shifted by 100000, so the files must be readable by
+  "other", or map a group with `lxc.idmap`. Enable *nesting* (and *keyctl*) for Docker.
+  GPU in LXC: bind `/dev/nvidia*` or `/dev/dri` and match driver versions with the host.
+
+### Docker Desktop (Windows / macOS)
+
+Mapped drive letters and `\\nas\share` paths are not visible to containers. Use the SMB
+overlay (section 4c) — the Docker VM mounts the share itself. Keep `data`, `models` and
+`postgres` on the local disk (the default `./data` etc. relative to the repo).
+
+## 6. GPU acceleration
+
+Optional; everything works on CPU. Only the worker uses the GPU.
+
+**NVIDIA** (driver ≥ 535 and the NVIDIA Container Toolkit on the host):
+
+```bash
+sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml exec worker board doctor
+```
+
+`onnx_providers.available` must list `CUDAExecutionProvider`. CUDA and cuDNN come from pip
+wheels inside the image, so the host needs only the driver.
+
+**Intel iGPU / Arc** (experimental, OpenVINO): find the render group with
+`stat -c %g /dev/dri/renderD128`, set `EXTRA_GIDS=<that gid>`, then
+`docker compose -f docker-compose.yml -f docker-compose.intel.yml up -d --build`.
+
+Combine overlays freely, e.g. NFS + NVIDIA:
+`-f docker-compose.yml -f docker-compose.nfs.yml -f docker-compose.gpu.yml`.
+
+## 7. Reverse proxy and login
+
+`AUTH_MODE=password` (default) protects the API, thumbnails, crops and originals. Behind
+HTTPS set `COOKIE_SECURE=true`. Example Caddyfile:
+
+```caddyfile
+art.example.lan {
+    reverse_proxy 127.0.0.1:8000
+}
+```
+
+Nginx: proxy to `http://127.0.0.1:8000` and set `client_max_body_size 10m;` (no uploads
+are needed).
+
+Single sign-on (Authelia, Authentik, oauth2-proxy): `AUTH_MODE=proxy-header`,
+`PROXY_USER_HEADER=Remote-User` (whatever your proxy sends) and
+`TRUSTED_PROXIES=<proxy IP or CIDR>` so a client on the LAN cannot forge the header.
+Do not publish port 8000 to the LAN in that case (`PORT=127.0.0.1:8000`).
+
+`AUTH_MODE=none` is only for a trusted, single-user LAN; the Settings page warns about it.
+
+## 8. Keeping the NAS responsive
+
+Indexing is CPU-heavy and reads every file a few times. On a NAS that also serves files:
+
+| Setting (`.env` or Settings page) | Effect |
+| --- | --- |
+| `ONNX_THREADS=2` (≈ half the cores) | caps CPU per inference |
+| `WORKER_CONCURRENCY=1` | one job at a time (default) |
+| `WORKER_THROTTLE_MS=200` | pause between jobs |
+| `SCAN_IO_PAUSE_MS=100`, `SCAN_THREADS=2` | gentler scans on slow disks |
+| `TAGGER_MODEL=wd-swinv2-tagger-v3` | ~3× faster than EVA02, slightly less accurate |
+| `cpus: "4"` / `mem_limit` in `docker-compose.yml` (worker) | hard limits |
+| **Processing → Pause queue** | stop claiming work (e.g. during backups) |
+
+Rescans are cheap (size + mtime comparison, no re-reading) and run every
+`SCAN_INTERVAL_MINUTES` (default 60), measured from the end of the previous scan.
+
+## 9. Operations
+
+**Update**
+
+```bash
+git pull
+docker compose up -d --build        # or: docker compose pull && docker compose up -d
+```
+
+Migrations run automatically when `app` starts. Switching `TAGGER_MODEL` etc. later? Run
+**Processing → Re-run outdated** to redo only the affected stage.
+
+**Back up** the database (everything you named and corrected lives there):
+
+```bash
+docker compose exec -T db pg_dump -U board -Fc board > artwork-board-$(date +%F).dump
+# restore into a fresh stack:
+docker compose exec -T db pg_restore -U board -d board --clean < artwork-board-2026-10-18.dump
+```
+
+`/data` (thumbnails/crops) is regenerated automatically if lost; `models` re-download.
+
+**Offline / air-gapped**: on a machine with internet,
+`docker compose run --rm worker board models download default`, copy the `models` folder
+to the server, set `ALLOW_MODEL_DOWNLOAD=false`.
+
+**Logs**: `docker compose logs -f worker`. Each worker start logs one line with the
+library path, readability, uid/gid and inference providers.
+
+**Phase 0 evaluation** on your own library (detector recall, cluster purity, threshold):
+`docker compose exec worker board eval --limit 500 --out /data/eval-report.html`, then
+open the report from the data folder. Calibrate assignment thresholds from your own named
+characters any time with **Settings → Calibrate from my data**.
+
+## 10. Troubleshooting
+
+| Symptom | Cause / fix |
+| --- | --- |
+| `exec /usr/local/bin/docker-entrypoint: no such file or directory` | Repo checked out with CRLF on Windows and an old image. Rebuild (`--build`); the Dockerfile strips CRs and `.gitattributes` keeps LF. |
+| Worker log: `/library is not readable by uid …` | `PUID`/`PGID` cannot read the share. Use the files' owner from `ls -ln`, add the group to `EXTRA_GIDS`, or for SMB check the overlay's uid/gid. |
+| Scan job fails: `library … is empty … probably not mounted` | Share not mounted (NFS/SMB down, wrong path). Nothing was changed. Fix the mount; `board doctor` shows what the container sees. |
+| Scan log: `folder 'X' was not seen at all; not flagging …` | A top-level folder/share vanished; its files are kept as-is. If you really deleted it, run **Scan** with `force_missing` (`POST /api/scan?force_missing=true`). |
+| Processing shows *Worker offline* | Worker container not running or crashed: `docker compose ps`, `docker compose logs worker`. Its healthcheck turns unhealthy after 3 min without a heartbeat. |
+| `permission denied` creating `/data/...` | Host folders not owned by `PUID:PGID`: `sudo chown -R PUID:PGID data models export`. |
+| NFS: `mount.nfs: access denied by server` | Export not allowed for the Docker host IP, or wrong path (Synology paths start with `/volume1/`). Try `NFS_VERSION=3`. |
+| SMB: `mount error(13): Permission denied` | Wrong user/password/share, or the NAS requires a different `SMB_VERSION`. Test with `sudo mount -t cifs //NAS/share /mnt/t -o username=…,ro`. |
+| Worker hangs on NFS when the NAS reboots | You are using a host `hard` mount; use the overlay or add `soft,timeo=150` to fstab. |
+| GPU not used | `board doctor` → `onnx_providers.available`. Needs the `:cuda` image (gpu overlay) and the NVIDIA Container Toolkit. |
+| Model download fails | No internet from the container or Hugging Face rate limit: set `HF_TOKEN`, or pre-seed `models/` (section 9). |
+| Thumbnails 410 *Gone* | The original file moved/vanished; the next scan finds it again by content hash. |

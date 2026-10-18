@@ -5,12 +5,28 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 AuthMode = Literal["none", "password", "proxy-header"]
 TaggerModel = Literal["wd-eva02-large-tagger-v3", "wd-swinv2-tagger-v3", "wd-v1-4-moat-tagger-v2"]
+GpuBackend = Literal["cuda", "openvino"]
+
+# Values shipped in .env.example / docker-compose.yml. A secret equal to one of these is
+# public knowledge, so it is treated as "not set" and a per-install key is generated instead.
+PLACEHOLDER_SECRETS = frozenset(
+    {"", "change-me", "replace-this-with-a-long-random-value", "changeme"}
+)
+
+# Folders NAS appliances and desktop OSes sprinkle through shares. Synology's @eaDir in
+# particular is full of JPEG thumbnails that would otherwise be indexed as artwork.
+DEFAULT_SCAN_EXCLUDE = (
+    "@eaDir,#recycle,#snapshot,@Recycle,@Recently-Snapshot,.@__thumb,.snapshot,.snapshots,"
+    ".zfs,$RECYCLE.BIN,System Volume Information,.Trash-*,.Trashes,.thumbnails,"
+    ".AppleDouble,.DS_Store,lost+found,.stfolder,.stversions"
+)
 
 
 class Settings(BaseSettings):
@@ -29,7 +45,14 @@ class Settings(BaseSettings):
     export_path: Path | None = None
 
     # --- database ---
-    database_url: str = "postgresql+psycopg://board:board@localhost:5432/board"
+    # Either a full SQLAlchemy URL, or leave it empty and set the POSTGRES_* parts (the
+    # password is URL-quoted for you, so it may contain @ : / and friends).
+    database_url: str = ""
+    postgres_host: str = "db"
+    postgres_port: int = 5432
+    postgres_user: str = "board"
+    postgres_password: str = "board"
+    postgres_db: str = "board"
     db_pool_size: int = 10
     db_max_overflow: int = 10
     db_echo: bool = False
@@ -37,26 +60,35 @@ class Settings(BaseSettings):
     # --- auth ---
     auth_mode: AuthMode = "none"
     proxy_user_header: str = "x-forwarded-user"
-    session_secret: str = "change-me"
+    # Comma-separated IPs/CIDRs allowed to set PROXY_USER_HEADER. Empty = trust any client,
+    # which is only safe when the app port is not reachable except through the proxy.
+    trusted_proxies: str = ""
+    session_secret: str = ""
     # pbkdf2_sha256$<iterations>$<salt>$<hash>, as printed by `board passwd`
     password_hash: str = ""
+    cookie_secure: bool = False  # set true when served over HTTPS
     # comma-separated origins for the SPA when it is not served by this app
     cors_origins: str = ""
 
     # --- models ---
     tagger_model: TaggerModel = "wd-eva02-large-tagger-v3"
-    detector_model: str = "person_detect_v1.1_n"
+    detector_model: str = "person_detect_v1.3_s"
     embed_model: str = "ccip-caformer-24-randaug-pruned"
     use_gpu: bool = False
-    providers: str = (
-        ""  # comma separated override, e.g. "CUDAExecutionProvider,CPUExecutionProvider"
-    )
+    gpu_backend: GpuBackend = "cuda"  # cuda (NVIDIA) | openvino (Intel iGPU/Arc)
+    gpu_device_id: int = 0
+    openvino_device: str = "GPU"  # GPU | CPU | AUTO | NPU
+    # comma separated override, e.g. "CUDAExecutionProvider,CPUExecutionProvider"
+    providers: str = ""
+    # Threads per ONNX inference; 0 lets ONNX Runtime use every core. On a NAS that also
+    # serves files, half the cores keeps SMB/NFS responsive while indexing.
+    onnx_threads: int = 0
     # Set false for a fully offline box: drop the model files into /models/<key>/ yourself.
     allow_model_download: bool = True
     hf_token: str = ""
-    detector_backend: str = "auto"  # auto | imgutils | onnx | whole_image
-    embed_backend: str = "auto"  # auto | imgutils | onnx | fallback
-    # JSON map of extra download URLs, e.g. MODEL_OVERRIDES='{"yolov8n.onnx":"https://my.nas/yolo.onnx"}'
+    detector_backend: str = "auto"  # auto | onnx | imgutils | whole_image
+    embed_backend: str = "auto"  # auto | onnx | imgutils | fallback
+    # JSON map of key -> local path, e.g. MODEL_OVERRIDES='{"person_detect_v1.3_s":"/models/my"}'
     model_overrides: dict[str, str] = {}
 
     # --- tag thresholds (applied at read time; raw scores are stored) ---
@@ -76,11 +108,13 @@ class Settings(BaseSettings):
     # same-threshold for ccip-caformer-24-randaug-pruned is 0.1785. Cosine similarity is
     # only used for candidate retrieval and for the degraded fallback embedder.
     cluster_min_size: int = 3
+    cluster_min_samples: int = 2  # OPTICS neighbourhood size (CCIP's own default is 5)
     inbox_min_size: int = 3
     cluster_method: str = "optics"  # optics | dbscan | cosine
     cluster_batch: int = 1500  # detections per clustering pass (NxN matrix size)
     cluster_cosine_eps: float = 0.30  # eps when clustering on cosine distance
-    cluster_name_majority: float = 0.60  # WD14 character agreement needed to auto-name
+    cluster_name_majority: float = 0.60  # weak-label agreement needed to suggest/merge a name
+    cluster_interval_minutes: int = 360  # periodic re-clustering of the unassigned pool
     assign_confirm_diff: float = 0.14  # CCIP difference <= this -> auto-assign
     assign_suggest_diff: float = 0.22  # CCIP difference <= this -> suggestion
     assign_confirm_sim: float = 0.62  # cosine equivalents (fallback embedder)
@@ -89,13 +123,31 @@ class Settings(BaseSettings):
     weak_label_min_sim: float = 0.85  # WD character score that counts as a weak label
     auto_accept_confidence: float = 0.90  # bulk-accept floor when a job asks for auto-accept
 
+    # --- scanner (network shares) ---
+    scan_interval_minutes: int = 30
+    scan_exclude: str = DEFAULT_SCAN_EXCLUDE
+    scan_follow_symlinks: bool = False
+    # A scan that would flag more than this fraction of known files as missing is assumed to
+    # be looking at an unmounted/empty share and refuses to flag anything.
+    scan_missing_guard: float = 0.5
+    # Optional file that must exist in the library root (e.g. ".artwork-board") before a
+    # scan is trusted. Protects against an NFS/SMB mount that silently failed.
+    library_sentinel: str = ""
+    scan_io_pause_ms: int = 0  # sleep between scan batches to go easy on the NAS
+    scan_threads: int = 4  # parallel file reads while hashing (hides NFS/SMB latency)
+
     # --- pipeline ---
     worker_concurrency: int = 2
     worker_throttle_ms: int = 0
-    scan_interval_minutes: int = 30
     batch_images: int = 16
     max_image_pixels: int = 64_000_000  # decompression-bomb guard
     max_image_bytes: int = 120_000_000
+
+    # --- dedup / export ---
+    dedup_max_distance: int = 4  # pHash Hamming distance that still counts as "same art"
+    # Host path that /library corresponds to, so exported symlinks resolve outside Docker.
+    export_symlink_root: str = ""
+    export_allow_copy: bool = False  # never silently duplicate a library onto the NAS
 
     # --- thumbnails ---
     thumb_size: int = 256
@@ -105,6 +157,7 @@ class Settings(BaseSettings):
     # Safe mode hides anything above this WD14 rating level.
     safe_rating_ceiling: str = "sensitive"  # general | sensitive | questionable | explicit
     safe_mode_default: bool = False
+    safe_mode_style: str = "hide"  # hide | blur
 
     # --- api ---
     page_size_default: int = 60
@@ -115,6 +168,21 @@ class Settings(BaseSettings):
     def _expand(cls, v: Path) -> Path:
         return Path(str(v)).expanduser()
 
+    @field_validator("export_path", mode="before")
+    @classmethod
+    def _blank_is_none(cls, v):
+        return None if v is None or str(v).strip() == "" else v
+
+    @model_validator(mode="after")
+    def _assemble_database_url(self) -> Settings:
+        if not self.database_url:
+            self.database_url = (
+                f"postgresql+psycopg://{quote(self.postgres_user, safe='')}:"
+                f"{quote(self.postgres_password, safe='')}@{self.postgres_host}:"
+                f"{self.postgres_port}/{quote(self.postgres_db, safe='')}"
+            )
+        return self
+
     @property
     def thumb_dir(self) -> Path:
         return self.data_path / "thumbs"
@@ -124,9 +192,23 @@ class Settings(BaseSettings):
         return self.data_path / "cache"
 
     @property
+    def crop_dir(self) -> Path:
+        return self.data_path / "crops"
+
+    @property
+    def scan_exclude_patterns(self) -> list[str]:
+        return [p.strip() for p in self.scan_exclude.split(",") if p.strip()]
+
+    @property
+    def session_secret_is_set(self) -> bool:
+        return self.session_secret.strip() not in PLACEHOLDER_SECRETS
+
+    @property
     def onnx_providers(self) -> list[str]:
         if self.providers:
             return [p.strip() for p in self.providers.split(",") if p.strip()]
+        if self.use_gpu and self.gpu_backend == "openvino":
+            return ["OpenVINOExecutionProvider", "CPUExecutionProvider"]
         if self.use_gpu:
             return ["CUDAExecutionProvider", "CPUExecutionProvider"]
         return ["CPUExecutionProvider"]

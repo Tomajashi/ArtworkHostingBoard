@@ -135,8 +135,8 @@ def test_deleted_files_are_flagged_not_removed(make_image, session, library):
     assert stats.missing == 1
     assert session.query(Image).count() == 2
     flags = dict(session.execute(select(ImagePath.path, ImagePath.flag)).all())
-    assert flags[str(gone)] == PathFlag.missing
-    assert flags[str(keep)] == PathFlag.ok
+    assert flags[gone.as_posix()] == PathFlag.missing
+    assert flags[keep.as_posix()] == PathFlag.ok
 
 
 def test_unreadable_files_are_reported_and_skipped(make_image, session, library):

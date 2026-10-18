@@ -1,0 +1,464 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { MouseEvent as ReactMouseEvent, useEffect, useRef, useState } from "react";
+import {
+  api,
+  del,
+  DetectionItem,
+  fileUrl,
+  formatBytes,
+  ImageDetail,
+  post,
+  pretty,
+  ratingAbove,
+  thumbUrl,
+} from "../api";
+import { useNotice } from "../notice";
+import { searchFor } from "../router";
+import { useSafeMode } from "../safe";
+import { TagInput } from "./TagInput";
+
+type Box = { x: number; y: number; w: number; h: number };
+
+const CATEGORY_ORDER = ["character", "series", "artist", "general", "meta", "custom"];
+
+export function DetailModal({
+  id,
+  ids,
+  onClose,
+  onNavigate,
+}: {
+  id: number;
+  ids: number[];
+  onClose: () => void;
+  onNavigate: (id: number) => void;
+}) {
+  const qc = useQueryClient();
+  const notice = useNotice();
+  const safe = useSafeMode();
+  const [exif, setExif] = useState(false);
+  const [drawMode, setDrawMode] = useState(false);
+  const [draft, setDraft] = useState<Box | null>(null);
+  const [activeBox, setActiveBox] = useState<number | null>(null);
+  const [newTag, setNewTag] = useState("");
+  const [newCategory, setNewCategory] = useState("general");
+  const [reveal, setReveal] = useState(false);
+  const frame = useRef<HTMLDivElement>(null);
+  const start = useRef<{ x: number; y: number } | null>(null);
+
+  const detail = useQuery({
+    queryKey: ["image", id, exif],
+    queryFn: () => api<ImageDetail>(`/api/images/${id}?exif=${exif}`),
+  });
+  const refresh = () => {
+    void qc.invalidateQueries({ queryKey: ["image", id] });
+    void qc.invalidateQueries({ queryKey: ["search"] });
+    void qc.invalidateQueries({ queryKey: ["clusters"] });
+    void qc.invalidateQueries({ queryKey: ["inbox"] });
+  };
+  const run = useMutation({
+    mutationFn: (fn: () => Promise<unknown>) => fn(),
+    onSuccess: refresh,
+    onError: (e) => notice(e.message),
+  });
+
+  const index = ids.indexOf(id);
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.target as HTMLElement)?.tagName === "INPUT") return;
+      if (event.key === "Escape") onClose();
+      if (event.key === "ArrowRight" && index >= 0 && index < ids.length - 1) onNavigate(ids[index + 1]);
+      if (event.key === "ArrowLeft" && index > 0) onNavigate(ids[index - 1]);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose, onNavigate, ids, index]);
+  useEffect(() => {
+    setActiveBox(null);
+    setDraft(null);
+    setReveal(false);
+  }, [id]);
+
+  const point = (event: ReactMouseEvent) => {
+    const rect = frame.current!.getBoundingClientRect();
+    return {
+      x: Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)),
+      y: Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height)),
+    };
+  };
+  const onDown = (event: ReactMouseEvent) => {
+    if (!drawMode) return;
+    event.preventDefault();
+    start.current = point(event);
+    setDraft({ ...start.current, w: 0, h: 0 });
+  };
+  const onMove = (event: ReactMouseEvent) => {
+    if (!drawMode || !start.current) return;
+    const p = point(event);
+    setDraft({
+      x: Math.min(p.x, start.current.x),
+      y: Math.min(p.y, start.current.y),
+      w: Math.abs(p.x - start.current.x),
+      h: Math.abs(p.y - start.current.y),
+    });
+  };
+  const onUp = () => {
+    start.current = null;
+    if (draft && (draft.w < 0.02 || draft.h < 0.02)) setDraft(null);
+  };
+
+  const data = detail.data;
+  const blurred =
+    !reveal && data && safe.enabled && safe.style === "blur" && ratingAbove(data.rating, safe.ceiling);
+  const artists = data?.tags.artist ?? [];
+  const activeDetection = data?.detections.find((d) => d.id === activeBox) ?? null;
+
+  return (
+    <div
+      className="modal-backdrop"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <section className="detail-modal" role="dialog" aria-label={`Image ${id}`}>
+        <button className="modal-close" onClick={onClose} aria-label="Close">
+          ×
+        </button>
+        {detail.isLoading && <div className="center">Loading image…</div>}
+        {detail.isError && <p className="error">{detail.error.message}</p>}
+        {data && (
+          <>
+            <div className="detail-image-wrap">
+              {index > 0 && (
+                <button className="nav-arrow left" onClick={() => onNavigate(ids[index - 1])} aria-label="Previous">
+                  ‹
+                </button>
+              )}
+              <div
+                className={`img-frame${drawMode ? " drawing" : ""}`}
+                ref={frame}
+                onMouseDown={onDown}
+                onMouseMove={onMove}
+                onMouseUp={onUp}
+                onMouseLeave={onUp}
+              >
+                <img
+                  className={`detail-image${blurred ? " blurred" : ""}`}
+                  src={thumbUrl(id, 1280)}
+                  alt={`Artwork ${id}`}
+                  draggable={false}
+                  onClick={() => blurred && setReveal(true)}
+                />
+                {!blurred &&
+                  data.detections
+                    .filter((d) => d.status !== "rejected")
+                    .map((d) => (
+                      <button
+                        key={d.id}
+                        className={`bbox status-${d.status}${activeBox === d.id ? " active" : ""}`}
+                        style={{ left: `${d.x * 100}%`, top: `${d.y * 100}%`, width: `${d.w * 100}%`, height: `${d.h * 100}%` }}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          if (!drawMode) setActiveBox(activeBox === d.id ? null : d.id);
+                        }}
+                        title={d.character ? pretty(d.character) : `Unassigned (${d.status})`}
+                      >
+                        <span className="bbox-label">
+                          {d.character ? pretty(d.character) : d.status === "ignored" ? "ignored" : "?"}
+                          {d.status === "suggested" ? " ?" : ""}
+                        </span>
+                      </button>
+                    ))}
+                {draft && (
+                  <div
+                    className="bbox draft"
+                    style={{ left: `${draft.x * 100}%`, top: `${draft.y * 100}%`, width: `${draft.w * 100}%`, height: `${draft.h * 100}%` }}
+                  />
+                )}
+                {blurred && (
+                  <span className="blur-cover big" onClick={() => setReveal(true)}>
+                    {data.rating} · click to reveal
+                  </span>
+                )}
+              </div>
+              {index >= 0 && index < ids.length - 1 && (
+                <button className="nav-arrow right" onClick={() => onNavigate(ids[index + 1])} aria-label="Next">
+                  ›
+                </button>
+              )}
+              <div className="image-toolbar">
+                <button className={`secondary${drawMode ? " on" : ""}`} onClick={() => { setDrawMode(!drawMode); setDraft(null); setActiveBox(null); }}>
+                  {drawMode ? "Cancel drawing" : "＋ Add missing character"}
+                </button>
+                <span className="muted">
+                  {data.detections.filter((d) => d.status !== "rejected").length} people · click a box to fix it
+                </span>
+              </div>
+              {draft && !start.current && draft.w > 0.02 && (
+                <NewBoxPopover
+                  onSave={(name) =>
+                    run.mutate(async () => {
+                      await post(`/api/images/${id}/detections`, { ...draft, name: name || undefined });
+                      setDraft(null);
+                      setDrawMode(false);
+                      notice(name ? `Added ${name}.` : "Box added; it will be clustered.");
+                    })
+                  }
+                  onCancel={() => setDraft(null)}
+                />
+              )}
+              {activeDetection && (
+                <DetectionPopover
+                  detection={activeDetection}
+                  onClose={() => setActiveBox(null)}
+                  onAction={(fn) => run.mutate(fn)}
+                />
+              )}
+            </div>
+            <aside className="detail-info">
+              <p className="eyebrow">IMAGE #{id}</p>
+              <h2>{data.path?.split(/[\\/]/).pop() || `Artwork ${id}`}</h2>
+              <p>
+                {data.width} × {data.height} · {formatBytes(data.size_bytes)} · {data.format} ·{" "}
+                <span className={`rating r-${data.rating}`}>{data.rating}</span>
+                {data.missing && <span className="error"> · file missing</span>}
+              </p>
+              <div className="button-row">
+                <button
+                  className="secondary"
+                  onClick={() => run.mutate(() => post(`/api/images/${id}/favorite?favorite=${!data.favorite}`))}
+                >
+                  {data.favorite ? "★ Favourited" : "☆ Favourite"}
+                </button>
+                <a className="secondary" href={fileUrl(id)} target="_blank" rel="noreferrer">
+                  Original
+                </a>
+                <a className="secondary" href={fileUrl(id, true)}>
+                  Download
+                </a>
+              </div>
+              {artists.length > 0 && (
+                <p className="more-by">
+                  More by{" "}
+                  {artists.map((a) => (
+                    <a key={a.id} href="#" onClick={(e) => { e.preventDefault(); onClose(); searchFor(`artist:${a.name}`); }}>
+                      {pretty(a.name)}
+                    </a>
+                  ))}
+                </p>
+              )}
+              <form
+                className="add-tag"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (!newTag.trim()) return;
+                  run.mutate(async () => {
+                    await post(`/api/images/${id}/tags`, { name: newTag.trim(), category: newCategory });
+                    setNewTag("");
+                  });
+                }}
+              >
+                <select value={newCategory} onChange={(e) => setNewCategory(e.target.value)} aria-label="Category">
+                  {CATEGORY_ORDER.map((c) => (
+                    <option key={c}>{c}</option>
+                  ))}
+                </select>
+                <TagInput
+                  value={newTag}
+                  onChange={setNewTag}
+                  single
+                  placeholder="Add a tag"
+                  category={newCategory === "general" ? undefined : newCategory}
+                />
+                <button className="primary">Add</button>
+              </form>
+              <div className="tag-groups">
+                {CATEGORY_ORDER.filter((c) => data.tags[c]?.length).map((category) => (
+                  <div key={category}>
+                    <h3>{category}</h3>
+                    <div className="tag-cloud">
+                      {data.tags[category].map((tag) => (
+                        <span className={`chip cat-${category}`} key={`${category}-${tag.id}`}>
+                          <a
+                            href="#"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              onClose();
+                              searchFor(["character", "artist", "series"].includes(category) ? `${category}:${tag.name}` : tag.name);
+                            }}
+                            title={tag.source ? `from ${tag.source}` : undefined}
+                          >
+                            {pretty(tag.name)}
+                          </a>
+                          {tag.source !== "implied" && (
+                            <button
+                              aria-label={`Remove ${tag.name}`}
+                              title="Remove (remembered: it will not be re-applied)"
+                              onClick={() => run.mutate(() => del(`/api/images/${id}/tags/${tag.id}`))}
+                            >
+                              ×
+                            </button>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+                {Object.values(data.suggested_tags).flat().length > 0 && (
+                  <div>
+                    <h3>suggested (needs review)</h3>
+                    <div className="tag-cloud">
+                      {Object.values(data.suggested_tags)
+                        .flat()
+                        .map((tag) => (
+                          <span className="chip suggested" key={`s-${tag.id}`}>
+                            {pretty(tag.name)}?
+                          </span>
+                        ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+              {data.versions.length > 0 && (
+                <Strip title={`Other versions (${data.versions.length})`} ids={data.versions} onPick={onNavigate} />
+              )}
+              {data.similar.length > 0 && <Strip title="Visually similar" ids={data.similar} onPick={onNavigate} />}
+              {data.collections.length > 0 && <p className="muted">In collections: {data.collections.join(", ")}</p>}
+              <details onToggle={(e) => (e.currentTarget as HTMLDetailsElement).open && setExif(true)}>
+                <summary>File details</summary>
+                {data.paths.map((p) => (
+                  <p key={p.path} className={p.flag !== "ok" ? "error" : ""}>
+                    {p.path} {p.flag !== "ok" ? `(${p.flag}${p.error ? `: ${p.error}` : ""})` : ""}
+                  </p>
+                ))}
+                <p className="muted">
+                  tagger: {data.tag_model ?? "pending"} · detector: {data.detect_model ?? "pending"}
+                </p>
+                {exif && <pre>{Object.keys(data.exif).length ? JSON.stringify(data.exif, null, 2) : "No embedded metadata."}</pre>}
+                <button
+                  className="secondary"
+                  onClick={() =>
+                    run.mutate(async () => {
+                      await post(`/api/images/${id}/reprocess?stages=tag&stages=detect`);
+                      notice("Re-processing queued.");
+                    })
+                  }
+                >
+                  Re-run tagging + detection
+                </button>
+              </details>
+            </aside>
+          </>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function Strip({ title, ids, onPick }: { title: string; ids: number[]; onPick: (id: number) => void }) {
+  return (
+    <div className="strip">
+      <h3>{title}</h3>
+      <div className="strip-row">
+        {ids.slice(0, 12).map((other) => (
+          <button key={other} onClick={() => onPick(other)}>
+            <img loading="lazy" src={thumbUrl(other)} alt={`Image ${other}`} />
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function NewBoxPopover({ onSave, onCancel }: { onSave: (name: string) => void; onCancel: () => void }) {
+  const [name, setName] = useState("");
+  return (
+    <div className="popover">
+      <b>Who is this?</b>
+      <TagInput value={name} onChange={setName} single category="character" placeholder="character name (optional)" autoFocus onSubmit={(v) => onSave(v.trim())} />
+      <div className="button-row">
+        <button className="primary" onClick={() => onSave(name.trim())}>
+          Save box
+        </button>
+        <button className="clear" onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function DetectionPopover({
+  detection,
+  onClose,
+  onAction,
+}: {
+  detection: DetectionItem;
+  onClose: () => void;
+  onAction: (fn: () => Promise<unknown>) => void;
+}) {
+  const [name, setName] = useState("");
+  const decide = (body: Record<string, unknown>) =>
+    onAction(async () => {
+      await post(`/api/detections/${detection.id}/decision`, body);
+      onClose();
+    });
+  return (
+    <div className="popover">
+      <div className="popover-head">
+        <b>{detection.character ? pretty(detection.character) : "Unknown character"}</b>
+        <span className={`status-pill s-${detection.status}`}>{detection.status}</span>
+        <button className="clear" onClick={onClose} aria-label="Close">
+          ×
+        </button>
+      </div>
+      <p className="muted">
+        {detection.detector === "manual" ? "drawn by hand" : `detector ${((detection.detector_score ?? 0) * 100).toFixed(0)}%`}
+        {detection.confidence ? ` · match ${(detection.confidence * 100).toFixed(0)}%` : ""}
+        {detection.weak_label ? ` · WD14 thinks: ${pretty(detection.weak_label)}` : ""}
+      </p>
+      <TagInput
+        value={name}
+        onChange={setName}
+        single
+        category="character"
+        placeholder="assign to character…"
+        autoFocus
+        onSubmit={(v) => v.trim() && decide({ action: "accept", name: v.trim() })}
+      />
+      <div className="button-row wrap">
+        {name.trim() && (
+          <button className="primary" onClick={() => decide({ action: "accept", name: name.trim() })}>
+            Assign
+          </button>
+        )}
+        {detection.status === "suggested" && detection.character && (
+          <button className="primary" onClick={() => decide({ action: "accept" })}>
+            ✓ Yes, {pretty(detection.character)}
+          </button>
+        )}
+        <button className="secondary" onClick={() => decide({ action: "reject" })} title="Not a character / false detection">
+          Not a character
+        </button>
+        <button className="secondary" onClick={() => decide({ action: "ignore" })} title="A real person, but an extra">
+          Ignore
+        </button>
+        {detection.status !== "unassigned" && (
+          <button className="secondary" onClick={() => decide({ action: "undo" })} title="Back to the unassigned pool">
+            Undo
+          </button>
+        )}
+        <button
+          className="clear danger"
+          onClick={() =>
+            onAction(async () => {
+              await del(`/api/detections/${detection.id}`);
+              onClose();
+            })
+          }
+        >
+          Delete box
+        </button>
+      </div>
+    </div>
+  );
+}

@@ -30,6 +30,7 @@ NUMERIC_KEYS: dict[str, tuple[str, float | None, float | None]] = {
     "min_crop_pixels": ("int", 8, 1024),
     "embed_batch_size": ("int", 1, 256),
     "cluster_min_size": ("int", 1, 50),
+    "cluster_min_samples": ("int", 1, 50),
     "inbox_min_size": ("int", 1, 50),
     "cluster_batch": ("int", 100, 20000),
     "cluster_cosine_eps": ("float", 0.01, 2.0),
@@ -42,7 +43,13 @@ NUMERIC_KEYS: dict[str, tuple[str, float | None, float | None]] = {
     "weak_label_min_sim": ("float", 0.0, 1.0),
     "auto_accept_confidence": ("float", 0.0, 1.0),
     "worker_throttle_ms": ("int", 0, 60000),
-    "scan_interval_minutes": ("int", 0, 24 * 60),
+    "scan_interval_minutes": ("int", 0, 7 * 24 * 60),
+    "cluster_interval_minutes": ("int", 0, 7 * 24 * 60),
+    "scan_threads": ("int", 1, 32),
+    "scan_io_pause_ms": ("int", 0, 60000),
+    "scan_missing_guard": ("float", 0.0, 1.0),
+    "dedup_max_distance": ("int", 0, 16),
+    "onnx_threads": ("int", 0, 256),
     "batch_images": ("int", 1, 128),
     "thumb_size": ("int", 64, 1024),
     "preview_size": ("int", 256, 4096),
@@ -54,6 +61,7 @@ NUMERIC_KEYS: dict[str, tuple[str, float | None, float | None]] = {
 CHOICE_KEYS: dict[str, tuple[str, ...]] = {
     "cluster_method": ("optics", "dbscan", "cosine"),
     "safe_rating_ceiling": ("general", "sensitive", "questionable", "explicit"),
+    "safe_mode_style": ("hide", "blur"),
     "detector_backend": ("auto", "imgutils", "onnx", "whole_image"),
     "embed_backend": ("auto", "imgutils", "onnx", "fallback"),
     "tagger_model": ("wd-eva02-large-tagger-v3", "wd-swinv2-tagger-v3", "wd-v1-4-moat-tagger-v2"),
@@ -63,6 +71,15 @@ BOOL_KEYS: tuple[str, ...] = ("safe_mode_default", "use_gpu")
 
 # Free-text model keys: changing any of these means the loaded ONNX sessions are stale.
 MODEL_KEYS: tuple[str, ...] = ("tagger_model", "detector_model", "embed_model")
+# Everything that requires dropping cached models/sessions when it changes.
+RELOAD_KEYS: tuple[str, ...] = MODEL_KEYS + (
+    "use_gpu",
+    "onnx_threads",
+    "detector_backend",
+    "embed_backend",
+)
+# Changing these re-materialises WD14 tags from stored scores (no inference).
+RETHRESHOLD_KEYS: tuple[str, ...] = ("general_threshold", "character_threshold")
 
 RUNTIME_KEYS: tuple[str, ...] = tuple(
     dict.fromkeys(tuple(NUMERIC_KEYS) + tuple(CHOICE_KEYS) + BOOL_KEYS + MODEL_KEYS)
@@ -181,6 +198,8 @@ __all__ = [
     "BOOL_KEYS",
     "CHOICE_KEYS",
     "MODEL_KEYS",
+    "RELOAD_KEYS",
+    "RETHRESHOLD_KEYS",
     "NUMERIC_KEYS",
     "RUNTIME_KEYS",
     "apply_overrides",

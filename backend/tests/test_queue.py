@@ -127,13 +127,14 @@ def test_pause_resume_and_cancel(session):
     assert running is not None
     session.commit()
 
-    assert queue.pause_all(session) == 3  # 2 pending + 1 running
+    assert queue.pause_all(session) == 2  # pending ones park; the running one finishes
     session.commit()
     assert queue.claim(session) is None
 
-    assert queue.resume_all(session) == 3
+    assert queue.resume_all(session) == 2
     session.commit()
-    assert queue.cancel_all(session) == 3
+    assert queue.cancel_all(session) == 2
     session.commit()
     assert queue.claim(session) is None
-    assert session.query(queue.Job).filter(queue.Job.status == JobStatus.cancelled).count() == 3
+    assert session.query(queue.Job).filter(queue.Job.status == JobStatus.cancelled).count() == 2
+    assert session.query(queue.Job).filter(queue.Job.status == JobStatus.running).count() == 1

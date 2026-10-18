@@ -7,19 +7,32 @@ venv/
 .ruff_cache/
 *.egg-info/
 
-# Local runtime data
-data/
-models/
+# Local runtime data (docker-compose.yml host-path defaults)
+/data/
+/models/
+/library/
+/export/
+/postgres/
+*.db
 *.log
+
+# Build output: the Docker image builds the SPA itself (npm run build -> backend/static)
+backend/static/
+frontend/dist/
+frontend/.vite/
+frontend/tsconfig.tsbuildinfo
+frontend/test-results/
+frontend/playwright-report/
 
 # Node
 node_modules/
-frontend/dist/
-frontend/.vite/
 
 # Env / secrets
 .env
 .env.local
+
+# Local tooling
+.claude/launch.json
 
 # OS
 Thumbs.db

@@ -45,6 +45,7 @@ class Probe:
     sha256: str
     phash: str
     phash_int: int
+    thumb: Image.Image | None = None  # small RGB rendition, so the grid works pre-tagging
 
 
 class ImageReadError(Exception):
@@ -107,28 +108,52 @@ def open_image(path: Path) -> Image.Image:
         raise ImageReadError(f"decode failed: {exc}") from exc
 
 
-def probe(path: Path) -> Probe:
-    """One pass: hash + decode metadata + perceptual hash."""
-    size_bytes = path.stat().st_size
+def probe(path: Path, *, want_thumb: int | None = None) -> Probe:
+    """One read of the file: content hash + metadata + perceptual hash (+ small thumbnail).
+
+    The bytes are read once and decoded from memory, which halves the traffic a scan puts
+    on a NAS compared to hashing and decoding separately. JPEGs are decoded at reduced
+    scale (``draft``) because a pHash and a 256 px thumbnail never need full resolution.
+    """
+    try:
+        size_bytes = path.stat().st_size
+    except OSError as exc:
+        raise ImageReadError(f"stat failed: {exc}") from exc
     if size_bytes > settings.max_image_bytes:
         raise ImageReadError(f"file too large ({size_bytes} bytes)")
-
-    sha = sha256_file(path)
     try:
-        with Image.open(path) as img:
-            img.load()
+        blob = path.read_bytes()
+    except OSError as exc:
+        raise ImageReadError(f"read failed: {exc}") from exc
+    sha = hashlib.sha256(blob).hexdigest()
+
+    thumb: Image.Image | None = None
+    try:
+        with Image.open(io.BytesIO(blob)) as img:
             width, height = img.size
             fmt = (img.format or path.suffix.lstrip(".")).lower()
-            has_alpha = img.mode in ("RGBA", "LA", "P") and (
-                img.mode != "P" or "transparency" in img.info
+            has_alpha = img.mode in ("RGBA", "LA", "PA") or (
+                img.mode == "P" and "transparency" in img.info
             )
             if width * height > settings.max_image_pixels:
                 raise ImageReadError(f"too many pixels ({width}x{height})")
-            ph = imagehash.phash(to_rgb(img), hash_size=8)
+            if img.format == "JPEG":
+                target = max(want_thumb or 0, 64)
+                img.draft("RGB", (target, target))
+            img.load()
+            rgb = to_rgb(img)
+            ph = imagehash.phash(rgb, hash_size=8)
+            if want_thumb:
+                rgb.thumbnail((want_thumb, want_thumb), Image.Resampling.LANCZOS)
+                thumb = rgb
     except ImageReadError:
         raise
+    except Image.DecompressionBombError as exc:
+        raise ImageReadError(f"decompression bomb: {exc}") from exc
     except Exception as exc:
         raise ImageReadError(f"decode failed: {exc}") from exc
+    finally:
+        del blob
 
     phash = str(ph)
     return Probe(
@@ -140,6 +165,7 @@ def probe(path: Path) -> Probe:
         sha256=sha,
         phash=phash,
         phash_int=to_signed64(int(phash, 16)),
+        thumb=thumb,
     )
 
 

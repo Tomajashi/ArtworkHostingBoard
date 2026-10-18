@@ -13,6 +13,7 @@ import json
 import logging
 import shutil
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -66,7 +67,7 @@ REGISTRY: dict[str, ModelSpec] = {
         repo="deepghs/anime_person_detection",
         subdir="person_detect_v1.1_n",
         files=("model.onnx", "labels.json", "threshold.json"),
-        license="AGPL-3.0 (Ultralytics YOLOv8)",
+        license="MIT (model card); trained with Ultralytics YOLOv8 (AGPL-3.0)",
         notes="Nano model: fastest, class-agnostic person detector.",
         extra={"imgutils": {"version": "v1.1", "level": "n"}},
     ),
@@ -75,7 +76,7 @@ REGISTRY: dict[str, ModelSpec] = {
         repo="deepghs/anime_person_detection",
         subdir="person_detect_v1.1_s",
         files=("model.onnx", "labels.json", "threshold.json"),
-        license="AGPL-3.0 (Ultralytics YOLOv8)",
+        license="MIT (model card); trained with Ultralytics YOLOv8 (AGPL-3.0)",
         notes="Small model: better recall than nano.",
         extra={"imgutils": {"version": "v1.1", "level": "s"}},
     ),
@@ -84,9 +85,18 @@ REGISTRY: dict[str, ModelSpec] = {
         repo="deepghs/anime_person_detection",
         subdir="person_detect_v1.2_s",
         files=("model.onnx", "labels.json", "threshold.json"),
-        license="AGPL-3.0 (Ultralytics YOLOv8)",
+        license="MIT (model card); trained with Ultralytics YOLOv8 (AGPL-3.0)",
         notes="Newer small model.",
         extra={"imgutils": {"version": "v1.2", "level": "s"}},
+    ),
+    "person_detect_v1.3_s": ModelSpec(
+        kind="detector",
+        repo="deepghs/anime_person_detection",
+        subdir="person_detect_v1.3_s",
+        files=("model.onnx", "labels.json", "threshold.json"),
+        license="MIT (model card); trained with Ultralytics YOLOv8 (AGPL-3.0)",
+        notes="Default. Newest small model (~45 MB, F1 0.86); good recall on group shots.",
+        extra={"imgutils": {"version": "v1.3", "level": "s"}},
     ),
     # --- CCIP character embedders (7eu7d7 CCIP, OpenRAIL) ---
     "ccip-caformer-24-randaug-pruned": ModelSpec(
@@ -261,41 +271,91 @@ def _download(spec: ModelSpec, filename: str, dest: Path) -> Path:
 
 # --------------------------------------------------------------------- onnx session cache
 
-_SESSIONS: dict[tuple[str, str], Any] = {}
+_SESSIONS: dict[tuple[str, tuple[str, ...], int], Any] = {}
+_SESSION_LOCK = threading.Lock()
+_PRELOADED = False
+
+
+def _preload_cuda(ort: Any) -> None:
+    """Load the pip-installed CUDA/cuDNN wheels (``onnxruntime-gpu[cuda,cudnn]``) once."""
+    global _PRELOADED
+    if _PRELOADED:
+        return
+    _PRELOADED = True
+    preload = getattr(ort, "preload_dlls", None)
+    if preload is None:
+        return
+    try:
+        preload()
+    except Exception as exc:  # noqa: BLE001 - a missing GPU must never break CPU inference
+        log.warning("CUDA libraries could not be preloaded (%s); CPU will be used", exc)
+
+
+def resolve_providers(available: set[str]) -> list[Any]:
+    """Map settings to the ONNX Runtime provider list, always ending with CPU."""
+    providers: list[Any] = []
+    for name in settings.onnx_providers:
+        if name not in available:
+            continue
+        if name == "CUDAExecutionProvider":
+            providers.append(("CUDAExecutionProvider", {"device_id": settings.gpu_device_id}))
+        elif name == "OpenVINOExecutionProvider":
+            providers.append(
+                ("OpenVINOExecutionProvider", {"device_type": settings.openvino_device})
+            )
+        else:
+            providers.append(name)
+    if "CPUExecutionProvider" not in [p if isinstance(p, str) else p[0] for p in providers]:
+        providers.append("CPUExecutionProvider")
+    return providers
 
 
 def onnx_session(path: Path, *, intra_op_threads: int | None = None):
     """Cached InferenceSession. ONNX Runtime sessions are thread-safe for Run()."""
     import onnxruntime as ort
 
-    key = (str(path.resolve()), settings.onnx_providers)
-    cached = _SESSIONS.get(key)
-    if cached is not None:
-        return cached
+    threads = intra_op_threads if intra_op_threads is not None else settings.onnx_threads
+    wanted = tuple(settings.onnx_providers)
+    key = (str(path.resolve()), wanted, int(threads or 0))
+    with _SESSION_LOCK:
+        cached = _SESSIONS.get(key)
+        if cached is not None:
+            return cached
 
-    so = ort.SessionOptions()
-    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    if intra_op_threads:
-        so.intra_op_num_threads = intra_op_threads
+        if "CUDAExecutionProvider" in wanted:
+            _preload_cuda(ort)
 
-    available = set(ort.get_available_providers())
-    providers: list[Any] = []
-    for name in [p.strip() for p in settings.onnx_providers.split(",") if p.strip()]:
-        if name == "CUDAExecutionProvider" and "CUDAExecutionProvider" in available:
-            providers.append(("CUDAExecutionProvider", {"device_id": 0}))
-        elif name in available:
-            providers.append(name)
-    if not any(p if isinstance(p, str) else p[0] == "CPUExecutionProvider" for p in providers):
-        providers.append("CPUExecutionProvider")
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        if threads:
+            # Caps CPU use per inference so a NAS stays responsive while indexing.
+            so.intra_op_num_threads = int(threads)
+            so.inter_op_num_threads = 1
 
-    log.info(
-        "Loading ONNX %s (providers=%s)",
-        path.name,
-        [p if isinstance(p, str) else p[0] for p in providers],
-    )
-    session = ort.InferenceSession(str(path), sess_options=so, providers=providers)
-    _SESSIONS[key] = session
-    return session
+        available = set(ort.get_available_providers())
+        providers = resolve_providers(available)
+        missing = [p for p in wanted if p not in available]
+        if missing:
+            log.warning(
+                "Requested ONNX provider(s) %s not available in this image (have %s); "
+                "falling back to CPU",
+                missing,
+                sorted(available),
+            )
+        log.info(
+            "Loading ONNX %s (providers=%s, threads=%s)",
+            path.name,
+            [p if isinstance(p, str) else p[0] for p in providers],
+            threads or "auto",
+        )
+        session = ort.InferenceSession(str(path), sess_options=so, providers=providers)
+        _SESSIONS[key] = session
+        return session
+
+
+def clear_sessions() -> None:
+    with _SESSION_LOCK:
+        _SESSIONS.clear()
 
 
 def input_name(session: Any) -> str:

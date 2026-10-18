@@ -1,10 +1,10 @@
 """Artist / series import from the metadata downloaders already left behind.
 
 There is no reliable pretrained artist tagger for anime art (spec section 7), so artists
-come from four places, in priority order: folder/filename regex rules, sidecar ``.json``
-files (gallery-dl / PixivUtil2 style), embedded PNG tEXt / EXIF fields, and manual bulk
-assign from the UI. Imported tags are treated as authoritative (``confirmed``) but never
-overwrite a tag a human set by hand.
+come from, in priority order: folder/filename regex rules, sidecar ``.json`` files
+(gallery-dl ``--write-metadata``, PixivUtil2, Danbooru dumps), embedded PNG text / EXIF /
+XMP fields, Pixiv-style filenames (``<id>_p0``), and manual bulk assign from the UI.
+Imported tags are ``confirmed`` but never overwrite a tag a human set or rejected.
 """
 
 from __future__ import annotations
@@ -28,20 +28,29 @@ from .hashing import exif_summary, png_text_chunks
 
 log = logging.getLogger(__name__)
 
-# Keys seen in the wild across gallery-dl, PixivUtil2 and hydrus sidecars.
-ARTIST_KEYS = ("artist", "creator", "user_name", "username", "author", "member_name", "uploader")
-SERIES_KEYS = ("series", "series_title", "album", "source")
-SIDECAR_TAG_KEYS = ("tags", "tag_list", "tags_translated", "tags_original")
-EMBEDDED_ARTIST_KEYS = (
-    "Artist",
-    "Copyright",
-    "author",
+# Dotted paths into sidecar JSON, most specific first. Keys are matched case-insensitively
+# with spaces/underscores ignored, so "Artist Name" (PixivUtil2) matches "artist_name".
+ARTIST_PATHS = (
+    "tag_string_artist",  # danbooru / gelbooru dumps (space separated)
+    "user.name",  # gallery-dl pixiv
+    "author.name",  # gallery-dl twitter / deviantart
+    "author.username",
+    "artist_name",  # PixivUtil2
+    "member_name",
     "artist",
     "creator",
-    "XMP:Creator",
-    "dc creator",
+    "author",
+    "username",
+    "user_name",
+    "uploader",
 )
+ARTIST_ALIAS_PATHS = ("user.account", "author.nick", "artist_token", "member_token")
+SERIES_PATHS = ("tag_string_copyright", "series", "series_title", "copyright")
+CHARACTER_PATHS = ("tag_string_character",)
+TAG_PATHS = ("tag_string_general", "tags", "tag_list", "tags_translated", "tags_original")
+EMBEDDED_ARTIST_KEYS = ("artist", "author", "creator", "xmp:creator", "dc:creator", "copyright")
 
+PIXIV_FILENAME = re.compile(r"(?:^|[^0-9])(?P<id>\d{5,10})_p(?P<page>\d{1,4})(?:[_.]|$)")
 MAX_NAME = 128
 
 
@@ -50,8 +59,10 @@ class ImportResult:
     images: int = 0
     artists: int = 0
     series: int = 0
+    characters: int = 0
     sidecar_tags: int = 0
     sidecars: int = 0
+    pixiv_ids: int = 0
     errors: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
@@ -59,8 +70,10 @@ class ImportResult:
             "images": self.images,
             "artists": self.artists,
             "series": self.series,
+            "characters": self.characters,
             "sidecar_tags": self.sidecar_tags,
             "sidecars": self.sidecars,
+            "pixiv_ids": self.pixiv_ids,
             "errors": self.errors[:20],
         }
 
@@ -71,31 +84,28 @@ def clean_name(value: Any) -> str:
 
 
 def attach(session: Session, image_id: int, tag: Tag, *, confidence: float = 1.0) -> bool:
-    """Attach a tag to an image unless it is already there (any source)."""
+    """Attach an imported tag unless the image already has it (any source, any status)."""
     exists = session.execute(
         select(ImageTag.id).where(ImageTag.image_id == image_id, ImageTag.tag_id == tag.id)
     ).first()
     if exists:
         return False
-    session.execute(insert_image_tag(image_id, tag.id, confidence))
+    session.add(
+        ImageTag(
+            image_id=image_id,
+            tag_id=tag.id,
+            source=TagSource.import_,
+            status=TagStatus.confirmed,
+            confidence=round(float(confidence), 4),
+        )
+    )
+    session.flush()
     tag_layer.bump_counts(session, [tag.id], 1)
     return True
 
 
-def insert_image_tag(image_id: int, tag_id: int, confidence: float) -> Any:
-    from sqlalchemy import insert
-
-    return insert(ImageTag).values(
-        image_id=image_id,
-        tag_id=tag_id,
-        source=TagSource.import_,
-        status=TagStatus.confirmed,
-        confidence=round(float(confidence), 4),
-    )
-
-
 def relative_path(image: Image) -> str | None:
-    """Library-relative path, used for rule matching and for reading sidecars."""
+    """Library-relative path, used for rule matching."""
     raw = image.best_path
     if not raw:
         return None
@@ -122,10 +132,10 @@ def _regex_group(rule: ArtistRule, text: str, errors: list[str]) -> str | None:
     return clean_name(value) or None
 
 
-def sidecar_path(rel: str) -> Path | None:
-    """``foo.png`` -> ``foo.json`` next to it (also tries ``foo.png.json``)."""
-    p = Path(rel)
-    for candidate in (p.with_suffix(".json"), Path(str(p) + ".json")):
+def sidecar_path(path: str) -> Path | None:
+    """``foo.png`` -> ``foo.png.json`` (gallery-dl) or ``foo.json`` next to it."""
+    p = Path(path)
+    for candidate in (Path(str(p) + ".json"), p.with_suffix(".json")):
         if candidate.is_file():
             return candidate
     return None
@@ -133,6 +143,8 @@ def sidecar_path(rel: str) -> Path | None:
 
 def read_sidecar(path: Path) -> dict[str, Any] | None:
     try:
+        if path.stat().st_size > 5_000_000:
+            return None
         data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError) as exc:
         log.debug("sidecar %s unreadable: %s", path, exc)
@@ -140,24 +152,50 @@ def read_sidecar(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _first_key(data: dict[str, Any], keys: Iterable[str]) -> str | None:
-    lowered = {str(k).lower(): v for k, v in data.items()}
-    for key in keys:
-        value = lowered.get(key.lower())
-        if isinstance(value, str) and clean_name(value):
-            return clean_name(value)
+def _norm_key(key: str) -> str:
+    return re.sub(r"[\s_\-]+", "_", str(key).strip().lower())
+
+
+def _dig(data: Any, dotted: str) -> Any:
+    node = data
+    for part in dotted.split("."):
+        if not isinstance(node, dict):
+            return None
+        lowered = {_norm_key(k): v for k, v in node.items()}
+        node = lowered.get(_norm_key(part))
+        if node is None:
+            return None
+    return node
+
+
+def _first_value(data: dict[str, Any], paths: Iterable[str]) -> str | None:
+    for path in paths:
+        value = _dig(data, path)
+        if isinstance(value, str | int) and clean_name(value):
+            text = clean_name(value)
+            if path.startswith("tag_string"):
+                text = text.split(" ")[0]  # booru dumps list several, space separated
+            return text
     return None
 
 
-def _list_values(data: dict[str, Any], keys: Iterable[str]) -> list[str]:
-    lowered = {str(k).lower(): v for k, v in data.items()}
+def _list_values(data: dict[str, Any], paths: Iterable[str]) -> list[str]:
     out: list[str] = []
-    for key in keys:
-        value = lowered.get(key.lower())
+    for path in paths:
+        value = _dig(data, path)
         if isinstance(value, str):
-            out += [clean_name(v) for v in re.split(r"[,;]\s+", value)]
+            sep = r"\s+" if path.startswith("tag_string") else r"[,;]\s*"
+            out += [clean_name(v) for v in re.split(sep, value)]
         elif isinstance(value, list):
-            out += [clean_name(v) for v in value if isinstance(v, str | int)]
+            for item in value:
+                if isinstance(item, str | int):
+                    out.append(clean_name(item))
+                elif isinstance(item, dict):  # pixiv API style {"name":..,"translated_name":..}
+                    name = item.get("translated_name") or item.get("name")
+                    if name:
+                        out.append(clean_name(name))
+        if out:
+            break
     return [v for v in out if v]
 
 
@@ -176,59 +214,76 @@ def import_image(
     tag_layer.clear_imported_tags(session, image.id)
 
     artist: str | None = None
+    artist_alias: str | None = None
     series: str | None = None
+    characters: list[str] = []
     sidecar_tags: list[str] = []
 
     for rule in rules:
-        if rule.kind in ("folder_regex", "folder"):
+        if rule.kind in ("folder_regex", "folder") and artist is None:
             artist = _regex_group(rule, rel, result.errors)
-        elif rule.kind == "filename_regex":
+        elif rule.kind == "filename_regex" and artist is None:
             artist = _regex_group(rule, abs_path.name, result.errors)
-        elif rule.kind == "series_regex":
-            series = _regex_group(rule, rel, result.errors) or series
-        else:
-            continue  # sidecar/embedded rules are handled below, they need the file open
-        if artist:
-            break
+        elif rule.kind == "series_regex" and series is None:
+            series = _regex_group(rule, rel, result.errors)
+        elif rule.kind == "character_regex":
+            found = _regex_group(rule, rel, result.errors)
+            if found:
+                characters.append(found)
 
     sidecar = sidecar_path(str(abs_path))
     if sidecar is not None:
         data = read_sidecar(sidecar)
         if data is not None:
             result.sidecars += 1
-            artist = artist or _first_key(data, ARTIST_KEYS)
-            series = series or _first_key(data, SERIES_KEYS)
-            sidecar_tags = _list_values(data, SIDECAR_TAG_KEYS)
+            artist = artist or _first_value(data, ARTIST_PATHS)
+            artist_alias = _first_value(data, ARTIST_ALIAS_PATHS)
+            series = series or _first_value(data, SERIES_PATHS)
+            characters += _list_values(data, CHARACTER_PATHS)
+            sidecar_tags = _list_values(data, TAG_PATHS)
 
-    if artist is None or sidecar is None:
+    if artist is None:
         embedded = png_text_chunks(abs_path) if abs_path.suffix.lower() == ".png" else {}
-        if not embedded:
-            embedded = exif_summary(abs_path)
+        embedded = {**exif_summary(abs_path), **embedded}
         if embedded:
-            artist = artist or _first_key(embedded, EMBEDDED_ARTIST_KEYS)
-            series = series or _first_key(embedded, SERIES_KEYS)
+            lowered = {_norm_key(k): v for k, v in embedded.items()}
+            for key in EMBEDDED_ARTIST_KEYS:
+                value = lowered.get(_norm_key(key))
+                if value and clean_name(value):
+                    artist = clean_name(value)
+                    break
+
+    pixiv = PIXIV_FILENAME.search(abs_path.name)
+    if pixiv:
+        tag = tag_layer.get_tag(session, f"pixiv_{pixiv.group('id')}", TagCategory.meta)
+        if attach(session, image.id, tag):
+            result.pixiv_ids += 1
 
     if artist:
         tag = tag_layer.get_tag(session, artist, TagCategory.artist)
+        if artist_alias:
+            tag_layer.add_alias(session, tag, artist_alias)
         if attach(session, image.id, tag):
             result.artists += 1
+    series_tag: Tag | None = None
     if series:
-        tag = tag_layer.get_tag(session, series, TagCategory.series)
-        if attach(session, image.id, tag):
+        series_tag = tag_layer.get_tag(session, series, TagCategory.series)
+        if attach(session, image.id, series_tag):
             result.series += 1
-        # A series tag is the parent of the characters we already know on this image.
-        for character in session.execute(
-            select(ImageTag.tag_id)
-            .join(Tag, Tag.id == ImageTag.tag_id)
-            .where(ImageTag.image_id == image.id, Tag.category == TagCategory.character)
-        ).scalars():
-            link = session.get(Tag, character)
-            if link is not None and link.series_tag_id is None:
-                link.series_tag_id = tag.id
+    for name in characters[:20]:
+        tag = tag_layer.get_tag(session, name, TagCategory.character)
+        if series_tag is not None and tag.series_tag_id is None:
+            tag.series_tag_id = series_tag.id
+        if attach(session, image.id, tag):
+            result.characters += 1
+    skip = {(artist or "").lower(), (series or "").lower()}
     for name in sidecar_tags[:200]:
-        if name.lower() == (artist or "").lower():
+        if name.lower() in skip:
             continue
-        tag = tag_layer.get_tag(session, name, TagCategory.general)
+        try:
+            tag = tag_layer.get_tag(session, name, TagCategory.general)
+        except ValueError:
+            continue
         if attach(session, image.id, tag):
             result.sidecar_tags += 1
     result.images += 1
@@ -251,9 +306,14 @@ def images_without_artists(session: Session, *, limit: int | None = None) -> lis
 
 
 def apply_rules(
-    session: Session, *, limit: int | None = None, job=None, commit_every: int = 200
+    session: Session,
+    *,
+    limit: int | None = None,
+    job=None,
+    commit_every: int = 200,
+    everything: bool = False,
 ) -> dict[str, Any]:
-    """Import artist/series metadata for every image that still has no artist tag."""
+    """Import metadata for images with no artist tag yet (``everything`` re-imports all)."""
     from . import queue
 
     rules = (
@@ -265,7 +325,13 @@ def apply_rules(
         .scalars()
         .all()
     )
-    ids = images_without_artists(session, limit=limit)
+    if everything:
+        stmt = select(Image.id).order_by(Image.id)
+        if limit:
+            stmt = stmt.limit(limit)
+        ids = [int(i) for i in session.execute(stmt).scalars()]
+    else:
+        ids = images_without_artists(session, limit=limit)
     result = ImportResult()
 
     for index, image_id in enumerate(ids, start=1):
@@ -280,6 +346,7 @@ def apply_rules(
             session.commit()
             if job is not None:
                 queue.set_progress(session, job, index, len(ids))
+                session.commit()
     session.commit()
     if result.errors:
         log.warning("artist import hit %d problems: %s", len(result.errors), result.errors[:5])
@@ -290,16 +357,17 @@ def bulk_assign_folder(
     session: Session, folder: str, artist: str, *, limit: int | None = None
 ) -> int:
     """Manual fallback from the UI: 'everything under this folder is by this artist'."""
+    from ..search.query import _like_escape, library_prefix
+
     name = clean_name(artist)
     if not name:
         raise ValueError("artist name required")
-    prefix = folder.replace("\\", "/").rstrip("/")
-    like = f"%{prefix}/%" if prefix else "%"
+    prefix = library_prefix(folder).rstrip("/") + "/"
     rows = (
         session.execute(
             select(ImagePath.image_id)
-            .where(ImagePath.path.replace("\\", "/").like(like))
-            .limit(limit or 5000)
+            .where(ImagePath.path.like(_like_escape(prefix) + "%", escape="\\"))
+            .limit(limit or 50_000)
         )
         .scalars()
         .all()

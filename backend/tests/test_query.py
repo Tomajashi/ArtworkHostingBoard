@@ -11,6 +11,7 @@ from app.search.query import (
     QueryError,
     decode_cursor,
     encode_cursor,
+    library_prefix,
     parse_query,
     rating_ceiling,
     search_statement,
@@ -113,7 +114,15 @@ def test_rating_ceiling_is_cumulative():
 # --------------------------------------------------------------------------- compiled SQL
 
 
-def _image(session, path: str, *, phash_int: int = 7, width: int = 800, height: int = 600) -> Image:
+def _image(
+    session,
+    path: str,
+    *,
+    phash_int: int = 7,
+    width: int = 800,
+    height: int = 600,
+    mtime: float = 1.0,
+) -> Image:
     img = Image(
         sha256=f"{path}-sha",
         phash_int=phash_int,
@@ -121,10 +130,13 @@ def _image(session, path: str, *, phash_int: int = 7, width: int = 800, height: 
         height=height,
         format="PNG",
         size_bytes=1024,
+        file_mtime=mtime,
     )
     session.add(img)
     session.flush()
-    session.add(ImagePath(image_id=img.id, path=path, mtime=1.0, flag=PathFlag.ok))
+    session.add(
+        ImagePath(image_id=img.id, path=library_prefix(path), mtime=mtime, flag=PathFlag.ok)
+    )
     session.flush()
     return img
 
@@ -233,20 +245,102 @@ def test_numeric_and_path_filters(session):
 def test_cursor_roundtrip():
     img = Image(id=12)
     parsed = parse_query("sort:id cat")
-    cursor = encode_cursor(img, parsed, 3)
+    cursor = encode_cursor(img, 12, parsed)
     state = decode_cursor(cursor)
-    assert state and state["off"] == 4 and state["id"] == 12
+    assert state and state["id"] == 12 and state["v"] == 12 and state["s"] == "id"
 
 
 def test_cursor_pages_the_id_sort(session):
     first = _image(session, "a.png")
     second = _image(session, "b.png")
     parsed = parse_query("sort:id")
-    page1 = list(session.execute(search_statement(session, parsed)).scalars())
+    page1 = session.execute(search_statement(session, parsed)).all()
+    last_image, last_key = page1[-1]
     page2 = list(
         session.execute(
-            search_statement(session, parsed, encode_cursor(page1[-1], parsed, 0))
+            search_statement(session, parsed, encode_cursor(last_image, last_key, parsed))
         ).scalars()
     )
-    assert [i.id for i in page1] == [first.id, second.id]
+    assert [row[0].id for row in page1] == [first.id, second.id]
     assert page2 == []
+
+
+@pytest.mark.parametrize("sort", ["newest", "oldest", "size", "added", "name", "random"])
+def test_keyset_pages_never_repeat_or_skip(session, sort):
+    """Every sort pages by (value, id); equal sort values must not lose rows."""
+    made = [_image(session, f"p/{n:02d}.png", mtime=float(n // 3)) for n in range(25)]
+    parsed = parse_query(f"sort:{sort}")
+    seen: list[int] = []
+    cursor = None
+    for _page in range(10):
+        stmt = search_statement(session, parsed, cursor).limit(7)
+        rows = session.execute(stmt).all()
+        if not rows:
+            break
+        seen += [row[0].id for row in rows]
+        cursor = encode_cursor(rows[-1][0], rows[-1][1], parsed)
+    assert sorted(seen) == sorted(img.id for img in made)
+    assert len(seen) == len(set(seen))
+
+
+def test_rating_safe_alias_and_date_filter(session):
+    old = _image(session, "old.png", mtime=1_500_000_000)  # 2017
+    new = _image(session, "new.png", mtime=1_700_000_000)  # 2023
+    new.rating = "explicit"
+    session.flush()
+    ids = {
+        r.id
+        for r in session.execute(search_statement(session, parse_query("rating:safe"))).scalars()
+    }
+    assert ids == {old.id}
+    ids = {
+        r.id
+        for r in session.execute(
+            search_statement(session, parse_query("date:>2020-01-01"))
+        ).scalars()
+    }
+    assert ids == {new.id}
+    ids = {
+        r.id for r in session.execute(search_statement(session, parse_query("date:2017"))).scalars()
+    }
+    assert ids == {old.id}
+
+
+def test_implications_follow_booru_direction(session):
+    from app.models import TagImplication
+
+    rem_img = _image(session, "rem.png")
+    other = _image(session, "other.png")
+    rem = _tag(session, "rem", TagCategory.character)
+    maid = _tag(session, "maid")
+    session.add(TagImplication(tag_id=rem.id, implied_tag_id=maid.id))
+    _link(session, rem_img, rem)
+    _link(session, other, maid)
+    session.flush()
+    # rem -> maid: searching "maid" finds rem images too; searching "rem" does not find maids
+    maid_ids = {
+        r.id for r in session.execute(search_statement(session, parse_query("maid"))).scalars()
+    }
+    rem_ids = {
+        r.id for r in session.execute(search_statement(session, parse_query("rem"))).scalars()
+    }
+    assert maid_ids == {rem_img.id, other.id}
+    assert rem_ids == {rem_img.id}
+
+
+def test_suggested_and_rejected_links_do_not_match(session):
+    a = _image(session, "a.png")
+    b = _image(session, "b.png")
+    tag = _tag(session, "smile")
+    _link(session, a, tag, TagStatus.suggested)
+    _link(session, b, tag, TagStatus.rejected)
+    assert not list(session.execute(search_statement(session, parse_query("smile"))).scalars())
+
+
+def test_same_name_in_two_categories_does_not_crash(session):
+    img = _image(session, "a.png")
+    general = _tag(session, "dual")
+    _tag(session, "dual", TagCategory.custom)
+    _link(session, img, general)
+    ids = [r.id for r in session.execute(search_statement(session, parse_query("dual"))).scalars()]
+    assert ids == [img.id]

@@ -1,23 +1,24 @@
 """Group character crops into clusters.
 
-Only *unassigned* detections are ever clustered: a confirmed or ignored detection keeps
-its cluster forever (human decisions are ground truth). The pairwise distance matrix comes
-from CCIP's own metric head when available, which is what the model's published thresholds
-(``cluster.json``) were tuned against; otherwise cosine distance with a conservative eps is
-used and every resulting cluster is flagged for review.
+Only *unassigned* detections that are not in any cluster yet are clustered: confirmed,
+ignored and rejected detections never move (human decisions are ground truth). The pairwise
+distance matrix comes from CCIP's own metric head when available, which is what the model's
+published parameters (``cluster.json``) were tuned against; the call mirrors
+``imgutils.metrics.ccip.ccip_clustering`` (OPTICS with ``max_eps``). Without the metric head,
+cosine distance with a conservative eps is used and every cluster is flagged for review.
 """
 
 from __future__ import annotations
 
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 import numpy as np
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
-from app.enums import ClusterState, DetectionStatus, TagCategory, TagSource
+from app.enums import ClusterState, DetectionStatus, TagCategory, TagSource, TagStatus
 from app.ml.embed import Embedder, cosine_distance
 from app.models import Cluster, Detection, ImageTag, Tag
 from app.settings import settings
@@ -36,8 +37,22 @@ class ClusterStats:
     noise: int = 0
 
 
-def _features(rows: list[list[float]]) -> np.ndarray:
-    return np.asarray(rows, dtype=np.float32)
+def merge_features(feats: np.ndarray) -> np.ndarray:
+    """``imgutils.metrics.ccip.ccip_merge``: mean direction, mean length."""
+    feats = np.asarray(feats, dtype=np.float32)
+    lengths = np.linalg.norm(feats, axis=-1)
+    unit = feats / np.maximum(lengths, 1e-9).reshape(-1, 1)
+    mean = unit.mean(axis=0)
+    return mean / max(float(np.linalg.norm(mean)), 1e-9) * float(lengths.mean())
+
+
+def cohesion_of(feats: np.ndarray) -> float:
+    """1 - mean pairwise cosine distance; one scale for the inbox regardless of backend."""
+    if len(feats) < 2:
+        return 1.0
+    dist = cosine_distance(feats)
+    intra = float((dist.sum() - np.trace(dist)) / (len(feats) * (len(feats) - 1)))
+    return float(max(0.0, 1.0 - intra))
 
 
 def _cluster_labels(dist: np.ndarray, embedder: Embedder) -> np.ndarray:
@@ -48,24 +63,34 @@ def _cluster_labels(dist: np.ndarray, embedder: Embedder) -> np.ndarray:
         method = "cosine"
 
     if method == "cosine":
-        eps = settings.cluster_cosine_eps
+        eps, min_samples = settings.cluster_cosine_eps, 2
+    elif method == "dbscan":
+        eps = getattr(embedder, "dbscan_eps", None) or settings.cluster_cosine_eps
         min_samples = 2
     else:
         eps = getattr(embedder, "optics_eps", None) or settings.cluster_cosine_eps
-        min_samples = getattr(embedder, "optics_min_samples", 5)
+        # CCIP's published min_samples=5 never surfaces a character with fewer than five
+        # appearances; the long tail is exactly what the inbox is for (docs/adr/0004).
+        min_samples = settings.cluster_min_samples
 
     if n <= min_samples:
         # Too few points for the calibrated parameters; be permissive rather than crash.
         min_samples = max(1, min(2, n))
 
-    if method == "dbscan" or n < max(4, min_samples + 2):
+    if method in ("dbscan", "cosine") or n < max(4, min_samples + 2):
         from sklearn.cluster import DBSCAN
 
         return DBSCAN(eps=eps, min_samples=min_samples, metric="precomputed").fit_predict(dist)
 
     from sklearn.cluster import OPTICS
 
-    return OPTICS(eps=eps, min_samples=min_samples, metric="precomputed").fit_predict(dist)
+    # max_eps (not eps): the default "xi" extraction ignores eps entirely.
+    return OPTICS(
+        max_eps=eps,
+        min_samples=min_samples,
+        min_cluster_size=max(2, min(settings.cluster_min_size, n)),
+        metric="precomputed",
+    ).fit_predict(dist)
 
 
 def run_clustering(
@@ -74,10 +99,10 @@ def run_clustering(
     """Cluster one batch of unassigned detections. Call repeatedly until it returns 0."""
     batch = limit or settings.cluster_batch
     rows = session.execute(
-        select(Detection.id, Detection.image_id, Detection.embedding)
+        select(Detection.id, Detection.image_id, Detection.embedding, Detection.weak_label)
         .where(Detection.embedding.isnot(None))
         .where(Detection.cluster_id.is_(None))
-        .where(Detection.status.notin_(FROZEN_STATES))
+        .where(Detection.status == DetectionStatus.unassigned)
         .order_by(Detection.id)
         .limit(batch)
     ).all()
@@ -88,7 +113,8 @@ def run_clustering(
 
     ids = [r[0] for r in rows]
     image_ids = {r[0]: r[1] for r in rows}
-    feats = _features([r[2] for r in rows])
+    weak = {r[0]: r[3] for r in rows}
+    feats = np.asarray([r[2] for r in rows], dtype=np.float32)
 
     dist = embedder.differences(feats)
     if dist.shape != (len(rows), len(rows)):
@@ -112,32 +138,32 @@ def run_clustering(
         if len(members) < settings.cluster_min_size:
             stats.noise += len(members)
             continue
-        centroid = feats[members].mean(axis=0)
-        sub = dist[np.ix_(members, members)]
-        intra = float((sub.sum() - np.trace(sub)) / max(len(members) * (len(members) - 1), 1))
+        member_ids = [ids[i] for i in members]
         cluster = Cluster(
             size=len(members),
-            cohesion=float(max(0.0, 1.0 - intra)),
+            cohesion=cohesion_of(feats[members]),
             state=ClusterState.new,
-            centroid=[float(v) for v in centroid],
+            centroid=[float(v) for v in merge_features(feats[members])],
             review_needed=1 if degraded else 0,
         )
         session.add(cluster)
         session.flush()
         stats.clusters += 1
-
         session.execute(
-            update(Detection)
-            .where(Detection.id.in_([ids[i] for i in members]))
-            .values(cluster_id=cluster.id)
+            update(Detection).where(Detection.id.in_(member_ids)).values(cluster_id=cluster.id)
         )
-        _suggest_name(session, cluster, [image_ids[i] for i in members])
-        if cluster.named_tag_id is not None:
+        suggest_name(
+            session,
+            cluster,
+            [weak[i] for i in member_ids],
+            [image_ids[i] for i in member_ids],
+        )
+        if cluster.suggested_name:
             stats.named += 1
 
     session.commit()
     log.info(
-        "Clustering: %d detections -> %d clusters (%d noise, %d pre-named)",
+        "Clustering: %d detections -> %d clusters (%d noise, %d with a suggested name)",
         stats.detections,
         stats.clusters,
         stats.noise,
@@ -146,49 +172,99 @@ def run_clustering(
     return stats
 
 
-def _suggest_name(session: Session, cluster: Cluster, member_image_ids: list[int]) -> None:
-    """Suggest a name from the WD14 character tags the cluster's images already share.
+def suggest_name(
+    session: Session,
+    cluster: Cluster,
+    weak_labels: list[str | None],
+    member_image_ids: list[int],
+) -> None:
+    """Suggest a name by majority vote of the members' weak labels (spec section 3).
 
-    This is only a *suggestion*: naming a cluster is a human action (or a bulk-accept in the
-    inbox), because a wrong character name pollutes search results everywhere.
+    Weak labels only exist on solo images where WD14 was confident, so they are the
+    trustworthy signal. Without any, fall back to the WD14 character tags on the member
+    images at a discounted score. This is only ever a *suggestion*.
     """
+    labelled = [w for w in weak_labels if w]
+    if labelled:
+        name, hits = Counter(labelled).most_common(1)[0]
+        cluster.suggested_name = name
+        cluster.suggested_score = round(hits / max(len(labelled), 1), 4)
+        return
+
     total = len(set(member_image_ids))
     if total == 0:
         return
+    row = session.execute(
+        select(Tag.name, func.count(func.distinct(ImageTag.image_id)).label("n"))
+        .join(ImageTag, ImageTag.tag_id == Tag.id)
+        .where(ImageTag.image_id.in_(set(member_image_ids)))
+        .where(Tag.category == TagCategory.character)
+        .where(ImageTag.status == TagStatus.confirmed)
+        .where(ImageTag.source.in_([TagSource.wd14, TagSource.import_]))
+        .group_by(Tag.name)
+        .order_by(func.count(func.distinct(ImageTag.image_id)).desc(), Tag.name)
+        .limit(1)
+    ).first()
+    if row is None:
+        return
+    cluster.suggested_name = row[0]
+    # Multi-character images make this noisy, so it never reaches the merge majority alone.
+    cluster.suggested_score = round(0.5 * row[1] / total, 4)
 
-    counts = dict(
-        session.execute(
-            select(Tag.name, func.count(func.distinct(ImageTag.image_id)))
-            .join(ImageTag, ImageTag.tag_id == Tag.id)
-            .where(ImageTag.image_id.in_(member_image_ids))
-            .where(Tag.category == TagCategory.character)
-            .where(ImageTag.status != "rejected")
-            .where(ImageTag.source.in_([TagSource.wd14, TagSource.import_, TagSource.manual]))
-            .group_by(Tag.name)
-            .order_by(func.count(func.distinct(ImageTag.image_id)).desc())
-            .limit(5)
-        ).all()
+
+def _weak_majority(session: Session, cluster_id: int) -> tuple[str | None, float, int]:
+    counts = Counter(
+        w
+        for w in session.execute(
+            select(Detection.weak_label).where(
+                Detection.cluster_id == cluster_id, Detection.weak_label.isnot(None)
+            )
+        ).scalars()
+        if w
     )
     if not counts:
-        return
+        return None, 0.0, 0
+    name, hits = counts.most_common(1)[0]
+    return name, hits / sum(counts.values()), hits
 
-    name, hits = max(counts.items(), key=lambda kv: kv[1])
-    cluster.suggested_name = name
-    cluster.suggested_score = hits / total
 
-    # A cluster that already agrees with an existing character tag is pre-linked so the
-    # inbox can show "same as <tag>" and offer merge instead of a duplicate name.
-    existing = session.execute(
-        select(Tag).where(Tag.name == name, Tag.category == TagCategory.character)
-    ).scalar_one_or_none()
-    if existing is not None and cluster.suggested_score >= settings.cluster_name_majority:
-        named = session.execute(
-            select(Cluster)
-            .where(Cluster.named_tag_id == existing.id, Cluster.id != cluster.id)
-            .limit(1)
-        ).scalar_one_or_none()
-        if named is not None:
-            cluster.suggested_name = f"{name} (merge with cluster #{named.id}?)"
+def merge_by_weak_label(session: Session) -> int:
+    """Merge *new* clusters that agree on the same weak label (spec section 3, point b).
+
+    The same character in two outfits often lands in two clusters; when both are dominated
+    by the same confident WD14 name they are folded into the larger one. Named clusters are
+    never touched, and nothing is named automatically.
+    """
+    by_name: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    for cluster_id, size in session.execute(
+        select(Cluster.id, Cluster.size).where(Cluster.state == ClusterState.new)
+    ).all():
+        name, share, hits = _weak_majority(session, cluster_id)
+        if name and hits >= 2 and share >= settings.cluster_name_majority:
+            by_name[name].append((size, cluster_id))
+
+    merged = 0
+    for name, clusters in by_name.items():
+        if len(clusters) < 2:
+            continue
+        clusters.sort(reverse=True)
+        target_id = clusters[0][1]
+        source_ids = [cid for _size, cid in clusters[1:]]
+        session.execute(
+            update(Detection)
+            .where(Detection.cluster_id.in_(source_ids))
+            .values(cluster_id=target_id)
+        )
+        session.execute(delete(Cluster).where(Cluster.id.in_(source_ids)))
+        recompute_centroid(session, target_id, commit=False)
+        target = session.get(Cluster, target_id)
+        if target is not None:
+            target.suggested_name = name
+            target.suggested_score = round(_weak_majority(session, target_id)[1], 4)
+        merged += len(source_ids)
+        log.info("merged %d cluster(s) into #%d by weak label %r", len(source_ids), target_id, name)
+    session.commit()
+    return merged
 
 
 def pending_count(session: Session) -> int:
@@ -197,37 +273,39 @@ def pending_count(session: Session) -> int:
         .select_from(Detection)
         .where(Detection.embedding.isnot(None))
         .where(Detection.cluster_id.is_(None))
-        .where(Detection.status.notin_(FROZEN_STATES))
+        .where(Detection.status == DetectionStatus.unassigned)
     ).scalar_one()
 
 
-def recompute_centroid(session: Session, cluster_id: int, embedder: Embedder | None = None) -> None:
-    """Refresh centroid/size/cohesion after manual moves, splits or merges."""
-    feats = [
-        row[0]
-        for row in session.execute(
-            select(Detection.embedding).where(
-                Detection.cluster_id == cluster_id, Detection.embedding.isnot(None)
-            )
-        ).all()
-        if row[0] is not None
-    ]
+def recompute_centroid(
+    session: Session, cluster_id: int, embedder: Embedder | None = None, *, commit: bool = True
+) -> None:
+    """Refresh centroid/size/cohesion after manual moves, splits or merges.
+
+    The centroid is built from confirmed members when there are any, so a single
+    mis-assigned crop in a large cluster cannot drag the character's reference point.
+    """
+    rows = session.execute(
+        select(Detection.embedding, Detection.status).where(
+            Detection.cluster_id == cluster_id,
+            Detection.status.notin_([DetectionStatus.rejected, DetectionStatus.ignored]),
+        )
+    ).all()
     cluster = session.get(Cluster, cluster_id)
     if cluster is None:
         return
+    cluster.size = len(rows)
+    feats = [r[0] for r in rows if r[0] is not None]
+    confirmed = [r[0] for r in rows if r[0] is not None and r[1] == DetectionStatus.confirmed]
     if not feats:
         cluster.centroid = None
-        cluster.size = 0
         cluster.cohesion = 0.0
-        session.commit()
-        return
-    arr = np.asarray(feats, dtype=np.float32)
-    cluster.size = int(arr.shape[0])
-    cluster.centroid = [float(v) for v in arr.mean(axis=0)]
-    if arr.shape[0] >= 2:
-        dist = cosine_distance(arr)
-        intra = float((dist.sum() - np.trace(dist)) / (arr.shape[0] * (arr.shape[0] - 1)))
-        cluster.cohesion = float(max(0.0, 1.0 - intra))
     else:
-        cluster.cohesion = 1.0
-    session.commit()
+        arr = np.asarray(feats, dtype=np.float32)
+        basis = np.asarray(confirmed, dtype=np.float32) if confirmed else arr
+        cluster.centroid = [float(v) for v in merge_features(basis)]
+        cluster.cohesion = cohesion_of(arr)
+    if commit:
+        session.commit()
+    else:
+        session.flush()

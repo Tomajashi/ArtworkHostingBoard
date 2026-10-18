@@ -3,11 +3,15 @@
 Raw WD14 scores are stored verbatim in `image_scores`; `image_tags` is the materialised
 view at the *current* thresholds. That split is what lets thresholds be retuned without
 re-running inference (see docs/adr/0001-store-raw-scores.md).
+
+Human decisions win everywhere in this module: a tag a person removed is kept as a
+``rejected`` row so no later model run, import or re-assignment can put it back.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -23,6 +27,47 @@ log = logging.getLogger(__name__)
 # Tags scoring below this are not worth persisting even for retuning.
 SCORE_FLOOR = 0.05
 
+# Danbooru character tags look like ``name_(series)``. These qualifiers describe a
+# variant of the character rather than the work it comes from.
+NOT_A_SERIES = frozenset(
+    {
+        "cosplay",
+        "young",
+        "younger",
+        "old",
+        "older",
+        "adult",
+        "child",
+        "loli",
+        "shota",
+        "male",
+        "female",
+        "human",
+        "cat",
+        "dog",
+        "fox",
+        "wolf",
+        "bunny",
+        "rabbit",
+        "dragon",
+        "swimsuit",
+        "alternate",
+        "original",
+        "append",
+        "cosplay_costume",
+        "mother",
+        "father",
+        "real_life",
+        "artist",
+        "aged_up",
+        "aged_down",
+        "genderswap",
+        "mecha",
+        "robot",
+    }
+)
+_SERIES_SUFFIX = re.compile(r"^(?P<name>.+?)_\((?P<series>[^()]+)\)$")
+
 
 @dataclass(frozen=True)
 class Thresholds:
@@ -32,6 +77,22 @@ class Thresholds:
     @property
     def as_dict(self) -> dict[str, float]:
         return {"general": self.general, "character": self.character}
+
+
+def canonical_name(name: str) -> str:
+    """Danbooru-style canonical spelling: trimmed, lower-case, spaces -> underscores."""
+    return "_".join(str(name).strip().lower().split())
+
+
+def series_from_character(name: str) -> str | None:
+    """``rem_(re:zero)`` -> ``re:zero``; None when the qualifier is not a work."""
+    match = _SERIES_SUFFIX.match(name)
+    if not match:
+        return None
+    series = match.group("series").strip()
+    if not series or series in NOT_A_SERIES or series.isdigit():
+        return None
+    return series
 
 
 def effective_thresholds(session: Session | None = None) -> Thresholds:
@@ -56,9 +117,27 @@ def effective_thresholds(session: Session | None = None) -> Thresholds:
     return Thresholds(general=general, character=character)
 
 
-def get_tag(session: Session, name: str, category: TagCategory) -> Tag:
-    """Fetch or create a tag, memoised per session (inference hits the same names constantly)."""
-    name = name.strip()
+def _follow_merges(session: Session, tag: Tag) -> Tag:
+    seen: set[int] = set()
+    while tag.merged_into_id and tag.id not in seen:
+        seen.add(tag.id)
+        nxt = session.get(Tag, tag.merged_into_id)
+        if nxt is None:
+            break
+        tag = nxt
+    return tag
+
+
+def get_tag(session: Session, name: str, category: TagCategory, *, canonical: bool = True) -> Tag:
+    """Fetch or create a tag, memoised per session (inference hits the same names constantly).
+
+    Merged tags redirect to their survivor, so a WD14 re-run never resurrects a tag the
+    user merged away. New character tags get their ``(series)`` parsed into a series tag.
+    """
+    raw = str(name).strip()
+    name = canonical_name(raw) if canonical else raw
+    if not name:
+        raise ValueError("tag name is empty")
     cache: dict[tuple[str, TagCategory], int] = session.info.setdefault("tag_cache", {})
     key = (name, category)
     cached = cache.get(key)
@@ -72,8 +151,15 @@ def get_tag(session: Session, name: str, category: TagCategory) -> Tag:
     ).scalar_one_or_none()
     if tag is None:
         tag = Tag(name=name, category=category)
+        if canonical and raw != name and raw.replace("_", " ") != name.replace("_", " "):
+            tag.display_name = raw  # keep the user's capitalisation for display
         session.add(tag)
         session.flush()
+        if category == TagCategory.character:
+            series = series_from_character(name)
+            if series:
+                tag.series_tag_id = get_tag(session, series, TagCategory.series).id
+    tag = _follow_merges(session, tag)
     cache[key] = tag.id
     return tag
 
@@ -83,6 +169,7 @@ def get_tag_by_name(session: Session, name: str) -> Tag | None:
 
     Falls back to the alias table so an importer can resolve "miku" to "hatsune_miku".
     """
+    name = canonical_name(name)
     specificity = case(
         (Tag.category == TagCategory.character, 0),
         (Tag.category == TagCategory.series, 1),
@@ -92,46 +179,66 @@ def get_tag_by_name(session: Session, name: str) -> Tag | None:
     tag = session.execute(
         select(Tag).where(Tag.name == name).order_by(specificity, Tag.id).limit(1)
     ).scalar_one_or_none()
-    if tag is not None:
-        return tag
-    return session.execute(
-        select(Tag)
-        .join(TagAlias, TagAlias.tag_id == Tag.id)
-        .where(TagAlias.alias == name)
-        .order_by(specificity, Tag.id)
-        .limit(1)
-    ).scalar_one_or_none()
+    if tag is None:
+        tag = session.execute(
+            select(Tag)
+            .join(TagAlias, TagAlias.tag_id == Tag.id)
+            .where(func.lower(TagAlias.alias) == name)
+            .order_by(specificity, Tag.id)
+            .limit(1)
+        ).scalar_one_or_none()
+    return _follow_merges(session, tag) if tag is not None else None
 
 
 def add_alias(session: Session, tag: Tag, alias: str) -> bool:
     alias = alias.strip()
-    if not alias or alias == tag.name:
+    if not alias or canonical_name(alias) == tag.name:
         return False
-    exists = session.execute(select(TagAlias.id).where(TagAlias.alias == alias)).first()
+    exists = session.execute(
+        select(TagAlias.id).where(func.lower(TagAlias.alias) == alias.lower())
+    ).first()
     if exists:
         return False
     session.add(TagAlias(tag_id=tag.id, alias=alias))
     return True
 
 
-def bump_counts(session: Session, tag_ids: Iterable[int], delta: int) -> None:
-    """Incremental count update for a handful of tags."""
-    ids = {int(t) for t in tag_ids}
-    if not ids:
+# --------------------------------------------------------------------------- counts
+
+
+def bump_counts(
+    session: Session,
+    tag_ids: Iterable[int],
+    delta: int,
+    *,
+    status: TagStatus = TagStatus.confirmed,
+) -> None:
+    """Incremental count update. ``total`` counts visible (confirmed + suggested) links."""
+    ids = [int(t) for t in tag_ids]
+    if not ids or status == TagStatus.rejected:
         return
-    # Count rows are created lazily: insert the missing ones before applying the delta.
+    per_tag: dict[int, int] = {}
+    for tag_id in ids:
+        per_tag[tag_id] = per_tag.get(tag_id, 0) + delta
     known = set(
-        session.execute(select(TagCount.tag_id).where(TagCount.tag_id.in_(ids))).scalars().all()
+        session.execute(select(TagCount.tag_id).where(TagCount.tag_id.in_(per_tag))).scalars().all()
     )
-    missing = ids - known
+    missing = set(per_tag) - known
     if missing:
         session.execute(
             insert(TagCount),
             [{"tag_id": tag_id, "total": 0, "confirmed": 0, "suggested": 0} for tag_id in missing],
         )
-    session.execute(
-        update(TagCount).where(TagCount.tag_id.in_(ids)).values(total=TagCount.total + delta)
-    )
+    column = TagCount.confirmed if status == TagStatus.confirmed else TagCount.suggested
+    by_delta: dict[int, list[int]] = {}
+    for tag_id, d in per_tag.items():
+        by_delta.setdefault(d, []).append(tag_id)
+    for d, group in by_delta.items():
+        session.execute(
+            update(TagCount)
+            .where(TagCount.tag_id.in_(group))
+            .values({TagCount.total: TagCount.total + d, column: column + d})
+        )
 
 
 def refresh_tag_counts(session: Session, tag_ids: Iterable[int] | None = None) -> int:
@@ -143,8 +250,10 @@ def refresh_tag_counts(session: Session, tag_ids: Iterable[int] | None = None) -
         reset = reset.where(TagCount.tag_id.in_(ids))
     session.execute(reset)
 
-    stmt = select(ImageTag.tag_id, func.count(), ImageTag.status).group_by(
-        ImageTag.tag_id, ImageTag.status
+    stmt = (
+        select(ImageTag.tag_id, func.count(), ImageTag.status)
+        .where(ImageTag.status != TagStatus.rejected)
+        .group_by(ImageTag.tag_id, ImageTag.status)
     )
     if ids is not None:
         stmt = stmt.where(ImageTag.tag_id.in_(ids))
@@ -168,11 +277,14 @@ def refresh_tag_counts(session: Session, tag_ids: Iterable[int] | None = None) -
     return len(totals)
 
 
+# --------------------------------------------------------------------------- scores / WD14
+
+
 def store_scores(session: Session, image: Image, pred, model: str) -> None:
     """Persist raw scores (capped) so thresholds can be retuned without re-inference."""
 
     def cap(d: dict[str, float]) -> dict[str, float]:
-        items = [(k, v) for k, v in d.items() if v >= SCORE_FLOOR]
+        items = [(k, round(float(v), 4)) for k, v in d.items() if v >= SCORE_FLOOR]
         items.sort(key=lambda kv: kv[1], reverse=True)
         return dict(items[: settings.score_store_limit])
 
@@ -183,51 +295,39 @@ def store_scores(session: Session, image: Image, pred, model: str) -> None:
     row.model = model
     row.general = cap(pred.general)
     row.character = cap(pred.characters)
-    row.rating = dict(pred.rating)
+    row.rating = {k: round(float(v), 4) for k, v in pred.rating.items()}
+
+
+def _clear_source(session: Session, image_id: int, source: TagSource) -> None:
+    """Drop visible tags from one source; rejected rows stay as tombstones."""
+    rows = session.execute(
+        select(ImageTag.tag_id, ImageTag.status).where(
+            ImageTag.image_id == image_id,
+            ImageTag.source == source,
+            ImageTag.status != TagStatus.rejected,
+        )
+    ).all()
+    if not rows:
+        return
+    session.execute(
+        delete(ImageTag).where(
+            ImageTag.image_id == image_id,
+            ImageTag.source == source,
+            ImageTag.status != TagStatus.rejected,
+        )
+    )
+    for status in (TagStatus.confirmed, TagStatus.suggested):
+        bump_counts(session, [t for t, s in rows if s == status], -1, status=status)
 
 
 def clear_model_tags(session: Session, image_id: int) -> None:
-    """Drop WD14-assigned tags before re-applying (manual and imported tags survive)."""
-    removed = (
-        session.execute(
-            select(ImageTag.tag_id).where(
-                ImageTag.image_id == image_id,
-                ImageTag.source == TagSource.wd14,
-            )
-        )
-        .scalars()
-        .all()
-    )
-    if removed:
-        session.execute(
-            delete(ImageTag).where(
-                ImageTag.image_id == image_id,
-                ImageTag.source == TagSource.wd14,
-            )
-        )
-        bump_counts(session, removed, -1)
+    """Drop WD14-assigned tags before re-applying (manual, imported, rejected survive)."""
+    _clear_source(session, image_id, TagSource.wd14)
 
 
 def clear_imported_tags(session: Session, image_id: int) -> None:
     """Drop tags that came from metadata import, so re-importing is idempotent."""
-    removed = (
-        session.execute(
-            select(ImageTag.tag_id).where(
-                ImageTag.image_id == image_id,
-                ImageTag.source == TagSource.import_,
-            )
-        )
-        .scalars()
-        .all()
-    )
-    if removed:
-        session.execute(
-            delete(ImageTag).where(
-                ImageTag.image_id == image_id,
-                ImageTag.source == TagSource.import_,
-            )
-        )
-        bump_counts(session, removed, -1)
+    _clear_source(session, image_id, TagSource.import_)
 
 
 def apply_tag_predictions(
@@ -242,97 +342,228 @@ def apply_tag_predictions(
     thr = thresholds or effective_thresholds(session)
     clear_model_tags(session, image.id)
 
-    wanted: list[tuple[TagCategory, str, float, TagStatus]] = []
+    wanted: list[tuple[TagCategory, str, float]] = []
+    wanted += [(TagCategory.general, n, s) for n, s in pred.general.items() if s >= thr.general]
     wanted += [
-        (TagCategory.general, n, s, TagStatus.confirmed)
-        for n, s in pred.general.items()
-        if s >= thr.general
+        (TagCategory.character, n, s) for n, s in pred.characters.items() if s >= thr.character
     ]
-    wanted += [
-        (TagCategory.character, n, s, TagStatus.confirmed)
-        for n, s in pred.characters.items()
-        if s >= thr.character
-    ]
-
     if not wanted:
         session.flush()
         return 0
 
-    rows = []
+    # Anything already on the image - including a rejected tombstone - wins over the model.
     already = set(
         session.execute(select(ImageTag.tag_id).where(ImageTag.image_id == image.id)).scalars()
     )
-    for category, name, score, status in wanted:
-        tag = get_tag(session, name, category)
+    rows = []
+    for category, name, score in wanted:
+        # WD14 vocabulary is already canonical; keep it byte-for-byte (e.g. ":d", "^_^").
+        tag = get_tag(session, name, category, canonical=False)
         if tag.id in already:
-            continue  # a manual/imported tag for the same name wins; no unique-constraint clash
+            continue
         already.add(tag.id)
         rows.append(
             {
                 "image_id": image.id,
                 "tag_id": tag.id,
                 "source": source,
-                "status": status,
+                "status": TagStatus.confirmed,
                 "confidence": round(float(score), 4),
             }
         )
-    session.execute(insert(ImageTag).values(rows))
-    bump_counts(session, [r["tag_id"] for r in rows], 1)
+    if rows:
+        session.execute(insert(ImageTag), rows)
+        bump_counts(session, [r["tag_id"] for r in rows], 1)
     session.flush()
     return len(rows)
 
 
+def rethreshold_image(session: Session, image: Image, thresholds: Thresholds) -> int:
+    """Re-materialise WD14 tags from stored raw scores (no inference)."""
+    row = session.get(ImageScore, image.id)
+    if row is None:
+        return 0
+
+    class _Pred:
+        general = row.general or {}
+        characters = row.character or {}
+
+    return apply_tag_predictions(session, image, _Pred(), thresholds=thresholds)
+
+
+# --------------------------------------------------------------------------- human edits
+
+
+def set_manual_tag(session: Session, image_id: int, tag: Tag) -> bool:
+    """Add (or un-reject) a tag by hand. Returns True when something changed."""
+    row = session.execute(
+        select(ImageTag).where(ImageTag.image_id == image_id, ImageTag.tag_id == tag.id)
+    ).scalar_one_or_none()
+    if row is None:
+        session.add(
+            ImageTag(
+                image_id=image_id,
+                tag_id=tag.id,
+                source=TagSource.manual,
+                status=TagStatus.confirmed,
+                confidence=1.0,
+            )
+        )
+        bump_counts(session, [tag.id], 1)
+        return True
+    if row.status == TagStatus.confirmed:
+        return False
+    if row.status == TagStatus.suggested:
+        bump_counts(session, [tag.id], -1, status=TagStatus.suggested)
+    row.status = TagStatus.confirmed
+    row.source = TagSource.manual
+    row.confidence = 1.0
+    bump_counts(session, [tag.id], 1)
+    return True
+
+
+def reject_tag(session: Session, image_id: int, tag_id: int) -> bool:
+    """Remove a tag from an image *and remember that*, so nothing re-applies it.
+
+    For a character tag the detections that carried it are detached too, so the overlay
+    and the image tags agree; they go back to the pool for re-assignment, which skips this
+    character for this image.
+    """
+    row = session.execute(
+        select(ImageTag).where(ImageTag.image_id == image_id, ImageTag.tag_id == tag_id)
+    ).scalar_one_or_none()
+    if row is None:
+        tag = session.get(Tag, tag_id)
+        if tag is None:
+            return False
+        session.add(
+            ImageTag(
+                image_id=image_id,
+                tag_id=tag_id,
+                source=TagSource.manual,
+                status=TagStatus.rejected,
+                confidence=0.0,
+            )
+        )
+    elif row.status == TagStatus.rejected:
+        return False
+    else:
+        bump_counts(session, [tag_id], -1, status=row.status)
+        row.status = TagStatus.rejected
+    session.execute(
+        update(Detection)
+        .where(
+            Detection.image_id == image_id,
+            Detection.character_tag_id == tag_id,
+        )
+        .values(
+            character_tag_id=None,
+            status=DetectionStatus.unassigned,
+            cluster_id=None,
+            confidence=0.0,
+        )
+    )
+    session.flush()
+    return True
+
+
+def rejected_pairs(session: Session, image_ids: Iterable[int]) -> set[tuple[int, int]]:
+    ids = list({int(i) for i in image_ids})
+    if not ids:
+        return set()
+    out: set[tuple[int, int]] = set()
+    for start in range(0, len(ids), 1000):
+        chunk = ids[start : start + 1000]
+        out.update(
+            (int(a), int(b))
+            for a, b in session.execute(
+                select(ImageTag.image_id, ImageTag.tag_id).where(
+                    ImageTag.image_id.in_(chunk), ImageTag.status == TagStatus.rejected
+                )
+            ).all()
+        )
+    return out
+
+
+# --------------------------------------------------------------------------- characters
+
+
 def sync_character_tags(session: Session, image_id: int) -> int:
-    """Character tags on an image follow its detections; manual tags are never removed."""
-    current = dict(
-        session.execute(
-            select(ImageTag.tag_id, ImageTag.source).where(
-                ImageTag.image_id == image_id,
-                ImageTag.source.in_([TagSource.cluster, TagSource.knn, TagSource.manual]),
+    """Character tags on an image follow its detections (spec section 5).
+
+    * a confirmed detection of X  -> X confirmed on the image
+    * only suggested detections   -> X suggested (shown in review, not in search)
+    * a tag the user rejected on this image is never re-added
+    * tags from WD14 / import / manual edits are left alone
+    Returns the number of links added.
+    """
+    rows = {
+        int(tag_id): (source, status)
+        for tag_id, source, status in session.execute(
+            select(ImageTag.tag_id, ImageTag.source, ImageTag.status).where(
+                ImageTag.image_id == image_id
             )
         ).all()
-    )
-
-    detected = {
-        int(tag_id)
-        for tag_id in session.execute(
-            select(Detection.character_tag_id).where(
-                Detection.image_id == image_id,
-                Detection.character_tag_id.is_not(None),
-                Detection.status.in_([DetectionStatus.confirmed, DetectionStatus.suggested]),
-            )
-        ).scalars()
-        if tag_id is not None
     }
+
+    wanted: dict[int, tuple[TagStatus, TagSource]] = {}
+    for tag_id, status, source in session.execute(
+        select(Detection.character_tag_id, Detection.status, Detection.source).where(
+            Detection.image_id == image_id,
+            Detection.character_tag_id.is_not(None),
+            Detection.status.in_([DetectionStatus.confirmed, DetectionStatus.suggested]),
+        )
+    ).all():
+        tag_status = (
+            TagStatus.confirmed if status == DetectionStatus.confirmed else TagStatus.suggested
+        )
+        link_source = TagSource.knn if source == TagSource.knn else TagSource.cluster
+        current = wanted.get(int(tag_id))
+        if current is None or tag_status == TagStatus.confirmed:
+            wanted[int(tag_id)] = (tag_status, link_source)
+
+    derived = (TagSource.cluster, TagSource.knn)
+    added = 0
+    for tag_id, (status, source) in wanted.items():
+        existing = rows.get(tag_id)
+        if existing is None:
+            session.execute(
+                insert(ImageTag).values(
+                    image_id=image_id,
+                    tag_id=tag_id,
+                    source=source,
+                    status=status,
+                    confidence=1.0 if status == TagStatus.confirmed else 0.5,
+                )
+            )
+            bump_counts(session, [tag_id], 1, status=status)
+            added += 1
+        elif existing[1] == TagStatus.rejected:
+            continue  # the human said "not on this image"
+        elif existing[0] in derived and existing[1] != status:
+            session.execute(
+                update(ImageTag)
+                .where(ImageTag.image_id == image_id, ImageTag.tag_id == tag_id)
+                .values(status=status, source=source)
+            )
+            bump_counts(session, [tag_id], -1, status=existing[1])
+            bump_counts(session, [tag_id], 1, status=status)
 
     stale = [
         tag_id
-        for tag_id, src in current.items()
-        if tag_id not in detected and src != TagSource.manual
+        for tag_id, (source, status) in rows.items()
+        if source in derived and status != TagStatus.rejected and tag_id not in wanted
     ]
     if stale:
         session.execute(
             delete(ImageTag).where(
                 ImageTag.image_id == image_id,
                 ImageTag.tag_id.in_(stale),
-                ImageTag.source.in_([TagSource.cluster, TagSource.knn]),
+                ImageTag.source.in_(derived),
+                ImageTag.status != TagStatus.rejected,
             )
         )
-        bump_counts(session, stale, -1)
-
-    added = 0
-    for tag_id in detected - set(current):
-        session.execute(
-            insert(ImageTag).values(
-                image_id=image_id,
-                tag_id=tag_id,
-                source=TagSource.knn,
-                status=TagStatus.confirmed,
-                confidence=1.0,
-            )
-        )
-        added += 1
-    if added:
-        bump_counts(session, detected - set(current), 1)
+        for tag_id in stale:
+            bump_counts(session, [tag_id], -1, status=rows[tag_id][1])
     session.flush()
     return added

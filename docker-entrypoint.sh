@@ -1,25 +1,64 @@
 #!/bin/sh
+# Drop to PUID:PGID (TrueNAS apps default to 568:568), join any extra groups needed to read
+# the NAS share, make sure the writable volumes are usable, then exec the command.
 set -eu
 
+log() { echo "[entrypoint] $*"; }
+
 if [ "$(id -u)" -eq 0 ]; then
-    requested_uid="${PUID:-568}"
-    requested_gid="${PGID:-568}"
-    if ! getent group "$requested_gid" >/dev/null; then
-        groupmod --gid "$requested_gid" artwork
+    uid="${PUID:-568}"
+    gid="${PGID:-568}"
+
+    # Primary group: reuse an existing group with that gid, or retarget ours.
+    if getent group "$gid" >/dev/null 2>&1; then
+        group_name="$(getent group "$gid" | cut -d: -f1)"
+    else
+        groupmod --gid "$gid" artwork
+        group_name=artwork
     fi
-    current_gid="$(id -g artwork)"
-    if [ "$current_gid" != "$requested_gid" ]; then
-        usermod --gid "$requested_gid" artwork
+    if [ "$(id -u artwork)" != "$uid" ]; then
+        usermod --non-unique --uid "$uid" artwork
     fi
-    if [ "$(id -u artwork)" != "$requested_uid" ]; then
-        usermod --uid "$requested_uid" artwork
+    usermod --gid "$group_name" artwork
+
+    # EXTRA_GIDS=1001,1002: supplementary groups, e.g. the NAS "media" group that owns
+    # the library share. (Docker's group_add is lost when gosu switches users.)
+    if [ -n "${EXTRA_GIDS:-}" ]; then
+        for extra in $(echo "$EXTRA_GIDS" | tr ',' ' '); do
+            name="$(getent group "$extra" | cut -d: -f1 || true)"
+            if [ -z "$name" ]; then
+                name="nasgroup$extra"
+                groupadd --gid "$extra" "$name"
+            fi
+            usermod -aG "$name" artwork
+        done
     fi
-    for dir in /data /models /export; do
-        if [ -d "$dir" ] && [ -w "$dir" ]; then
-            chown artwork:"$requested_gid" "$dir"
+
+    # Writable volumes. chown can fail on NFS with root_squash or on SMB mounts; that is
+    # fine as long as the directory is already writable, so never abort on it.
+    for dir in /data /models ${EXPORT_PATH:-}; do
+        [ -d "$dir" ] || mkdir -p "$dir" 2>/dev/null || true
+        if [ -d "$dir" ]; then
+            owner="$(stat -c %u "$dir" 2>/dev/null || echo "")"
+            if [ "$owner" != "$uid" ]; then
+                chown "$uid:$gid" "$dir" 2>/dev/null \
+                    || log "warning: cannot chown $dir (network share?); continuing"
+            fi
+            if ! gosu artwork test -w "$dir"; then
+                log "ERROR: $dir is not writable by uid $uid gid $gid."
+                log "       Fix the host directory permissions or set PUID/PGID to its owner."
+            fi
         fi
     done
+    gosu artwork mkdir -p /data/thumbs /data/cache /data/crops 2>/dev/null || true
+
+    if [ -d /library ] && ! gosu artwork test -r /library -a -x /library; then
+        log "ERROR: /library is not readable by uid $uid gid $gid (groups: $(id -G artwork))."
+        log "       Set PUID/PGID or EXTRA_GIDS to a user/group that can read the share."
+    fi
+
     exec gosu artwork "$@"
 fi
 
+# Already non-root (compose `user:` / TrueNAS run-as): just run.
 exec "$@"

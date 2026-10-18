@@ -1,38 +1,74 @@
-FROM node:24-alpine AS frontend
+# syntax=docker/dockerfile:1
+#
+# One image, two commands: the API (default CMD) and the worker (`board worker`).
+#
+#   docker build -t artwork-board .                         # CPU (default, works everywhere)
+#   docker build --build-arg ACCEL=cuda -t artwork-board:cuda .        # NVIDIA GPU
+#   docker build --build-arg ACCEL=openvino -t artwork-board:openvino .  # Intel iGPU/Arc
+#
+# ---------------------------------------------------------------------------- frontend
+FROM node:22.12.0-alpine AS frontend
 WORKDIR /workspace/frontend
 COPY frontend/package.json frontend/package-lock.json ./
-RUN npm ci
+RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
-COPY backend/ /workspace/backend/
-RUN npm run build
+# vite writes into ../backend/static
+RUN mkdir -p /workspace/backend && npm run build
 
-FROM python:3.12-slim AS runtime
-ARG INSTALL_GPU=0
+# ---------------------------------------------------------------------------- runtime
+FROM python:3.12.8-slim-bookworm AS runtime
+ARG ACCEL=cpu
+ARG ONNXRUNTIME_VERSION=1.22.0
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    PYTHONPATH=/opt/artwork-board
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONPATH=/opt/artwork-board \
+    HF_HOME=/models/hf \
+    LIBRARY_PATH=/library \
+    DATA_PATH=/data \
+    MODELS_PATH=/models \
+    ACCEL=${ACCEL}
+
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends gosu libvips42 \
+    && apt-get install -y --no-install-recommends gosu libvips42 ca-certificates \
+    && if [ "$ACCEL" = "openvino" ]; then \
+         apt-get install -y --no-install-recommends intel-opencl-icd ocl-icd-libopencl1; \
+       fi \
     && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /opt/artwork-board
 COPY backend/pyproject.toml ./pyproject.toml
 COPY backend/app ./app
+RUN pip install --no-cache-dir . "pyvips==2.2.3" \
+    && case "$ACCEL" in \
+         cuda) pip uninstall -y onnxruntime \
+               && pip install --no-cache-dir "onnxruntime-gpu[cuda,cudnn]==${ONNXRUNTIME_VERSION}" ;; \
+         openvino) pip uninstall -y onnxruntime \
+               && pip install --no-cache-dir "onnxruntime-openvino==${ONNXRUNTIME_VERSION}" ;; \
+         cpu) ;; \
+         *) echo "unknown ACCEL=$ACCEL (use cpu, cuda or openvino)" >&2; exit 1 ;; \
+       esac
+# CUDA/cuDNN come from pip wheels (no 3 GB CUDA base image); make them findable even when
+# onnxruntime.preload_dlls() is unavailable.
+ENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib:/usr/local/lib/python3.12/site-packages/nvidia/cudnn/lib:/usr/local/lib/python3.12/site-packages/nvidia/cufft/lib:/usr/local/lib/python3.12/site-packages/nvidia/curand/lib:/usr/local/lib/python3.12/site-packages/nvidia/cuda_runtime/lib:/usr/local/lib/python3.12/site-packages/nvidia/cuda_nvrtc/lib
+
 COPY backend/migrations ./migrations
 COPY backend/alembic.ini ./alembic.ini
 COPY --from=frontend /workspace/backend/static ./static
-RUN pip install --no-cache-dir . "pyvips==2.2.3" \
-    && if [ "$INSTALL_GPU" = "1" ]; then \
-         pip uninstall -y onnxruntime && pip install --no-cache-dir "onnxruntime-gpu==1.20.1"; \
-       fi \
-    && groupadd --gid 568 artwork \
-    && useradd --uid 568 --gid 568 --home-dir /nonexistent --shell /usr/sbin/nologin artwork \
-    && mkdir -p /data /models /export \
-    && chown -R artwork:artwork /data /models /export
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint
-RUN chmod 755 /usr/local/bin/docker-entrypoint
+# Strip CRs in case the repo was checked out on Windows with autocrlf.
+RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint \
+    && chmod 755 /usr/local/bin/docker-entrypoint \
+    && groupadd --gid 568 artwork \
+    && useradd --uid 568 --gid 568 --home-dir /data --no-create-home --shell /usr/sbin/nologin artwork \
+    && mkdir -p /library /data /models /export \
+    && chown artwork:artwork /data /models /export
+
 EXPOSE 8000
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)" || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)" || exit 1
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint"]
+# uvicorn only believes X-Forwarded-For from FORWARDED_ALLOW_IPS (default 127.0.0.1), so
+# TRUSTED_PROXIES always sees the real peer and cannot be spoofed by a header.
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

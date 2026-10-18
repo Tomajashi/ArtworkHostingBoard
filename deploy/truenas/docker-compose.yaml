@@ -1,0 +1,83 @@
+# TrueNAS SCALE (24.10 "Electric Eel" or newer): Apps > Discover Apps > ⋮ > Install via YAML
+#
+# Paste this whole file, then replace every CHANGE_ME. The YAML installer cannot build
+# images or read a .env file, so it pulls the prebuilt image from GitHub Container Registry
+# (published by .github/workflows/ci.yml) and all settings are inline.
+#
+# Create these datasets first (Datasets > Add Dataset), e.g. under pool "tank":
+#   tank/apps/artwork-board/postgres   (the postgres container chowns it to its own uid 999)
+#   tank/apps/artwork-board/data       owner: apps (568:568)
+#   tank/apps/artwork-board/models     owner: apps (568:568)
+#   tank/apps/artwork-board/export     owner: apps (568:568)   (optional)
+# Your art dataset (e.g. tank/media/art) only needs to be READABLE by uid/gid 568 or by a
+# group listed in EXTRA_GIDS - give "apps" read access in its ACL; never write access.
+#
+# GPU: TrueNAS > Apps > Configuration > Settings > "Install NVIDIA Drivers", then switch
+# both images to :latest-cuda and uncomment the worker's deploy block.
+services:
+  db:
+    image: pgvector/pgvector:0.8.0-pg16
+    environment:
+      POSTGRES_DB: board
+      POSTGRES_USER: board
+      POSTGRES_PASSWORD: CHANGE_ME_db_password
+      TZ: Europe/Berlin
+    command: ["postgres", "-c", "shared_buffers=512MB", "-c", "maintenance_work_mem=512MB"]
+    shm_size: 256mb
+    volumes:
+      - /mnt/tank/apps/artwork-board/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U board -d board"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  app:
+    image: ghcr.io/tomajashi/artworkhostingboard:latest
+    environment: &env
+      POSTGRES_HOST: db
+      POSTGRES_DB: board
+      POSTGRES_USER: board
+      POSTGRES_PASSWORD: CHANGE_ME_db_password
+      PUID: "568"
+      PGID: "568"
+      EXTRA_GIDS: ""
+      TZ: Europe/Berlin
+      AUTH_MODE: password
+      EXPORT_PATH: /export
+      TAGGER_MODEL: wd-eva02-large-tagger-v3
+      ONNX_THREADS: "4"
+      WORKER_CONCURRENCY: "1"
+      SCAN_INTERVAL_MINUTES: "60"
+      LIBRARY_SENTINEL: ""
+      EXPORT_SYMLINK_ROOT: /mnt/tank/media/art
+    volumes: &vols
+      - /mnt/tank/media/art:/library:ro
+      - /mnt/tank/apps/artwork-board/data:/data
+      - /mnt/tank/apps/artwork-board/models:/models
+      - /mnt/tank/apps/artwork-board/export:/export
+    ports:
+      - "30880:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    image: ghcr.io/tomajashi/artworkhostingboard:latest
+    command: ["board", "worker"]
+    environment: *env
+    volumes: *vols
+    depends_on:
+      app:
+        condition: service_healthy
+    restart: unless-stopped
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]

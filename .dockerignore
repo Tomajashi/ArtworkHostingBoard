@@ -1,0 +1,27 @@
+# Keep the build context small and free of host-specific binaries. Without this, a local
+# .venv (GBs) and Windows node_modules would be sent to the daemon and copied over the
+# Linux install in the frontend stage.
+.git
+.github
+.venv
+venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.ruff_cache
+**/node_modules
+frontend/dist
+frontend/test-results
+frontend/playwright-report
+backend/static
+*.db
+*.log
+.env
+.env.*
+!.env.example
+library
+data
+models
+export
+postgres
+docs/*.html

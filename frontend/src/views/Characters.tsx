@@ -1,0 +1,560 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import { api, Character, ClusterDetail, ClusterItem, cropUrl, InboxItem, post, pretty, thumbUrl } from "../api";
+import { TagInput } from "../components/TagInput";
+import { useNotice } from "../notice";
+import { href, navigate, searchFor } from "../router";
+
+type Tab = "inbox" | "review" | "named" | "ignored";
+
+function useInvalidate() {
+  const qc = useQueryClient();
+  return () => {
+    for (const key of ["clusters", "cluster", "inbox", "inbox-stats", "characters", "search", "image", "character"]) {
+      void qc.invalidateQueries({ queryKey: [key] });
+    }
+  };
+}
+
+export function Characters({ tab, onOpen }: { tab: string; onOpen: (id: number) => void }) {
+  const current = (["inbox", "review", "named", "ignored"].includes(tab) ? tab : "inbox") as Tab;
+  const stats = useQuery({
+    queryKey: ["inbox-stats"],
+    queryFn: () => api<{ suggested: number; unclustered: number; clusters_new: number; characters: number }>("/api/inbox/stats"),
+    refetchInterval: 15_000,
+  });
+  return (
+    <section className="content">
+      <div className="section-heading">
+        <div>
+          <p className="eyebrow">CHARACTERS</p>
+          <h1>Who is in your art?</h1>
+          <p>Name a cluster once and every image it appears in is tagged. Corrections are never undone by re-clustering.</p>
+        </div>
+      </div>
+      <div className="tabs">
+        <a className={current === "inbox" ? "active" : ""} href={href("characters", "inbox")}>
+          Inbox <span className="count">{stats.data?.clusters_new ?? "…"}</span>
+        </a>
+        <a className={current === "review" ? "active" : ""} href={href("characters", "review")}>
+          Needs review <span className="count">{stats.data?.suggested ?? "…"}</span>
+        </a>
+        <a className={current === "named" ? "active" : ""} href={href("characters", "named")}>
+          Characters <span className="count">{stats.data?.characters ?? "…"}</span>
+        </a>
+        <a className={current === "ignored" ? "active" : ""} href={href("characters", "ignored")}>
+          Ignored
+        </a>
+        <span className="muted tab-note">{stats.data ? `${stats.data.unclustered.toLocaleString()} crops waiting for the next clustering pass` : ""}</span>
+      </div>
+      {current === "inbox" && <ClusterList state="new" onOpen={onOpen} />}
+      {current === "ignored" && <ClusterList state="ignored" onOpen={onOpen} />}
+      {current === "review" && <ReviewQueue onOpen={onOpen} />}
+      {current === "named" && <CharacterList />}
+    </section>
+  );
+}
+
+// --------------------------------------------------------------------------- clusters
+
+function ClusterList({ state, onOpen }: { state: "new" | "ignored"; onOpen: (id: number) => void }) {
+  const [q, setQ] = useState("");
+  const [minSize, setMinSize] = useState<number | null>(null);
+  const [open, setOpen] = useState<number | null>(null);
+  const notice = useNotice();
+  const invalidate = useInvalidate();
+  const clusters = useQuery({
+    queryKey: ["clusters", state, q, minSize],
+    queryFn: () =>
+      api<{ total: number; min_size: number; items: ClusterItem[] }>(
+        `/api/clusters?state=${state}&limit=60&q=${encodeURIComponent(q)}${minSize ? `&min_size=${minSize}` : ""}`,
+      ),
+  });
+  const recluster = useMutation({
+    mutationFn: (full: boolean) => post(`/api/characters/recluster?full=${full}`),
+    onSuccess: () => notice("Clustering queued; new clusters appear here when the worker finishes."),
+    onError: (e) => notice(e.message),
+  });
+  return (
+    <>
+      <div className="toolbar">
+        <input placeholder="Filter by suggested name…" value={q} onChange={(e) => setQ(e.target.value)} />
+        <label className="muted">
+          hide clusters smaller than{" "}
+          <input
+            type="number"
+            min={1}
+            className="num"
+            value={minSize ?? clusters.data?.min_size ?? 3}
+            onChange={(e) => setMinSize(Number(e.target.value) || 1)}
+          />
+        </label>
+        <span className="spacer" />
+        {state === "new" && (
+          <>
+            <button className="secondary" onClick={() => recluster.mutate(false)}>
+              Cluster new crops
+            </button>
+            <button
+              className="secondary"
+              onClick={() => window.confirm("Dissolve all unnamed clusters and cluster again? Named characters are kept.") && recluster.mutate(true)}
+            >
+              Re-cluster unnamed
+            </button>
+          </>
+        )}
+        <span className="count-pill">{clusters.data?.total ?? "…"} clusters</span>
+      </div>
+      {clusters.isError && <p className="error">{clusters.error.message}</p>}
+      {!clusters.isLoading && !clusters.data?.items.length && (
+        <div className="empty">
+          <span>✳</span>
+          <h2>{state === "new" ? "Inbox is clear" : "Nothing ignored"}</h2>
+          <p>{state === "new" ? "New clusters appear after images are detected, embedded and clustered (see Processing)." : ""}</p>
+        </div>
+      )}
+      <div className="cluster-list">
+        {clusters.data?.items.map((cluster) => (
+          <ClusterCard key={cluster.id} cluster={cluster} onExpand={() => setOpen(cluster.id)} onChanged={invalidate} />
+        ))}
+      </div>
+      {open !== null && <ClusterModal id={open} onClose={() => setOpen(null)} onOpenImage={onOpen} />}
+    </>
+  );
+}
+
+function ClusterCard({ cluster, onExpand, onChanged }: { cluster: ClusterItem; onExpand: () => void; onChanged: () => void }) {
+  const notice = useNotice();
+  const [name, setName] = useState("");
+  const [series, setSeries] = useState("");
+  const [mode, setMode] = useState<"name" | "merge">("name");
+  const act = useMutation({
+    mutationFn: (fn: () => Promise<unknown>) => fn(),
+    onSuccess: onChanged,
+    onError: (e) => notice(e.message),
+  });
+  const suggestion = cluster.suggested_name;
+  const nameIt = (value: string) =>
+    act.mutate(async () => {
+      const r = await post<{ confirmed: number; tag: { name: string } }>(`/api/clusters/${cluster.id}/name`, {
+        name: value,
+        series: series.trim() || undefined,
+        create_alias: true,
+      });
+      notice(`Named ${pretty(r.tag.name)}: ${r.confirmed} detection(s) tagged.`);
+    });
+  const mergeInto = async (value: string) => {
+    const target = await api<{ items: ClusterItem[] }>(`/api/clusters?state=all&min_size=1&q=${encodeURIComponent(value)}&limit=5`);
+    const named = target.items.find((c) => c.id !== cluster.id && (c.named_tag === value || c.suggested_name === value)) ?? target.items.find((c) => c.id !== cluster.id);
+    if (!named) {
+      // no cluster yet: naming with an existing character's name merges into that character
+      nameIt(value);
+      return;
+    }
+    act.mutate(async () => {
+      await post(`/api/clusters/${cluster.id}/merge?into=${named.id}`);
+      notice(`Merged into ${named.named_tag ? pretty(named.named_tag) : `cluster ${named.id}`}.`);
+    });
+  };
+  return (
+    <article className="cluster-card" data-testid="cluster-card">
+      <div className="cluster-head">
+        <div>
+          <span className="eyebrow">CLUSTER {cluster.id}</span>
+          <h2>{cluster.named_tag ? pretty(cluster.named_tag) : suggestion ? `${pretty(suggestion)}?` : "Unidentified character"}</h2>
+        </div>
+        <span className="cluster-stat">
+          {cluster.size} crops · {cluster.image_count} images
+          <br />
+          {cluster.cohesion != null ? `${(cluster.cohesion * 100).toFixed(0)}% cohesion` : ""}
+          {cluster.suggested_score ? ` · ${(cluster.suggested_score * 100).toFixed(0)}% agree` : ""}
+          {cluster.review_needed ? " · low-quality embedder" : ""}
+        </span>
+      </div>
+      <button className="cluster-samples" onClick={onExpand} title="Open the cluster to split or reject crops">
+        {cluster.samples.map((s) => (
+          <img key={s.detection_id} loading="lazy" src={cropUrl(s.image_id, s.detection_id)} alt="" />
+        ))}
+        <span className="more">open ›</span>
+      </button>
+      {cluster.state === "ignored" ? (
+        <div className="cluster-actions">
+          <button className="secondary" onClick={() => act.mutate(() => post(`/api/clusters/${cluster.id}/unignore`))}>
+            Restore
+          </button>
+        </div>
+      ) : (
+        <>
+          <div className="segmented">
+            <button className={mode === "name" ? "on" : ""} onClick={() => setMode("name")}>
+              Name
+            </button>
+            <button className={mode === "merge" ? "on" : ""} onClick={() => setMode("merge")}>
+              Same as…
+            </button>
+          </div>
+          <form
+            className="cluster-actions"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const value = (name || suggestion || "").trim();
+              if (!value) return;
+              if (mode === "name") nameIt(value);
+              else void mergeInto(value);
+            }}
+          >
+            <TagInput
+              value={name}
+              onChange={setName}
+              single
+              category="character"
+              placeholder={mode === "name" ? suggestion ? pretty(suggestion) : "Character name" : "existing character or cluster"}
+              ariaLabel={`Name for cluster ${cluster.id}`}
+            />
+            {mode === "name" && <input className="series" placeholder="series (optional)" value={series} onChange={(e) => setSeries(e.target.value)} />}
+            <button className="primary" disabled={act.isPending || !(name || suggestion)}>
+              {mode === "name" ? (name || !suggestion ? "Name" : "Accept") : "Merge"}
+            </button>
+            <button type="button" className="secondary" onClick={() => act.mutate(() => post(`/api/clusters/${cluster.id}/ignore`))}>
+              Ignore
+            </button>
+          </form>
+        </>
+      )}
+    </article>
+  );
+}
+
+function ClusterModal({ id, onClose, onOpenImage }: { id: number; onClose: () => void; onOpenImage: (id: number) => void }) {
+  const notice = useNotice();
+  const invalidate = useInvalidate();
+  const [picked, setPicked] = useState<Set<number>>(new Set());
+  const detail = useQuery({ queryKey: ["cluster", id], queryFn: () => api<ClusterDetail>(`/api/clusters/${id}`) });
+  const split = useMutation({
+    mutationFn: (body: { action: string; name?: string }) =>
+      post<{ moved: number; new_cluster: number | null }>(`/api/clusters/${id}/split`, { detection_ids: [...picked], ...body }),
+    onSuccess: (r, body) => {
+      notice(
+        body.action === "reject"
+          ? `${r.moved} crop(s) marked as not a character.`
+          : body.action === "unassign"
+            ? `${r.moved} crop(s) sent back to the pool.`
+            : `${r.moved} crop(s) moved to new cluster ${r.new_cluster}.`,
+      );
+      setPicked(new Set());
+      invalidate();
+    },
+    onError: (e) => notice(e.message),
+  });
+  const toggle = (d: number) =>
+    setPicked((prev) => {
+      const next = new Set(prev);
+      if (next.has(d)) next.delete(d);
+      else next.add(d);
+      return next;
+    });
+  const live = detail.data?.detections.filter((d) => d.status !== "rejected" && d.status !== "ignored") ?? [];
+  return (
+    <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      <section className="panel-modal" role="dialog" aria-label={`Cluster ${id}`}>
+        <button className="modal-close" onClick={onClose} aria-label="Close">
+          ×
+        </button>
+        <h2>
+          Cluster {id} {detail.data?.named_tag ? `· ${pretty(detail.data.named_tag)}` : ""}
+        </h2>
+        <p className="muted">Select the crops that do not belong, then move or reject them. Double-click a crop to open its image.</p>
+        <div className="crop-grid">
+          {live.map((d) => (
+            <button
+              key={d.id}
+              className={`crop${picked.has(d.id) ? " picked" : ""} s-${d.status}`}
+              onClick={() => toggle(d.id)}
+              onDoubleClick={() => onOpenImage(d.image_id)}
+              title={`${d.status}${d.confidence ? ` · ${(d.confidence * 100).toFixed(0)}%` : ""}`}
+            >
+              <img loading="lazy" src={cropUrl(d.image_id, d.id)} alt="" />
+              {picked.has(d.id) && <span className="check on">✓</span>}
+            </button>
+          ))}
+        </div>
+        <div className="sticky-actions">
+          <b>{picked.size} selected</b>
+          <button className="secondary" disabled={!picked.size} onClick={() => split.mutate({ action: "new_cluster" })}>
+            Move to new cluster
+          </button>
+          <button
+            className="secondary"
+            disabled={!picked.size}
+            onClick={() => {
+              const name = window.prompt("Character name for the selected crops");
+              if (name) split.mutate({ action: "new_cluster", name });
+            }}
+          >
+            Move & name…
+          </button>
+          <button className="secondary" disabled={!picked.size} onClick={() => split.mutate({ action: "unassign" })}>
+            Back to pool
+          </button>
+          <button className="secondary danger" disabled={!picked.size} onClick={() => split.mutate({ action: "reject" })}>
+            Not a character
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+// --------------------------------------------------------------------------- review queue
+
+function ReviewQueue({ onOpen }: { onOpen: (id: number) => void }) {
+  const notice = useNotice();
+  const invalidate = useInvalidate();
+  const [threshold, setThreshold] = useState(0.9);
+  const inbox = useQuery({
+    queryKey: ["inbox", "review"],
+    queryFn: () => api<{ total: number; items: InboxItem[] }>("/api/inbox?status=review&limit=60"),
+  });
+  const decide = useMutation({
+    mutationFn: ({ id, body }: { id: number; body: Record<string, unknown> }) => post(`/api/detections/${id}/decision`, body),
+    onSuccess: invalidate,
+    onError: (e) => notice(e.message),
+  });
+  const bulk = useMutation({
+    mutationFn: () => post<{ accepted: number }>("/api/inbox/accept", { min_confidence: threshold }),
+    onSuccess: (r) => {
+      notice(`Accepted ${r.accepted} suggestion(s).`);
+      invalidate();
+    },
+  });
+  return (
+    <>
+      <div className="toolbar">
+        <span className="muted">Most ambiguous first. Suggestions are not searchable until accepted.</span>
+        <span className="spacer" />
+        <label className="muted">
+          accept all ≥{" "}
+          <input type="number" className="num" min={0.5} max={1} step={0.01} value={threshold} onChange={(e) => setThreshold(Number(e.target.value))} />
+        </label>
+        <button className="primary" disabled={bulk.isPending} onClick={() => bulk.mutate()}>
+          Bulk accept
+        </button>
+      </div>
+      {!inbox.isLoading && !inbox.data?.items.length && (
+        <div className="empty">
+          <span>✓</span>
+          <h2>Nothing to review</h2>
+          <p>New images that look like a known character but are not certain land here.</p>
+        </div>
+      )}
+      <div className="review-grid">
+        {inbox.data?.items.map((item) => (
+          <ReviewCard
+            key={item.detection.id}
+            item={item}
+            onOpen={onOpen}
+            onDecide={(body) => decide.mutate({ id: item.detection.id, body })}
+          />
+        ))}
+      </div>
+    </>
+  );
+}
+
+function ReviewCard({ item, onOpen, onDecide }: { item: InboxItem; onOpen: (id: number) => void; onDecide: (body: Record<string, unknown>) => void }) {
+  const [name, setName] = useState("");
+  const d = item.detection;
+  return (
+    <article className="review-card" data-testid="review-card">
+      <button className="review-crop" onClick={() => onOpen(d.image_id)}>
+        <img loading="lazy" src={cropUrl(d.image_id, d.id)} alt="" />
+      </button>
+      <div className="review-body">
+        <b>{d.character ? pretty(d.character) : "?"}</b>
+        <small className="muted">match {((d.confidence ?? 0) * 100).toFixed(0)}%</small>
+        {item.cluster?.samples.length ? (
+          <div className="mini-samples" title="Known crops of this character">
+            {item.cluster.samples.slice(0, 4).map((s) => (
+              <img key={s.detection_id} src={cropUrl(s.image_id, s.detection_id, 96)} alt="" />
+            ))}
+          </div>
+        ) : null}
+        <div className="button-row wrap">
+          <button className="primary" onClick={() => onDecide({ action: "accept" })}>
+            ✓ Yes
+          </button>
+          <button className="secondary" onClick={() => onDecide({ action: "undo" })}>
+            No
+          </button>
+          <button className="secondary" onClick={() => onDecide({ action: "reject" })} title="Not a character">
+            ✕
+          </button>
+        </div>
+        <TagInput
+          value={name}
+          onChange={setName}
+          single
+          category="character"
+          placeholder="actually it is…"
+          onSubmit={(v) => v.trim() && onDecide({ action: "accept", name: v.trim() })}
+        />
+      </div>
+    </article>
+  );
+}
+
+// --------------------------------------------------------------------------- characters
+
+function CharacterList() {
+  const [q, setQ] = useState("");
+  const list = useQuery({
+    queryKey: ["characters", q],
+    queryFn: () => api<{ total: number; items: Character[] }>(`/api/characters?limit=120&q=${encodeURIComponent(q)}`),
+  });
+  return (
+    <>
+      <div className="toolbar">
+        <input placeholder="Find a character…" value={q} onChange={(e) => setQ(e.target.value)} />
+        <span className="spacer" />
+        <span className="count-pill">{list.data?.total ?? "…"} characters</span>
+      </div>
+      <div className="character-grid">
+        {list.data?.items.map((c) => (
+          <a key={c.id} className="character-card" href={href("character", String(c.id))}>
+            <div className="character-thumbs">
+              {c.sample_image_ids.slice(0, 4).map((i) => (
+                <img key={i} loading="lazy" src={thumbUrl(i)} alt="" />
+              ))}
+            </div>
+            <b>{pretty(c.display_name || c.name)}</b>
+            <small className="muted">{c.count.toLocaleString()} images</small>
+          </a>
+        ))}
+      </div>
+    </>
+  );
+}
+
+type CharacterDetail = {
+  id: number;
+  name: string;
+  display_name: string | null;
+  series: { id: number; name: string } | null;
+  aliases: string[];
+  image_count: number;
+  suggested: number;
+  detections_by_source: Record<string, number>;
+  clusters: ClusterItem[];
+};
+
+export function CharacterPage({ id, onOpen }: { id: number; onOpen: (id: number) => void }) {
+  const notice = useNotice();
+  const qc = useQueryClient();
+  const [seed, setSeed] = useState(1);
+  const [alias, setAlias] = useState("");
+  const detail = useQuery({ queryKey: ["character", id], queryFn: () => api<CharacterDetail>(`/api/characters/${id}`) });
+  const sample = useQuery({
+    queryKey: ["character", id, "spot", seed],
+    queryFn: () => api<{ items: Array<{ id: number; image_id: number; source: string; confidence: number }> }>(`/api/characters/${id}/spot-check?n=24&seed=${seed}`),
+  });
+  const addAlias = useMutation({
+    mutationFn: () => post(`/api/characters/${id}/alias?alias=${encodeURIComponent(alias)}`),
+    onSuccess: () => {
+      setAlias("");
+      void qc.invalidateQueries({ queryKey: ["character", id] });
+    },
+    onError: (e) => notice(e.message),
+  });
+  const reject = useMutation({
+    mutationFn: (detection: number) => post(`/api/detections/${detection}/decision`, { action: "undo" }),
+    onSuccess: () => {
+      notice("Removed from this character; it goes back to the pool.");
+      void qc.invalidateQueries({ queryKey: ["character", id] });
+    },
+  });
+  const d = detail.data;
+  if (!d) return <section className="content">{detail.isError ? <p className="error">{detail.error.message}</p> : "Loading…"}</section>;
+  return (
+    <section className="content">
+      <a href={href("characters", "named")} className="back">
+        ‹ Characters
+      </a>
+      <div className="section-heading">
+        <div>
+          <p className="eyebrow">CHARACTER</p>
+          <h1>{pretty(d.display_name || d.name)}</h1>
+          <p>
+            {d.image_count.toLocaleString()} images
+            {d.series && (
+              <>
+                {" "}
+                · from{" "}
+                <a href="#" onClick={(e) => { e.preventDefault(); searchFor(`series:${d.series!.name}`); }}>
+                  {pretty(d.series.name)}
+                </a>
+              </>
+            )}
+            {d.suggested ? ` · ${d.suggested} waiting for review` : ""}
+          </p>
+          <p className="muted">
+            Sources: {Object.entries(d.detections_by_source).map(([k, v]) => `${k} ${v}`).join(" · ") || "WD14 tags only"}
+          </p>
+        </div>
+        <button className="primary" onClick={() => searchFor(`character:${d.name}`)}>
+          Show all images
+        </button>
+      </div>
+      <div className="toolbar">
+        <span className="muted">Aliases:</span>
+        {d.aliases.map((a) => (
+          <span key={a} className="chip">
+            {a}
+          </span>
+        ))}
+        <form onSubmit={(e) => { e.preventDefault(); if (alias.trim()) addAlias.mutate(); }} className="inline-form">
+          <input placeholder="add alias (JP/EN name)" value={alias} onChange={(e) => setAlias(e.target.value)} />
+        </form>
+      </div>
+      <div className="section-heading small">
+        <div>
+          <h2>Precision spot-check</h2>
+          <p className="muted">A random sample of crops tagged as this character. Click one that is wrong to remove it.</p>
+        </div>
+        <button className="secondary" onClick={() => setSeed(seed + 1)}>
+          New sample
+        </button>
+      </div>
+      <div className="crop-grid">
+        {sample.data?.items.map((s) => (
+          <div key={s.id} className="crop">
+            <img loading="lazy" src={cropUrl(s.image_id, s.id)} alt="" onDoubleClick={() => onOpen(s.image_id)} />
+            <span className="crop-meta">{s.source}</span>
+            <button className="crop-x" title="Wrong character" onClick={() => reject.mutate(s.id)}>
+              ✕
+            </button>
+          </div>
+        ))}
+      </div>
+      {d.clusters.length > 1 && (
+        <>
+          <h2>Outfits / styles ({d.clusters.length} clusters)</h2>
+          <div className="cluster-list">
+            {d.clusters.map((c) => (
+              <div className="cluster-card" key={c.id}>
+                <span className="eyebrow">CLUSTER {c.id} · {c.size} crops</span>
+                <div className="cluster-samples static">
+                  {c.samples.map((s) => (
+                    <img key={s.detection_id} src={cropUrl(s.image_id, s.detection_id)} alt="" />
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+      <button className="link" onClick={() => navigate("characters", "review")}>
+        Review pending suggestions ›
+      </button>
+    </section>
+  );
+}

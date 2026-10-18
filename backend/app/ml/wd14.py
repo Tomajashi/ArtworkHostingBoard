@@ -108,9 +108,19 @@ class Wd14Tagger:
 
     # -- inference -----------------------------------------------------------
     def preprocess(self, image: Image.Image) -> np.ndarray:
+        """Pad to a white square, then resize (SmilingWolf's reference preprocessing).
+
+        Stretching a non-square image straight to the model size distorts proportions and
+        measurably hurts accuracy, so the image is centred on a white canvas first.
+        """
         size = self._size or 448
-        rgb = image.convert("RGB").resize((size, size), Image.Resampling.BILINEAR)
-        arr = np.asarray(rgb, dtype=np.float32)[..., ::-1]  # RGB -> BGR, keeps 0-255
+        rgb = image.convert("RGB")
+        side = max(rgb.size)
+        canvas = Image.new("RGB", (side, side), (255, 255, 255))
+        canvas.paste(rgb, ((side - rgb.width) // 2, (side - rgb.height) // 2))
+        if side != size:
+            canvas = canvas.resize((size, size), Image.Resampling.BICUBIC)
+        arr = np.asarray(canvas, dtype=np.float32)[..., ::-1]  # RGB -> BGR, keeps 0-255
         return arr
 
     def run(self, images: list[Image.Image]) -> list[TagPrediction]:

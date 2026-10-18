@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import os
 import re
+import time
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.orm import Session
 
@@ -15,27 +17,35 @@ from .. import overrides
 from ..db import engine, get_session
 from ..enums import JobStatus, JobType, TagCategory
 from ..ml.store import REGISTRY, delete_model, disk_usage, registry_summary
-from ..models import ArtistRule, Cluster, Detection, Image, Job, Stats, Tag
+from ..models import ArtistRule, Cluster, Detection, Image, Job, SettingKV, Stats, Tag
 from ..overrides import BOOL_KEYS, CHOICE_KEYS, DEFAULTS, NUMERIC_KEYS
 from ..pipeline import queue
 from ..search.query import RATING_LEVELS, SORTS
 from ..settings import settings
 from ..tasks.handlers import compute_stats, reset_models
-from ..tasks.worker import set_worker_paused, worker_paused
+from ..tasks.worker import set_worker_paused, worker_paused, worker_status
 from .deps import (
     SESSION_COOKIE,
     SESSION_MAX_AGE,
     current_user,
+    hash_password,
     make_token,
     verify_password,
 )
-from .schemas import ArtistRuleInput, EnqueueInput, JobOut, LoginInput, SettingsPatch
+from .schemas import (
+    ArtistRuleInput,
+    EnqueueInput,
+    JobOut,
+    LoginInput,
+    PasswordChange,
+    SettingsPatch,
+)
 
 log = logging.getLogger(__name__)
 router = APIRouter(tags=["system"])
 Db = Annotated[Session, Depends(get_session)]
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 
 # ---------------------------------------------------------------------------- health / auth
@@ -51,12 +61,35 @@ def healthz() -> dict[str, str]:
     return {"status": "ok", "database": "ok"}
 
 
+PASSWORD_KEY = "password_hash"
+
+
+def stored_password_hash(session: Session) -> str:
+    """PASSWORD_HASH from the environment wins; otherwise the one set in the first-run UI."""
+    if settings.password_hash:
+        return settings.password_hash
+    row = session.get(SettingKV, PASSWORD_KEY)
+    return row.value if row else ""
+
+
+def _issue_session(response: Response) -> None:
+    response.set_cookie(
+        SESSION_COOKIE,
+        make_token("owner"),
+        max_age=SESSION_MAX_AGE,
+        httponly=True,
+        samesite="lax",
+        secure=settings.cookie_secure,
+    )
+
+
 @router.get("/api/config")
-def public_config() -> dict[str, Any]:
+def public_config(session: Db) -> dict[str, Any]:
     """Everything the SPA needs before it can authenticate."""
     return {
         "version": VERSION,
         "auth_mode": settings.auth_mode,
+        "needs_setup": settings.auth_mode == "password" and not stored_password_hash(session),
         "safe_mode_default": settings.safe_mode_default,
         "safe_rating_ceiling": settings.safe_rating_ceiling,
         "page_size_default": settings.page_size_default,
@@ -65,30 +98,65 @@ def public_config() -> dict[str, Any]:
         "job_types": [j.value for j in JobType],
         "sorts": sorted(SORTS),
         "rating_levels": list(RATING_LEVELS),
+        "safe_mode_style": settings.safe_mode_style,
+        "thumb_size": settings.thumb_size,
+        "preview_size": settings.preview_size,
+        "inbox_min_size": settings.inbox_min_size,
         "tagger_models": sorted(k for k, s in REGISTRY.items() if s.kind == "tagger"),
     }
 
 
+@router.get("/api/me")
+def whoami(request: Request) -> dict[str, Any]:
+    user = getattr(request.state, "user", None) or current_user(request)
+    return {"user": user.name, "authenticated": user.authenticated, "auth_mode": settings.auth_mode}
+
+
 @router.post("/api/login")
-def login(body: LoginInput, response: Response) -> dict[str, Any]:
+def login(session: Db, body: LoginInput, response: Response) -> dict[str, Any]:
     if settings.auth_mode != "password":
         raise HTTPException(
             status_code=400,
             detail=f"auth_mode is {settings.auth_mode}; the password login is disabled",
         )
-    if not verify_password(body.password, settings.password_hash):
+    if not verify_password(body.password, stored_password_hash(session)):
         log.warning("failed login attempt")
+        time.sleep(1.0)  # cheap brute-force brake; this is a single-household app
         raise HTTPException(status_code=401, detail="invalid password")
-    token = make_token("owner")
-    response.set_cookie(
-        SESSION_COOKIE,
-        token,
-        max_age=SESSION_MAX_AGE,
-        httponly=True,
-        samesite="lax",
-        secure=False,
-    )
+    _issue_session(response)
     return {"ok": True, "user": "owner"}
+
+
+@router.post("/api/setup")
+def first_run_setup(session: Db, body: LoginInput, response: Response) -> dict[str, Any]:
+    """First visit with AUTH_MODE=password and no PASSWORD_HASH: choose the password."""
+    if settings.auth_mode != "password" or stored_password_hash(session):
+        raise HTTPException(status_code=409, detail="a password is already configured")
+    if len(body.password) < 8:
+        raise HTTPException(status_code=422, detail="use at least 8 characters")
+    session.add(SettingKV(key=PASSWORD_KEY, value=hash_password(body.password)))
+    session.commit()
+    _issue_session(response)
+    return {"ok": True, "user": "owner"}
+
+
+@router.post("/api/password")
+def change_password(session: Db, body: PasswordChange) -> dict[str, Any]:
+    """Change the UI-managed password (a PASSWORD_HASH from .env must be changed there)."""
+    if settings.password_hash:
+        raise HTTPException(status_code=409, detail="password is set by PASSWORD_HASH in .env")
+    if not verify_password(body.current, stored_password_hash(session)):
+        time.sleep(1.0)
+        raise HTTPException(status_code=401, detail="current password is wrong")
+    if len(body.new) < 8:
+        raise HTTPException(status_code=422, detail="use at least 8 characters")
+    row = session.get(SettingKV, PASSWORD_KEY)
+    if row is None:
+        session.add(SettingKV(key=PASSWORD_KEY, value=hash_password(body.new)))
+    else:
+        row.value = hash_password(body.new)
+    session.commit()
+    return {"ok": True}
 
 
 @router.post("/api/logout")
@@ -138,8 +206,35 @@ def stats_snapshot(session: Db, refresh: bool = False) -> dict[str, Any]:
         session.commit()
     data["queue"] = _queue_counts(session)
     data["by_stage"] = _by_type(session, [JobStatus.pending, JobStatus.running])
+    data["failed_by_stage"] = _by_type(session, [JobStatus.failed])
     data["worker_paused"] = worker_paused(session)
+    data["worker"] = worker_status(session)
+    data["eta"] = _eta(session)
     return data
+
+
+def _eta(session: Session) -> dict[str, Any]:
+    """Rough throughput/ETA per stage from the last hour of finished jobs."""
+    since = dt.datetime.now(dt.UTC) - dt.timedelta(hours=1)
+    out: dict[str, Any] = {}
+    for job_type in (JobType.tag, JobType.detect, JobType.embed):
+        done = session.execute(
+            select(func.count())
+            .select_from(Job)
+            .where(Job.type == job_type, Job.status == JobStatus.done, Job.finished_at >= since)
+        ).scalar_one()
+        pending = session.execute(
+            select(func.count())
+            .select_from(Job)
+            .where(Job.type == job_type, Job.status.in_([JobStatus.pending, JobStatus.running]))
+        ).scalar_one()
+        per_hour = int(done or 0)
+        out[job_type.value] = {
+            "per_hour": per_hour,
+            "pending": int(pending or 0),
+            "eta_hours": round(pending / per_hour, 1) if per_hour and pending else None,
+        }
+    return out
 
 
 @router.get("/api/queue")
@@ -320,13 +415,33 @@ def enqueue_generic(session: Db, body: EnqueueInput) -> dict[str, Any]:
 @router.post("/api/scan")
 def scan_now(
     session: Db,
-    backfill: bool = Query(True),
-    rescan: bool = Query(False, description="re-hash files whose mtime changed"),
+    rescan: bool = Query(False, description="re-hash every file, ignoring size/mtime"),
+    force_missing: bool = Query(
+        False, description="flag missing files even if the unmounted-share guard trips"
+    ),
+    folder: str | None = Query(None, description="only this library-relative folder"),
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {"backfill": backfill}
-    if rescan:
-        return _enqueue(session, JobType.rescan, payload, priority=90, dedupe_key="rescan")
-    return _enqueue(session, JobType.scan, payload, priority=90, dedupe_key="scan")
+    payload: dict[str, Any] = {"force_missing": force_missing}
+    if folder:
+        from ..search.query import library_prefix
+
+        root = library_prefix(folder)
+        if ".." in root.split("/"):
+            raise HTTPException(status_code=422, detail="folder must stay inside the library")
+        payload["root"] = root
+    job_type = JobType.rescan if rescan else JobType.scan
+    key = "rescan" if rescan else ("scan" if not folder else f"scan:{folder}")
+    # The scheduler keeps a future-dated scan queued; "scan now" just pulls it forward.
+    pending = session.execute(
+        select(Job).where(Job.dedupe_key == key, Job.status == JobStatus.pending)
+    ).scalar_one_or_none()
+    if pending is not None:
+        pending.run_after = dt.datetime.now(dt.UTC)
+        pending.payload = {**(pending.payload or {}), **payload}
+        pending.priority = 20
+        session.commit()
+        return {"queued": True, "job": JobOut.model_validate(pending)}
+    return _enqueue(session, job_type, payload, priority=20, dedupe_key=key)
 
 
 @router.post("/api/backfill")
@@ -334,6 +449,7 @@ def backfill(
     session: Db,
     stages: str = Query("tag,detect,embed"),
     limit: int | None = Query(None, ge=1),
+    outdated: bool = Query(False, description="also re-run images made by an older model"),
 ) -> dict[str, Any]:
     wanted = tuple(s.strip() for s in stages.split(",") if s.strip())
     valid = {s.value for s in (JobType.tag, JobType.detect, JobType.embed)}
@@ -343,7 +459,7 @@ def backfill(
     return _enqueue(
         session,
         JobType.backfill,
-        {"stages": list(wanted), "limit": limit},
+        {"stages": list(wanted), "limit": limit, "outdated": outdated},
         priority=60,
         dedupe_key="backfill",
     )
@@ -352,16 +468,20 @@ def backfill(
 @router.post("/api/export")
 def export_now(
     session: Db,
-    sidecar_dir: str | None = Query(None),
-    webp: bool = Query(False),
+    by: str = Query("character", description="comma list: character,artist,series"),
+    sidecars: bool = Query(False, description="also write <id>.json tag files"),
     limit: int | None = Query(None, ge=1),
 ) -> dict[str, Any]:
-    if not settings.export_path and not sidecar_dir:
+    if not settings.export_path:
         raise HTTPException(status_code=409, detail="EXPORT_PATH is not configured")
+    wanted = [b.strip() for b in by.split(",") if b.strip()]
+    bad = [b for b in wanted if b not in ("character", "artist", "series")]
+    if bad or not wanted:
+        raise HTTPException(status_code=422, detail="by must be character, artist and/or series")
     return _enqueue(
         session,
         JobType.export,
-        {"sidecar_dir": sidecar_dir, "webp": webp, "limit": limit},
+        {"by": wanted, "sidecars": sidecars, "limit": limit},
         priority=40,
         dedupe_key="export",
     )
@@ -426,9 +546,29 @@ def patch_settings(session: Db, body: SettingsPatch) -> dict[str, Any]:
     if not body.values:
         raise HTTPException(status_code=422, detail="no values supplied")
     applied, rejected = overrides.set_overrides(session, body.values)
-    if any(key in overrides.MODEL_KEYS for key in applied):
+    if any(key in overrides.RELOAD_KEYS for key in applied):
         reset_models()
-    return {"applied": applied, "rejected": rejected}
+    jobs: dict[str, Any] = {}
+    if any(key in overrides.RETHRESHOLD_KEYS for key in applied):
+        job = queue.enqueue(
+            session,
+            JobType.backfill,
+            {"rethreshold": True},
+            dedupe_key="rethreshold",
+            priority=55,
+        )
+        jobs["rethreshold"] = job.id if job else None
+    if any(key.startswith("assign_") for key in applied):
+        job = queue.enqueue(
+            session,
+            JobType.assign,
+            {"reason": "thresholds changed"},
+            dedupe_key="assign",
+            priority=40,
+        )
+        jobs["assign"] = job.id if job else None
+    session.commit()
+    return {"applied": applied, "rejected": rejected, "jobs": jobs}
 
 
 @router.delete("/api/settings/{key}")
@@ -436,8 +576,9 @@ def reset_setting(session: Db, key: str) -> dict[str, Any]:
     if key not in overrides.RUNTIME_KEYS:
         raise HTTPException(status_code=404, detail="unknown setting")
     removed = overrides.clear_override(session, key)
+    setattr(settings, key, overrides.DEFAULTS[key])
     overrides.apply_overrides(session)
-    if key in overrides.MODEL_KEYS:
+    if key in overrides.RELOAD_KEYS:
         reset_models()
     return {"ok": removed}
 
@@ -457,7 +598,7 @@ def list_models() -> dict[str, Any]:
         "selected": {key: getattr(settings, key) for key in overrides.MODEL_KEYS},
         "keys": {
             kind: sorted(k for k, s in REGISTRY.items() if s.kind == kind)
-            for kind in ("tagger", "detector", "embed")
+            for kind in ("tagger", "detector", "embedder")
         },
     }
 
@@ -597,10 +738,13 @@ def system_info(session: Db, user: Annotated[Any, Depends(current_user)]) -> dic
             "thumbs": str(settings.thumb_dir),
         },
         "database": engine.dialect.name,
+        "library_readable": _library_readable(),
+        "warnings": _config_warnings(),
         "gpu": settings.use_gpu,
         "providers": list(settings.onnx_providers),
         "models": {key: getattr(settings, key) for key in overrides.MODEL_KEYS},
         "worker": {
+            **worker_status(session),
             "paused": worker_paused(session),
             "concurrency": settings.worker_concurrency,
             "throttle_ms": settings.worker_throttle_ms,
@@ -614,3 +758,31 @@ def system_info(session: Db, user: Annotated[Any, Depends(current_user)]) -> dic
         },
         "queue": _queue_counts(session),
     }
+
+
+def _library_readable() -> bool:
+    try:
+        return settings.library_path.is_dir() and os.access(
+            settings.library_path, os.R_OK | os.X_OK
+        )
+    except OSError:
+        return False
+
+
+def _config_warnings() -> list[str]:
+    """Things an operator should fix, shown on the settings page."""
+    out: list[str] = []
+    if not _library_readable():
+        out.append(
+            f"Library {settings.library_path} is missing or unreadable (share not mounted, "
+            "or PUID/PGID/EXTRA_GIDS cannot read it)."
+        )
+    if "change-this-password" in settings.database_url or ":board@" in settings.database_url:
+        out.append("The database still uses the example password; set POSTGRES_PASSWORD.")
+    if settings.auth_mode == "none":
+        out.append("AUTH_MODE=none: anyone who can reach this port can see the whole library.")
+    if settings.auth_mode == "proxy-header" and not settings.trusted_proxies:
+        out.append("AUTH_MODE=proxy-header without TRUSTED_PROXIES trusts any client's header.")
+    if settings.export_path and not os.access(settings.export_path, os.W_OK):
+        out.append(f"EXPORT_PATH {settings.export_path} is not writable.")
+    return out

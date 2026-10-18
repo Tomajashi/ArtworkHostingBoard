@@ -12,6 +12,7 @@ All backends return pixel-space boxes; the caller normalises them against image 
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -120,6 +121,13 @@ class OnnxYoloDetector:
         shape = self._session.get_inputs()[0].shape  # type: ignore[union-attr]
         if len(shape) >= 4 and isinstance(shape[2], int) and shape[2] > 0:
             self._imgsz = shape[2]
+        else:
+            # Dynamic-shape exports record their training size in the Ultralytics metadata.
+            meta = self._session.get_modelmeta().custom_metadata_map  # type: ignore[union-attr]
+            try:
+                self._imgsz = int(json.loads(meta.get("imgsz", "[640]"))[0])
+            except (TypeError, ValueError, IndexError):
+                self._imgsz = 640
         sidecar = optional_json(self.key, "threshold.json")
         if sidecar and isinstance(sidecar.get("threshold"), int | float):
             self._threshold = float(sidecar["threshold"])
@@ -147,15 +155,14 @@ class OnnxYoloDetector:
         data, scale, pad_x, pad_y = self._letterbox(image)
         out = self._session.run(None, {self._input: data})[0]  # type: ignore[union-attr]
 
-        # Ultralytics ONNX: (1, 4+1+nc, anchors). Some exports transpose the last two axes.
-        matrix = np.squeeze(out)
-        if matrix.ndim != 2:
+        # Ultralytics YOLOv8 ONNX: (1, 4 + n_classes, anchors) - channels first, no
+        # objectness column. Some exports are already (anchors, 4 + n_classes).
+        pred = np.squeeze(out, axis=0) if out.ndim == 3 else out
+        if pred.ndim != 2:
             log.warning("Unexpected detector output shape %s", out.shape)
             return []
-        if matrix.shape[0] > matrix.shape[1]:
-            matrix = matrix.T
-        n_rows = matrix.shape[0]  # anchors
-        pred = matrix.reshape(n_rows, -1)
+        if pred.shape[0] < pred.shape[1]:
+            pred = pred.T  # -> (anchors, 4 + n_classes)
         if pred.shape[1] < 5:
             log.warning("Detector output has only %d channels", pred.shape[1])
             return []
@@ -237,33 +244,36 @@ class WholeImageDetector:
 
 
 def build_detector() -> Detector:
-    """Pick a detector backend, degrading loudly rather than failing the pipeline."""
+    """Pick a detector backend, degrading loudly rather than failing the pipeline.
+
+    ``auto`` prefers the self-contained ONNX path because it honours ``/models`` and
+    ``ALLOW_MODEL_DOWNLOAD``; ``dghs-imgutils`` (if installed) keeps its own HF cache.
+    """
     wanted = settings.detector_backend
     key = settings.detector_model
+
+    if wanted in ("auto", "onnx"):
+        try:
+            det: Detector = OnnxYoloDetector(key)
+            det.load()  # type: ignore[attr-defined]
+            return det
+        except Exception as exc:  # noqa: BLE001 - backend probing
+            if wanted == "onnx":
+                raise
+            log.info("ONNX detector %s unavailable (%s); trying imgutils", key, exc)
 
     if wanted in ("auto", "imgutils"):
         try:
             det = ImgutilsDetector(key)
-            det.load()
-            return det
-        except Exception as exc:  # noqa: BLE001 - backend probing
-            if wanted == "imgutils":
-                raise
-            log.info("imgutils detector unavailable (%s); trying onnx", exc)
-
-    if wanted in ("auto", "onnx"):
-        try:
-            det = OnnxYoloDetector(key)
-            det.load()
+            det.load()  # type: ignore[attr-defined]
             return det
         except Exception as exc:  # noqa: BLE001
-            if wanted == "onnx":
+            if wanted == "imgutils":
                 raise
             log.warning(
-                "ONNX detector %s unavailable (%s). Falling back to whole-image detection: "
+                "No person detector available (%s). Falling back to whole-image detection: "
                 "multi-person images will be treated as one subject until a detector model is "
                 "provided.",
-                key,
                 exc,
             )
 
