@@ -217,13 +217,17 @@ def classify_component(
 def regroup_duplicates(session: Session) -> dict[str, int]:
     """Recompute ``dup_group`` (same image) and ``variant_group`` for the whole library.
 
-    Trashed images are left out, and groups a human dismissed ("keep all") stay dismissed
-    until a new member joins them. Never deletes anything.
+    Trashed images and art outside the folders to index are left out, and groups a human
+    dismissed ("keep all") stay dismissed until a new member joins them. Never deletes
+    anything.
     """
+    from .scope import in_scope_clause
+
+    visible = [Image.phash_int.isnot(None), Image.trashed_at.is_(None)]
+    if (scope := in_scope_clause()) is not None:
+        visible.append(scope)
     rows = session.execute(
-        select(Image.id, Image.phash_int, Image.width, Image.height).where(
-            Image.phash_int.isnot(None), Image.trashed_at.is_(None)
-        )
+        select(Image.id, Image.phash_int, Image.width, Image.height).where(*visible)
     ).all()
     hashes = {int(r[0]): int(r[1]) for r in rows}
     aspects = {int(r[0]): (r[2] or 1) / max(r[3] or 1, 1) for r in rows}

@@ -11,11 +11,13 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette._utils import get_route_path
 
 from .api.deps import current_user, needs_auth
 from .api.routes_characters import router as characters_router
 from .api.routes_duplicates import router as duplicates_router
 from .api.routes_library import router as library_router
+from .api.routes_location import router as location_router
 from .api.routes_system import VERSION
 from .api.routes_system import router as system_router
 from .api.routes_tags import router as tags_router
@@ -77,6 +79,9 @@ def create_app() -> FastAPI:
             "detection with a review inbox, and booru-style search."
         ),
         lifespan=lifespan,
+        # behind a proxy that keeps the prefix (https://nas/artwork/...); the SPA itself
+        # uses relative URLs, so a proxy that strips the prefix needs nothing at all
+        root_path=settings.base_path,
     )
     app.state.running = True
 
@@ -93,7 +98,7 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def authenticate(request: Request, call_next):
         """Gate the API and every route that returns library content."""
-        path = request.url.path
+        path = get_route_path(request.scope)  # without BASE_PATH, exactly as routing sees it
         if request.method != "OPTIONS" and needs_auth(path):
             try:
                 request.state.user = current_user(request)
@@ -110,6 +115,7 @@ def create_app() -> FastAPI:
     app.include_router(characters_router)
     app.include_router(duplicates_router)
     app.include_router(tags_router)
+    app.include_router(location_router)
 
     root = static_dir()
     if root is not None:

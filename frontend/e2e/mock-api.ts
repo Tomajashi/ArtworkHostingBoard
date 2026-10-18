@@ -67,7 +67,8 @@ export async function mockApi(page: Page): Promise<MockState> {
   await page.route("**/api/**", async (route) => {
     const req = route.request();
     const url = new URL(req.url());
-    const path = url.pathname;
+    // the board may be served under a sub-path (https://nas/artwork/api/...)
+    const path = url.pathname.replace(/^.*?(?=\/api\/)/, "");
     let body: unknown = null;
     try {
       body = req.postDataJSON();

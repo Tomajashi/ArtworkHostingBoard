@@ -3,6 +3,7 @@ import { useState } from "react";
 import { api, del, formatBytes, post } from "../api";
 import { useNotice } from "../notice";
 import { useSafeMode } from "../safe";
+import { LibraryPanel } from "./LibrarySettings";
 
 type Field = { key: string; kind: "int" | "float" | "choice" | "bool"; min?: number; max?: number; choices?: string[]; default: unknown };
 type SettingsPage = { values: Record<string, unknown>; overrides: Record<string, unknown>; defaults: Record<string, unknown>; schema: Field[] };
@@ -58,10 +59,11 @@ export function Settings() {
         <div>
           <p className="eyebrow">SETTINGS</p>
           <h1>Settings</h1>
-          <p>Changes apply immediately to the API and the worker; no restart needed.</p>
+          <p>Changes apply immediately to the API and the worker; no restart needed (except moving the library to another share).</p>
         </div>
       </div>
       <SystemPanel />
+      <LibraryPanel />
       <DisplayPanel />
       <CalibrationPanel />
       <Tunables />

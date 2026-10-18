@@ -23,6 +23,7 @@ from ..models import (
     Tag,
 )
 from ..pipeline import thumbs
+from ..pipeline.location import client_path
 from ..pipeline.queue import enqueue
 from ..pipeline.tags import get_tag, reject_tag, set_manual_tag
 from ..search.query import (
@@ -293,6 +294,7 @@ def image_detail(
     paths = [
         {
             "path": p.path,
+            "client_path": client_path(p.path),
             "flag": p.flag.value,
             "size_bytes": p.size_bytes,
             "mtime": p.mtime,

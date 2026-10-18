@@ -558,6 +558,21 @@ def patch_settings(session: Db, body: SettingsPatch) -> dict[str, Any]:
             priority=55,
         )
         jobs["rethreshold"] = job.id if job else None
+    if "scan_folders" in applied:  # index newly chosen folders, regroup what is visible
+        # the scheduler keeps a future-dated scan queued: pull it forward
+        pending = session.execute(
+            select(Job).where(Job.dedupe_key == "scan", Job.status == JobStatus.pending)
+        ).scalar_one_or_none()
+        if pending is not None:
+            pending.run_after = dt.datetime.now(dt.UTC)
+            jobs["scan"] = pending.id
+        else:
+            job = queue.enqueue(
+                session, JobType.scan, {"reason": "folders changed"}, dedupe_key="scan", priority=20
+            )
+            jobs["scan"] = job.id if job else None
+        job = queue.enqueue(session, JobType.dedup, {}, dedupe_key="dedup", priority=26)
+        jobs["dedup"] = job.id if job else None
     if any(key.startswith("assign_") for key in applied):
         job = queue.enqueue(
             session,

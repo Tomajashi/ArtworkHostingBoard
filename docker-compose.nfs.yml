@@ -13,9 +13,13 @@
 #   docker compose down && docker volume rm <project>_nas_library
 services:
   app:
+    environment:
+      LIBRARY_SOURCE: nfs
     volumes:
       - nas_library:/library:${LIBRARY_MODE:-ro}
   worker:
+    environment:
+      LIBRARY_SOURCE: nfs
     volumes:
       - nas_library:/library:${LIBRARY_MODE:-ro}
 

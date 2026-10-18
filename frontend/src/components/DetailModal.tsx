@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { MouseEvent as ReactMouseEvent, useEffect, useRef, useState } from "react";
 import {
   api,
+  copyText,
   del,
   DetectionItem,
   fileUrl,
@@ -229,6 +230,7 @@ export function DetailModal({
                 <span className={`rating r-${data.rating}`}>{data.rating}</span>
                 {data.missing && <span className="error"> · file missing</span>}
               </p>
+              <FileLocation paths={data.paths} />
               <div className="button-row">
                 <button
                   className="secondary"
@@ -336,8 +338,8 @@ export function DetailModal({
               <details onToggle={(e) => (e.currentTarget as HTMLDetailsElement).open && setExif(true)}>
                 <summary>File details</summary>
                 {data.paths.map((p) => (
-                  <p key={p.path} className={p.flag !== "ok" ? "error" : ""}>
-                    {p.path} {p.flag !== "ok" ? `(${p.flag}${p.error ? `: ${p.error}` : ""})` : ""}
+                  <p key={p.path} className={p.flag !== "ok" ? "error" : ""} title={p.client_path ? p.path : undefined}>
+                    {p.client_path ?? p.path} {p.flag !== "ok" ? `(${p.flag}${p.error ? `: ${p.error}` : ""})` : ""}
                   </p>
                 ))}
                 <p className="muted">
@@ -362,6 +364,25 @@ export function DetailModal({
       </section>
       {deleting && <DeleteDialog ids={[id]} onCancel={() => setDeleting(false)} onDone={() => onDeleted(id)} />}
     </div>
+  );
+}
+
+/** Where the file is, as your PC sees it (Settings -> Library -> "On my PC"), with Copy. */
+function FileLocation({ paths }: { paths: ImageDetail["paths"] }) {
+  const notice = useNotice();
+  const live = paths.find((p) => p.flag === "ok") ?? paths[0];
+  if (!live?.client_path) return null;
+  const where = live.client_path;
+  return (
+    <p className="file-location" title={live.path}>
+      <span className="muted">On your PC:</span> <code>{where}</code>{" "}
+      <button
+        className="link"
+        onClick={() => void copyText(where).then((ok) => notice(ok ? "Path copied." : "Could not copy; select the path and copy it."))}
+      >
+        Copy
+      </button>
+    </p>
   );
 }
 

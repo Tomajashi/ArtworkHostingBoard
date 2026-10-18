@@ -224,6 +224,41 @@ With a sentinel set, a scan refuses to run unless that file is visible. Even wit
 the scanner refuses to flag files missing when the library is empty or when more than
 half of it vanished in one pass (`SCAN_MISSING_GUARD`).
 
+### 4e. Changing the library location, folders and PC paths later
+
+**Settings → Library** shows where the art comes from and lets you change it:
+
+- **Change location…** edits the NAS address, share and folder, SMB/NFS version, user and
+  read-only/read-write access. Docker mounts the library, not the board, so the change is
+  saved as *pending* and applied on the machine that runs Docker, from the project folder:
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File scripts\set-library.ps1        # Windows
+  ```
+  ```bash
+  sh scripts/set-library.sh                                               # Linux / NAS
+  ```
+
+  The script reads the pending change, **test-mounts the new location with Docker** and
+  lists it, and only then updates `.env` (keeping `.env.bak`), recreates the library volume
+  and restarts the stack. If the test mount fails, nothing changes. Passwords are never
+  typed into the web page: the current `SMB_PASSWORD` is used, or add `-AskPassword`
+  (`--ask-password`) to enter a new one. Switching between SMB, NFS and a local folder
+  needs a different compose overlay (sections 4a to 4c) and is done by hand.
+
+  Paths are stored as `/library/...`. Pointing the same library at a new address (a new IP,
+  a renamed share) keeps everything. If the new location holds *different* folders, the old
+  entries are not dropped automatically (the scanner refuses to mark most of the library
+  missing in one pass): once you are sure, run
+  `docker compose exec app board scan --force-missing`, or keep both libraries in one share
+  and use folders to index instead.
+- **Folders to index** limits scanning to the folders you tick (the picker browses the
+  share). Art outside them is hidden from the library and duplicate review, not deleted;
+  ticking a folder again shows it again. Saving queues a scan.
+- **On my PC** is how your computer reaches the same files (`X:\art`,
+  `\\nas\share\art`, `/Volumes/art`). Each artwork's details then show its location with
+  a Copy button. With SMB it defaults to `\\NAS_HOST\SMB_SHARE`.
+
 ### Things that live on the NAS that you do *not* want indexed
 
 Synology `@eaDir` thumbnail folders, `#recycle`, `#snapshot`, `.zfs`, `.snapshot`,
@@ -337,6 +372,12 @@ art.example.lan {
 
 Nginx: proxy to `http://127.0.0.1:8000` and set `client_max_body_size 10m;` (no uploads
 are needed).
+
+**Under a sub-path** (`https://nas.lan/artwork/`): the web UI only uses relative URLs, so a
+proxy that strips the prefix needs nothing else (Caddy `handle_path /artwork/*`, Nginx
+`location /artwork/ { proxy_pass http://127.0.0.1:8000/; }`). If your proxy passes the
+prefix through, set `BASE_PATH=/artwork` in `.env` and `docker compose up -d`. Settings →
+Library shows the address the board is reached at.
 
 Single sign-on (Authelia, Authentik, oauth2-proxy): `AUTH_MODE=proxy-header`,
 `PROXY_USER_HEADER=Remote-User` (whatever your proxy sends) and
@@ -466,5 +507,6 @@ those are a second safety net for anything removed with Empty trash.
 | Worker hangs on NFS when the NAS reboots | You are using a host `hard` mount; use the overlay or add `soft,timeo=150` to fstab. |
 | GPU not used | `board doctor` → `onnx_providers.available`. Needs the `:cuda` image (gpu overlay) and the NVIDIA Container Toolkit. |
 | Model download fails | No internet from the container or Hugging Face rate limit: set `HF_TOKEN`, or pre-seed `models/` (section 9). |
+| `set-library` says the new location cannot be mounted | Check the address, share path and user in Settings → Library, and the password (`-AskPassword`). The test mount uses the same options as `docker-compose.smb.yml`; nothing was changed. |
 | Duplicates page: *Deleting is off* although `ALLOW_DELETE=true` | The library is still mounted read-only: set `LIBRARY_MODE=rw` (and the SMB modes), remove the `nas_library` volume and recreate (section 9b). |
 | Thumbnails 410 *Gone* | The original file moved/vanished; the next scan finds it again by content hash. |
