@@ -227,3 +227,140 @@ def test_videos_are_tagged_from_frames_sampled_across_them(client, session, clip
     assert video.rating == "explicit"  # the blue scene decides, for safe mode
     assert video.tag_model == "fake-tagger" and video.tagged_at is not None
     assert thumbs.thumb_path(image_id, settings.preview_size).is_file()
+
+
+# ------------------------------------------------------------------- characters in frames
+
+
+class ColourDetector:
+    """Stands in for the person detector: red second 1 person, blue 2, yellow 1, green 0."""
+
+    name = "fake-detector"
+
+    def detect(self, img):
+        from app.ml.detect import Box
+
+        r, g, b = img.getpixel((5, 5))[:3]
+        left, right = Box(5, 5, 75, 115, 0.9), Box(85, 5, 155, 115, 0.8)
+        if r > 180 and g < 100:
+            return [left]
+        if b > 180:
+            return [left, right]
+        if r > 180 and g > 180:
+            return [right]
+        return []
+
+
+class ColourEmbedder:
+    """Stands in for CCIP: the crop's average colour, so same-scene crops match."""
+
+    name = "fake-ccip"
+
+    def embed(self, images):
+        import numpy as np
+
+        out = np.zeros((len(images), 768), dtype=np.float32)
+        for i, img in enumerate(images):
+            r, g, b = img.resize((1, 1)).getpixel((0, 0))[:3]
+            out[i, :3] = (r / 255, g / 255, b / 255)
+            out[i] /= max(np.linalg.norm(out[i]), 1e-6)
+        return out
+
+
+def _run_detect(session, monkeypatch, image_id, *, force=False):
+    from app.models import Job
+    from app.tasks import handlers
+
+    monkeypatch.setattr(handlers, "get_detector", lambda: ColourDetector())
+    monkeypatch.setattr(handlers, "get_embedder", lambda: ColourEmbedder())
+    job = session.execute(select(Job).where(Job.dedupe_key == f"detect:{image_id}")).scalar_one()
+    if force:
+        job.payload = {"image_id": image_id, "force": True}
+    handlers.handle_detect(session, job)
+    session.commit()
+
+
+def test_people_are_found_in_video_frames(client, session, clip, monkeypatch):
+    from app.models import Detection
+
+    _path, image_id = clip
+    monkeypatch.setattr(settings, "video_sample_frames", 4)
+    _run_detect(session, monkeypatch, image_id)
+
+    found = session.execute(select(Detection).where(Detection.image_id == image_id)).scalars().all()
+    by_second = sorted(d.frame_ms // 1000 for d in found)
+    assert by_second == [0, 2, 2, 3]  # red: 1, green: none, blue: 2, yellow: 1
+    assert all(d.embedding is not None and d.embed_model == "fake-ccip" for d in found)
+    assert all(d.weak_label is None for d in found)  # never weak-labelled from a video
+    video = session.get(Image, image_id)
+    session.refresh(video)
+    assert video.person_count == 2  # most people on screen at once
+    assert video.has_embedding and video.detect_model == "fake-detector"
+
+    # a crop is cut from the frame its box was found in, even with no cached file
+    blue = next(d for d in found if d.frame_ms // 1000 == 2)
+    thumbs.drop_crop_cache(int(blue.id))
+    r = client.get(f"/thumbs/{image_id}/crop/{blue.id}")
+    assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg"
+    import io
+
+    from PIL import Image as PILImage
+
+    crop = PILImage.open(io.BytesIO(r.content)).convert("RGB")
+    red, _green, blue_channel = crop.getpixel((2, 2))
+    assert blue_channel > 150 and red < 120
+
+    # crops of the same scene embed alike, so clustering groups them
+    blues = [d for d in found if d.frame_ms // 1000 == 2]
+    assert (
+        sum(a * b for a, b in zip(blues[0].embedding[:3], blues[1].embedding[:3], strict=True))
+        > 0.99
+    )
+
+
+def test_redetecting_a_video_keeps_what_a_human_confirmed(session, clip, monkeypatch):
+    from app.enums import DetectionStatus
+    from app.models import Detection
+
+    _path, image_id = clip
+    monkeypatch.setattr(settings, "video_sample_frames", 4)
+    _run_detect(session, monkeypatch, image_id)
+    first = (
+        session.execute(
+            select(Detection).where(Detection.image_id == image_id).order_by(Detection.frame_ms)
+        )
+        .scalars()
+        .first()
+    )
+    first.status = DetectionStatus.confirmed
+    session.commit()
+
+    _run_detect(session, monkeypatch, image_id, force=True)
+    found = session.execute(select(Detection).where(Detection.image_id == image_id)).scalars().all()
+    assert len(found) == 4  # the confirmed box was not duplicated for its frame
+    assert first.id in {d.id for d in found}
+
+
+def test_reembedding_a_video_decodes_each_detection_frame(session, clip, monkeypatch):
+    from app.enums import JobType
+    from app.models import Detection
+    from app.pipeline import queue
+    from app.tasks import handlers
+
+    _path, image_id = clip
+    monkeypatch.setattr(settings, "video_sample_frames", 4)
+    _run_detect(session, monkeypatch, image_id)
+    for d in session.execute(select(Detection).where(Detection.image_id == image_id)).scalars():
+        d.embedding = None
+    session.commit()
+    job = queue.enqueue(session, JobType.embed, {"image_id": image_id}, dedupe_key="embed:test")
+    session.commit()
+    handlers.handle_embed(session, job)
+    session.commit()
+    session.expire_all()
+    embedded = (
+        session.execute(select(Detection.embedding).where(Detection.image_id == image_id))
+        .scalars()
+        .all()
+    )
+    assert len(embedded) == 4 and all(e is not None for e in embedded)

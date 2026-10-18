@@ -23,6 +23,7 @@ from ..models import (
     Tag,
 )
 from ..pipeline import thumbs
+from ..pipeline.hashing import ImageReadError
 from ..pipeline.location import client_path
 from ..pipeline.queue import enqueue
 from ..pipeline.tags import get_tag, reject_tag, set_manual_tag
@@ -542,9 +543,16 @@ def detection_crop(
     try:
         source = resolve_source(image)
         blob = thumbs.crop_jpeg(
-            source, detection.x, detection.y, detection.w, detection.h, size, detection.id
+            source,
+            detection.x,
+            detection.y,
+            detection.w,
+            detection.h,
+            size,
+            detection.id,
+            frame_ms=detection.frame_ms if image.media_kind == "video" else None,
         )
-    except StageError as exc:
+    except (StageError, ImageReadError) as exc:
         raise HTTPException(status_code=410, detail=str(exc)) from exc
     return Response(content=blob, media_type="image/jpeg", headers=CACHE_IMMUTABLE)
 
