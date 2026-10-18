@@ -420,14 +420,22 @@ function CharacterList() {
       </div>
       <div className="character-grid">
         {list.data?.items.map((c) => (
-          <a key={c.id} className="character-card" href={href("character", String(c.id))}>
-            <div className="character-thumbs">
+          <a
+            key={c.id}
+            className="character-card"
+            href={href("character", String(c.id))}
+            title={pretty(c.display_name || c.name)}
+            data-testid="character-card"
+          >
+            <div className={`character-thumbs n${Math.min(4, c.sample_image_ids.length)}`}>
               {c.sample_image_ids.slice(0, 4).map((i) => (
                 <img key={i} loading="lazy" src={thumbUrl(i)} alt="" />
               ))}
             </div>
-            <b>{pretty(c.display_name || c.name)}</b>
-            <small className="muted">{c.count.toLocaleString()} images</small>
+            <div className="character-label">
+              <b>{pretty(c.display_name || c.name)}</b>
+              <small className="muted">{c.count.toLocaleString()} images</small>
+            </div>
           </a>
         ))}
       </div>
