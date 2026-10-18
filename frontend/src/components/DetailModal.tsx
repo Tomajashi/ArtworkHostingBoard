@@ -15,6 +15,7 @@ import {
 import { useNotice } from "../notice";
 import { searchFor } from "../router";
 import { useSafeMode } from "../safe";
+import { DeleteDialog } from "./DeleteDialog";
 import { TagInput } from "./TagInput";
 
 type Box = { x: number; y: number; w: number; h: number };
@@ -26,11 +27,14 @@ export function DetailModal({
   ids,
   onClose,
   onNavigate,
+  onDeleted,
 }: {
   id: number;
   ids: number[];
   onClose: () => void;
   onNavigate: (id: number) => void;
+  /** The artwork was deleted: show the next one or close. */
+  onDeleted: (id: number) => void;
 }) {
   const qc = useQueryClient();
   const notice = useNotice();
@@ -42,6 +46,7 @@ export function DetailModal({
   const [newTag, setNewTag] = useState("");
   const [newCategory, setNewCategory] = useState("general");
   const [reveal, setReveal] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const frame = useRef<HTMLDivElement>(null);
   const start = useRef<{ x: number; y: number } | null>(null);
 
@@ -66,6 +71,7 @@ export function DetailModal({
     const onKey = (event: KeyboardEvent) => {
       if ((event.target as HTMLElement)?.tagName === "INPUT") return;
       if (event.key === "Escape") onClose();
+      if (event.key === "Delete") setDeleting(true);
       if (event.key === "ArrowRight" && index >= 0 && index < ids.length - 1) onNavigate(ids[index + 1]);
       if (event.key === "ArrowLeft" && index > 0) onNavigate(ids[index - 1]);
     };
@@ -76,6 +82,7 @@ export function DetailModal({
     setActiveBox(null);
     setDraft(null);
     setReveal(false);
+    setDeleting(false);
   }, [id]);
 
   const point = (event: ReactMouseEvent) => {
@@ -235,6 +242,9 @@ export function DetailModal({
                 <a className="secondary" href={fileUrl(id, true)}>
                   Download
                 </a>
+                <button className="secondary danger" onClick={() => setDeleting(true)} title="Delete this artwork from the NAS (Del)">
+                  🗑 Delete…
+                </button>
               </div>
               {artists.length > 0 && (
                 <p className="more-by">
@@ -350,6 +360,7 @@ export function DetailModal({
           </>
         )}
       </section>
+      {deleting && <DeleteDialog ids={[id]} onCancel={() => setDeleting(false)} onDone={() => onDeleted(id)} />}
     </div>
   );
 }

@@ -1,17 +1,19 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, post } from "../api";
 import { useNotice } from "../notice";
+import { DeleteDialog } from "./DeleteDialog";
 import { TagInput } from "./TagInput";
 
 type Collection = { id: number; name: string; image_count: number };
 
-/** Actions on a grid selection: bulk add/remove tags, favourite, add to a collection. */
+/** Actions on a grid selection: bulk add/remove tags, favourite, add to a collection, delete. */
 export function BulkBar({ ids, onClear, onSelectAll }: { ids: number[]; onClear: () => void; onSelectAll: () => void }) {
   const qc = useQueryClient();
   const notice = useNotice();
   const [tag, setTag] = useState("");
   const [category, setCategory] = useState("general");
+  const [deleting, setDeleting] = useState(false);
   const collections = useQuery({ queryKey: ["collections"], queryFn: () => api<Collection[]>("/api/collections") });
 
   const done = (message: string) => {
@@ -64,6 +66,17 @@ export function BulkBar({ ids, onClear, onSelectAll }: { ids: number[]; onClear:
     onError: (e) => notice(e.message),
   });
 
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const tag = (event.target as HTMLElement)?.tagName;
+      if (event.key !== "Delete" || ["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
+      if (document.querySelector(".modal-backdrop")) return; // the detail view handles its own Del
+      setDeleting(true);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   return (
     <div className="bulk-bar" role="toolbar" aria-label="Selection actions">
       <b>{ids.length} selected</b>
@@ -103,9 +116,23 @@ export function BulkBar({ ids, onClear, onSelectAll }: { ids: number[]; onClear:
         ))}
         <option value="__new">+ New collection</option>
       </select>
-      <button className="clear" onClick={onClear}>
+      <span className="sep" />
+      <button className="secondary danger" onClick={() => setDeleting(true)} title="Delete the selected artwork from the NAS (Del)">
+        🗑 Delete…
+      </button>
+      <button className="clear" onClick={onClear} aria-label="Clear selection">
         ✕
       </button>
+      {deleting && (
+        <DeleteDialog
+          ids={ids}
+          onCancel={() => setDeleting(false)}
+          onDone={() => {
+            setDeleting(false);
+            onClear();
+          }}
+        />
+      )}
     </div>
   );
 }
