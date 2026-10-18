@@ -12,15 +12,18 @@
 # Passwords containing a comma break the option string; pick one without commas. The
 # options (including the password) are visible in `docker volume inspect`.
 #
+# Duplicate deletion needs LIBRARY_MODE=rw, SMB_FILE_MODE=0644, SMB_DIR_MODE=0755 and an
+# SMB account with write access (files are moved into a trash folder on the share).
+#
 # Changed an option below? Docker caches volume options: run
 #   docker compose down && docker volume rm <project>_nas_library
 services:
   app:
     volumes:
-      - nas_library:/library:ro
+      - nas_library:/library:${LIBRARY_MODE:-ro}
   worker:
     volumes:
-      - nas_library:/library:ro
+      - nas_library:/library:${LIBRARY_MODE:-ro}
 
 volumes:
   nas_library:
@@ -29,5 +32,5 @@ volumes:
       type: cifs
       # uid/gid make the files readable by the app user; noserverino avoids inode-number
       # clashes some NAS firmwares report; actimeo caches attributes for faster rescans.
-      o: "addr=${NAS_HOST:?set NAS_HOST in .env},username=${SMB_USERNAME:?set SMB_USERNAME},password=${SMB_PASSWORD:?set SMB_PASSWORD},vers=${SMB_VERSION:-3.0},ro,uid=${PUID:-568},gid=${PGID:-568},file_mode=0444,dir_mode=0555,iocharset=utf8,noserverino,actimeo=30"
+      o: "addr=${NAS_HOST:?set NAS_HOST in .env},username=${SMB_USERNAME:?set SMB_USERNAME},password=${SMB_PASSWORD:?set SMB_PASSWORD},vers=${SMB_VERSION:-3.0},${LIBRARY_MODE:-ro},uid=${PUID:-568},gid=${PGID:-568},file_mode=${SMB_FILE_MODE:-0444},dir_mode=${SMB_DIR_MODE:-0555},iocharset=utf8,noserverino,actimeo=30"
       device: "//${NAS_HOST}/${SMB_SHARE:?set SMB_SHARE in .env}"

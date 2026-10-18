@@ -12,6 +12,7 @@ It covers the two common layouts, every way of reaching the NAS, GPUs, and day-2
 - [7. Reverse proxy and login](#7-reverse-proxy-and-login)
 - [8. Keeping the NAS responsive](#8-keeping-the-nas-responsive)
 - [9. Operations: updates, backups, offline models](#9-operations)
+- [9b. Deleting duplicates](#9b-deleting-duplicates)
 - [10. Troubleshooting](#10-troubleshooting)
 
 ---
@@ -395,6 +396,50 @@ library path, readability, uid/gid and inference providers.
 open the report from the data folder. Calibrate assignment thresholds from your own named
 characters any time with **Settings → Calibrate from my data**.
 
+## 9b. Deleting duplicates
+
+The **Duplicates** page has three lists:
+
+- **Same image**: one picture saved more than once (re-encoded, resized, converted). Found
+  by perceptual hash, then confirmed by comparing every 16 px region of the thumbnails; every
+  member of a group matches every other. The best version is preselected to keep.
+- **Variants**: the same base artwork with a visible difference (expression/outfit edits,
+  censored vs uncensored, text versions, pages of a set). Nothing is preselected; "show
+  differences" paints the changed areas red.
+- **Identical files**: the exact same file in several folders.
+
+Reviewing works on a read-only library; *deleting* is opt-in because it is the only
+feature that writes to your art ([ADR 0006](adr/0006-duplicate-deletion.md)).
+
+Deleted files are **moved**, not deleted: into `.artwork-board-trash/` at the top of the
+library share, keeping their folder structure. Restore them from **Duplicates → Trash**
+(or move them back by hand). **Empty trash** deletes them for good.
+
+To enable, in `.env`:
+
+```ini
+ALLOW_DELETE=true
+LIBRARY_MODE=rw
+# SMB overlay only: let the app user write
+SMB_FILE_MODE=0644
+SMB_DIR_MODE=0755
+```
+
+Give the NAS account write access to the share (TrueNAS: the share's ACL; for SMB the
+account in `SMB_USERNAME`). Docker caches volume options, so recreate the volume once:
+
+```bash
+docker compose down
+docker volume rm artworkhostingboard_nas_library
+docker compose up -d
+```
+
+`board doctor` then reports the library as writable with `allow_delete: true`. Turning it
+off again is `ALLOW_DELETE=false` + `LIBRARY_MODE=ro` and the same three commands.
+
+If your NAS keeps snapshots (TrueNAS periodic snapshots, Synology Snapshot Replication),
+those are a second safety net for anything removed with Empty trash.
+
 ## 10. Troubleshooting
 
 | Symptom | Cause / fix |
@@ -410,4 +455,5 @@ characters any time with **Settings → Calibrate from my data**.
 | Worker hangs on NFS when the NAS reboots | You are using a host `hard` mount; use the overlay or add `soft,timeo=150` to fstab. |
 | GPU not used | `board doctor` → `onnx_providers.available`. Needs the `:cuda` image (gpu overlay) and the NVIDIA Container Toolkit. |
 | Model download fails | No internet from the container or Hugging Face rate limit: set `HF_TOKEN`, or pre-seed `models/` (section 9). |
+| Duplicates page: *Deleting is off* although `ALLOW_DELETE=true` | The library is still mounted read-only: set `LIBRARY_MODE=rw` (and the SMB modes), remove the `nas_library` volume and recreate (section 9b). |
 | Thumbnails 410 *Gone* | The original file moved/vanished; the next scan finds it again by content hash. |

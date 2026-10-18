@@ -13,8 +13,11 @@ browse and search booru-style. Originals are never moved or modified.
   `(smile or laughing)`, `characters:>=2`, `rating:safe`, `folder:pixiv/2024`,
   `date:>2024-01-01`, `size:>1920x1080`, `sort:random` — with autocomplete.
 - **Metadata**: artists from folder rules, gallery-dl / PixivUtil2 / booru sidecars,
-  PNG/EXIF fields and Pixiv filenames; aliases, implications, near-duplicate "versions",
-  collections, saved searches, safe mode (hide or blur).
+  PNG/EXIF fields and Pixiv filenames; aliases, implications, collections, saved
+  searches, safe mode (hide or blur).
+- **Duplicates**: byte-identical copies and near-identical versions side by side, with a
+  recommended keeper. Optional deletion moves extras to a restorable trash folder on the
+  NAS (off by default; the library stays read-only unless you enable it).
 - **Built for NAS libraries**: NFS/SMB mounts handled by Docker, one read per file while
   scanning, guards against unmounted shares, CPU caps, CPU-only by default with optional
   NVIDIA/Intel acceleration.

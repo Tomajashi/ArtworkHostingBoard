@@ -91,6 +91,7 @@ class ImageOut(ORMModel):
     dup_group: str | None = None
     person_count: int = 0
     missing: bool = False
+    trashed: bool = False
     added_at: dt.datetime | None = None
     tag_model: str | None = None
     detect_model: str | None = None

@@ -147,6 +147,10 @@ class Settings(BaseSettings):
 
     # --- dedup / export ---
     dedup_max_distance: int = 4  # pHash Hamming distance that still counts as "same art"
+    # Duplicate cleanup may move files into <library>/<trash_dir>. Needs a read-write
+    # library mount (LIBRARY_MODE=rw); off by default because the library is read-only.
+    allow_delete: bool = False
+    trash_dir: str = ".artwork-board-trash"
     # Host path that /library corresponds to, so exported symlinks resolve outside Docker.
     export_symlink_root: str = ""
     export_allow_copy: bool = False  # never silently duplicate a library onto the NAS
@@ -199,7 +203,8 @@ class Settings(BaseSettings):
 
     @property
     def scan_exclude_patterns(self) -> list[str]:
-        return [p.strip() for p in self.scan_exclude.split(",") if p.strip()]
+        patterns = [p.strip() for p in self.scan_exclude.split(",") if p.strip()]
+        return patterns + [self.trash_dir]
 
     @property
     def session_secret_is_set(self) -> bool:

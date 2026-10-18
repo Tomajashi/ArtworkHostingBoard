@@ -259,6 +259,13 @@ def scan(
         pool.shutdown(wait=True)
 
     _flag_missing(session, root, library, now, seen_top, stats, force=force_missing)
+    # A trashed file put back by hand on the NAS is seen again: un-trash its image.
+    revived = select(ImagePath.image_id).where(ImagePath.flag == PathFlag.ok)
+    session.execute(
+        update(Image)
+        .where(Image.trashed_at.isnot(None), Image.id.in_(revived))
+        .values(trashed_at=None)
+    )
     session.commit()
     return stats
 
@@ -364,6 +371,7 @@ def _process_batch(
     for path, st in batch:
         hit = known.get(path.as_posix())
         if not force and hit and abs(hit[1] - st.st_mtime) < 1e-2 and hit[2] == st.st_size:
+            # (a path row flagged "trashed" whose file reappeared becomes "ok" again here)
             stats.unchanged += 1
             unchanged_ids.append(hit[3])
         else:

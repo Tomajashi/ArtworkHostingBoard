@@ -13,6 +13,7 @@ export type ImageItem = {
   person_count: number;
   dup_group: string | null;
   missing: boolean;
+  trashed?: boolean;
   size_bytes: number | null;
   format: string | null;
 };

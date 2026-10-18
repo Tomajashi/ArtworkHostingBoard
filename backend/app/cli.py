@@ -146,21 +146,9 @@ def duplicates_command(
     init_db()
     with session_scope() as session:
         if regroup:
-            from .tasks.handlers import near_duplicate_groups
+            from .pipeline.dedup import regroup_duplicates
 
-            rows = session.execute(
-                select(Image.id, Image.phash_int).where(Image.phash_int.isnot(None))
-            ).all()
-            groups_raw = near_duplicate_groups(
-                [(int(a), int(b)) for a, b in rows], settings.dedup_max_distance
-            )
-            session.execute(Image.__table__.update().values(dup_group=None))
-            for members in groups_raw:
-                session.execute(
-                    Image.__table__.update()
-                    .where(Image.id.in_(members))
-                    .values(dup_group=f"dup:{members[0]}")
-                )
+            _echo(regroup_duplicates(session))
         rows = session.execute(
             select(Image.dup_group, func.count(Image.id))
             .where(Image.dup_group.is_not(None))
@@ -205,8 +193,14 @@ def doctor_command(
     if lib.exists():
         report["library"]["readable"] = os.access(lib, os.R_OK | os.X_OK)
         report["library"]["writable"] = os.access(lib, os.W_OK)
-        if report["library"]["writable"]:
+        report["library"]["allow_delete"] = settings.allow_delete
+        if report["library"]["writable"] and not settings.allow_delete:
             problems.append("library is writable: mount it read-only (:ro) for safety")
+        if settings.allow_delete and not report["library"]["writable"]:
+            problems.append(
+                "ALLOW_DELETE=true but the library is read-only: set LIBRARY_MODE=rw and give "
+                "the NAS account write access"
+            )
         try:
             top = sorted(p.name for p in lib.iterdir())[:15]
         except OSError as exc:

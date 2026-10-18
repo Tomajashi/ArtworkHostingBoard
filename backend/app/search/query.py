@@ -80,6 +80,7 @@ FIELDS = {
     "fav",
     "dup",
     "missing",
+    "trashed",
     "sort",
     "seed",
 }
@@ -597,6 +598,11 @@ def build_filters(session: Session, parsed: ParsedQuery, *, rating_max: str | No
         if term.field == "dup":
             return Image.dup_group.isnot(None) if _truthy(term.value) else Image.dup_group.is_(None)
 
+        if term.field == "trashed":
+            return (
+                Image.trashed_at.isnot(None) if _truthy(term.value) else Image.trashed_at.is_(None)
+            )
+
         if term.field == "missing":
             ok = _path_exists(ImagePath.flag == PathFlag.ok)
             return ~ok if _truthy(term.value) else ok
@@ -613,6 +619,10 @@ def build_filters(session: Session, parsed: ParsedQuery, *, rating_max: str | No
             clauses.append(~expr if item.negated else expr)
         else:
             clauses.append(wrap(item, term_expression(item)))
+
+    # Trashed duplicates disappear from browsing unless asked for explicitly.
+    if not any(isinstance(item, Term) and item.field == "trashed" for item in parsed.terms):
+        clauses.append(Image.trashed_at.is_(None))
 
     ceiling = rating_clause(rating_max)
     if ceiling is not None:

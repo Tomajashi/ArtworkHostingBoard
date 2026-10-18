@@ -42,6 +42,17 @@ React/Vite SPA is built into the API image and served from the same origin.
 - Human decisions are frozen: clustering only touches `unassigned` crops that are in no
   cluster; a full re-cluster only dissolves unnamed clusters.
 
+## Duplicates
+
+`images.dup_group` holds same-image groups and `images.variant_group` variant groups,
+recomputed by the `dedup` job (`pipeline/dedup.py`): pHash candidates (Hamming distance ≤
+`dedup_max_distance`) verified on the 256 px thumbnails, complete linkage for same-image
+groups. Groups a human dismissed with "Not duplicates" are marked `dup_keep` and stay
+dismissed. Byte-identical copies are simply
+several `image_paths` rows of one image. Optional deletion (ADR 0006) moves files into
+`<library>/.artwork-board-trash/` and flags the path `trashed`; an image whose every path is
+trashed gets `trashed_at` and drops out of search until restored or the trash is emptied.
+
 ## Matching rules
 
 - Cluster: CCIP metric-head difference matrix, OPTICS(`max_eps`=calibrated 0.1836,

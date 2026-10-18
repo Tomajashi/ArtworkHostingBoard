@@ -93,6 +93,12 @@ class Image(Base):
     has_embedding: Mapped[bool] = mapped_column(Boolean, default=False)
 
     dup_group: Mapped[str | None] = mapped_column(String(32), index=True)  # near-duplicate grouping
+    # same base art with local differences (edits, censored/uncensored, text versions)
+    variant_group: Mapped[str | None] = mapped_column(String(32), index=True)
+    # a human looked at this image's duplicate group and chose to keep every version
+    dup_keep: Mapped[bool] = mapped_column(Boolean, default=False)
+    # set when every copy of the file was moved to the trash; hidden from search
+    trashed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     favorite: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
     added_at: Mapped[dt.datetime] = mapped_column(
@@ -143,6 +149,7 @@ class ImagePath(Base):
         pg_enum(PathFlag, "path_flag"), default=PathFlag.ok, index=True
     )
     error: Mapped[str | None] = mapped_column(Text)
+    trash_path: Mapped[str | None] = mapped_column(String(1024))  # where a trashed file went
     first_seen_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
