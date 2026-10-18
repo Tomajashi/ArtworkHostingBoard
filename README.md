@@ -1,127 +1,119 @@
 # Artwork Hosting Board
 
-A self-hosted artwork library for anime/manga-style images. It indexes a read-only library,
-applies WD14 tags, detects individual people, embeds crops with CCIP, and presents unknown
-character clusters for human review. Originals are never moved or modified.
+A self-hosted library for anime/manga-style artwork. It indexes a **read-only** folder
+(typically on a NAS), tags every image with WD14, finds every person in every image,
+groups unknown characters with CCIP so you can **name each character once**, and lets you
+browse and search booru-style. Originals are never moved or modified.
 
-## Quick start: Docker Compose
+- **Characters**: person detector → CCIP embedding per crop → clusters in an inbox. Name a
+  cluster once and every image it is in gets the tag; new images are matched
+  automatically (high confidence) or queued for review (middle band). Merge, split,
+  reject and ignore are one click. Corrections are never undone by re-clustering.
+- **Search**: `rem blue_hair -solo`, `character:rem artist:foo`, `series:re:zero`,
+  `(smile or laughing)`, `characters:>=2`, `rating:safe`, `folder:pixiv/2024`,
+  `date:>2024-01-01`, `size:>1920x1080`, `sort:random` — with autocomplete.
+- **Metadata**: artists from folder rules, gallery-dl / PixivUtil2 / booru sidecars,
+  PNG/EXIF fields and Pixiv filenames; aliases, implications, near-duplicate "versions",
+  collections, saved searches, safe mode (hide or blur).
+- **Built for NAS libraries**: NFS/SMB mounts handled by Docker, one read per file while
+  scanning, guards against unmounted shares, CPU caps, CPU-only by default with optional
+  NVIDIA/Intel acceleration.
 
-1. Copy `.env.example` to `.env`. Set a unique `POSTGRES_PASSWORD` and a long random
-   `SESSION_SECRET`; set `LIBRARY_HOST_PATH` to your image library. `AUTH_MODE=none` is
-   suitable only on a trusted LAN. For password mode, run `docker compose run --rm app board
-   passwd` and paste its output into `PASSWORD_HASH`.
-2. Ensure `/data`, `/models`, and optional `/export` host directories are writable by
-   `PUID:PGID` (defaults to TrueNAS UID/GID `568:568`). The library mount is read-only.
-3. Run `docker compose up --build -d`. Open `http://localhost:8000`; API docs are at
-   `/docs`. The app initializes a new schema on first boot.
-4. From the Processing tab select **Scan library**. The worker queues and runs tag,
-   detection and embedding stages separately. Initial CPU inference can take hours.
+## Install
 
-The model cache can be prefilled with `docker compose run --rm app board models download all`.
-For offline use, copy the required registry files into `/models/<model-key>/`, set
-`ALLOW_MODEL_DOWNLOAD=false`, then start the services. Large WD14/CCIP checkpoints require
-significant disk space.
+**→ [docs/DOCKER_SETUP.md](docs/DOCKER_SETUP.md)** — full guide: TrueNAS SCALE, Synology,
+Unraid, Proxmox, Docker Desktop, NFS/SMB, GPUs, reverse proxy, backups, troubleshooting.
 
-## TrueNAS SCALE
+The short version on a Linux host where the art is at `/mnt/art`:
 
-- Create datasets for the original library, app data, models, database and (optionally)
-  exports. Give the `/data`, `/models`, `/export` datasets ownership matching configured
-  `PUID`/`PGID`; do not grant the app write access to the library dataset.
-- In the custom Compose/YAML app form, set `LIBRARY_HOST_PATH` to the dataset path and retain
-  `:ro` on `/library`. Persist `postgres_data` and host-mounted app data/model folders.
-- If your NAS uses a different application UID/GID, set `PUID` and `PGID` in `.env`.
-- A GPU is optional; start with CPU, validate results, then select a compatible GPU image
-  and runtime configuration for your hardware.
+```bash
+git clone https://github.com/Tomajashi/ArtworkHostingBoard.git && cd ArtworkHostingBoard
+cp .env.example .env     # set POSTGRES_PASSWORD, LIBRARY_HOST_PATH=/mnt/art, PUID/PGID
+mkdir -p data models export postgres && sudo chown -R "$(grep ^PUID .env | cut -d= -f2):$(grep ^PGID .env | cut -d= -f2)" data models export
+docker compose up -d --build
+docker compose exec worker board doctor     # checks mounts, permissions, models
+```
 
-## Proxmox
+Open `http://<host>:8000`, choose a password, then **Processing → Scan library now**.
 
-For a VM, install Docker Compose in a supported Linux guest and follow Quick start. For an
-LXC, use an unprivileged container only after mapping the host dataset's UID/GID into the
-container; a VM is the simpler/supported path for GPU passthrough. Mount the image dataset
-read-only inside the guest/container, then set `LIBRARY_HOST_PATH` to that mount.
+Library on another machine? Add `-f docker-compose.nfs.yml` or `-f docker-compose.smb.yml`
+(see the guide). NVIDIA GPU: add `-f docker-compose.gpu.yml`.
 
-## Local development
+## First run
 
-Requirements: Python 3.12, Node.js 20+, and npm. From the repository root:
+1. **Scan.** Files are hashed (content identity: renames and moves keep their tags) and
+   appear in the grid immediately. Tagging and detection follow in the background;
+   Processing shows progress and an ETA per stage. Models (~1.5 GB) download on first use.
+2. **Evaluate (recommended).** `docker compose exec worker board eval --limit 500 --out
+   /data/eval-report.html` writes an HTML report on a sample of *your* library: detector
+   recall on group images, cluster purity, which characters WD14 already knows, and a
+   suggested distance threshold. Look at it before tuning anything.
+3. **Name characters.** Characters → Inbox. Clusters with a confident WD14 name show it as
+   a suggestion; *Accept* or type your own. Use **Same as…** to merge an outfit variant into
+   a character you already named; open a cluster to split out wrong crops.
+4. **Review.** Characters → Needs review lists uncertain matches of new images, most
+   ambiguous first. Each character page has a random **spot-check** to estimate precision.
+5. **Calibrate.** After a few characters are named, Settings → *Calibrate from my data*
+   derives the auto-confirm / suggest thresholds from your own confirmed crops.
+
+## Tuning thresholds
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `general_threshold` / `character_threshold` | 0.35 / 0.85 | WD14 tag cut-offs. Raw scores are stored, so changing these re-applies tags in the background without re-running the model. |
+| `assign_confirm_diff` | 0.14 | CCIP difference at or below which a new crop is auto-assigned. CCIP's own same-character threshold is 0.1785; lower = stricter. |
+| `assign_suggest_diff` | 0.22 | Up to this difference the match goes to *Needs review*. |
+| `cluster_min_samples` / `cluster_min_size` / `inbox_min_size` | 2 / 3 / 3 | Clustering granularity and the smallest cluster shown ([ADR 0004](docs/adr/0004-optics-min-samples.md)). |
+| `weak_label_min_sim` | 0.85 | WD14 character score needed (on solo images) to seed a name suggestion. |
+
+All of these are on the Settings page and apply without a restart.
+
+## Development
+
+Requirements: Python 3.12, Node 22.
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e "backend[dev]"
-Copy-Item .env.example backend\.env
-# Edit backend\.env: use sqlite:///./board-dev.db and absolute local LIBRARY_PATH/DATA_PATH/MODELS_PATH.
-Push-Location frontend
-npm ci
-npm run build
-Pop-Location
-Push-Location backend
-..\.venv\Scripts\python.exe -m alembic upgrade head
-..\.venv\Scripts\python.exe -m uvicorn app.main:app --reload
-Pop-Location
+cd frontend; npm ci; npm run build; cd ..          # builds into backend/static
+cd backend
+$env:DATABASE_URL="sqlite:///./dev.db"; $env:LIBRARY_PATH="D:\art"; $env:DATA_PATH=".\data"; $env:MODELS_PATH=".\models"
+..\.venv\Scripts\python.exe -m uvicorn app.main:app --reload     # API + UI on :8000
+..\.venv\Scripts\python.exe -m app.cli worker                    # second terminal
 ```
 
-In another terminal in `backend`, start `..\.venv\Scripts\python.exe -m app.cli worker`.
-SQLite is intended for local development only; use PostgreSQL/pgvector for similarity search
-and concurrent workers.
+`npm run dev` in `frontend/` serves the UI with hot reload and proxies the API to :8000.
+SQLite is for development; similarity search and concurrent workers need PostgreSQL.
 
-## Operator commands
+Checks (same as CI):
 
-The installed `board` command and Python module expose the same CLI:
+```bash
+cd backend && ruff check app tests && pytest -q
+cd frontend && npm run build && npm run test:e2e
+python backend/scripts/verify_models.py --images <dir>   # needs `pip install -e backend[imgutils]`
+```
+
+## Operator CLI
 
 ```text
-board init-db
-board scan [--root PATH]
-board worker [--type tag] [--concurrency N]
-board run-once
-board backfill [--stage tag] [--stage detect] [--stage embed]
-board stats
-board export [--sidecars PATH]
-board duplicates
-board models list|download|remove
-board rules apply
-board eval --limit 500 --out eval-report.html [--labels labels.csv]
+board doctor                 mounts, permissions, read speed, DB, models, GPU providers
+board scan [--root PATH]     index the library
+board worker                 run the queue (the worker container)
+board backfill --stage tag   queue missing stages
+board models download default|all|<key>
+board eval --limit 500       Phase 0 report
+board export --by character,artist
+board duplicates --regroup
+board passwd                 print a PASSWORD_HASH line
+board migrate                apply DB migrations
 ```
 
-Phase 0 accepts a CSV with `image_id,kind,name` and optional normalized `x,y,w,h` columns.
-Use one `kind=character` row per labeled character per image. Bboxes enable IoU-based
-detector recall and match WD labels to detection crops; labels without boxes only support
-count-based multi-character recall. `board eval` runs real models and writes a self-contained
-HTML report. Review the report and spot-check clusters before relying on its suggested
-threshold; no representative user library/ground-truth labels are included in this repo.
+## Documentation
 
-## Search and review
+- [docs/DOCKER_SETUP.md](docs/DOCKER_SETUP.md) — installation and NAS guide
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — components and data flow
+- [docs/SPEC_REVIEW.md](docs/SPEC_REVIEW.md) — build prompt vs. implementation
+- [docs/adr/](docs/adr/) — design decisions · [docs/LICENSES.md](docs/LICENSES.md) — model licences
 
-- Booru-style queries combine tags, fields, negation and OR groups; autocomplete is available
-  while typing. The gallery uses cursor pagination.
-- The Characters view lets you name or ignore new clusters; naming propagates the character
-  tag. Detail view shows normalized detection overlays and allows favorite/tag edits.
-- Processing controls scan, backfill, cluster, export and queue pause/resume. The worker is
-  a separate process, so start it through Compose or `board worker`.
-- Safe mode filters at the configured rating ceiling; it does not classify content beyond
-  the WD14 rating scores.
-
-## Configuration and API
-
-Every `Settings` field is listed in `.env.example`. `/api/config` is public for frontend
-bootstrap; other API routes are protected according to `AUTH_MODE`. `proxy-header` trusts
-the configured header and must only be used behind a reverse proxy that strips client-supplied
-values and sets the header itself. No analytics are sent. The only intended outbound
-connections are model downloads from Hugging Face when enabled.
-
-Alembic migrations are under `backend/migrations`; the OpenAPI page is `/docs`. Architecture,
-model-license notes, and design decisions are in `docs/`.
-
-## Development checks
-
-```powershell
-Push-Location backend
-..\.venv\Scripts\python.exe -m pytest tests -q
-..\.venv\Scripts\python.exe -m ruff check app tests
-Pop-Location
-Push-Location frontend
-npm run build
-Pop-Location
-```
-
-The API tests run against SQLite and do not download models. End-to-end browser tests and
-Docker image builds require Playwright/Docker respectively and are not part of the local
-pytest suite.
+No telemetry. The only outbound connections are model downloads from Hugging Face
+(`ALLOW_MODEL_DOWNLOAD=false` disables them).

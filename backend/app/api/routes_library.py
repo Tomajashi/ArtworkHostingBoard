@@ -7,11 +7,12 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.orm import Session, selectinload
 
 from ..db import get_session
-from ..enums import JobType, PathFlag, TagCategory, TagSource, TagStatus
+from ..enums import JobType, PathFlag, TagCategory, TagStatus
 from ..models import (
     Collection,
     CollectionImage,
@@ -23,12 +24,11 @@ from ..models import (
 )
 from ..pipeline import thumbs
 from ..pipeline.queue import enqueue
-from ..pipeline.tags import bump_counts, get_tag
+from ..pipeline.tags import get_tag, reject_tag, set_manual_tag
 from ..search.query import (
     QueryError,
     autocomplete,
     count_matches,
-    decode_cursor,
     encode_cursor,
     parse_query,
     search_statement,
@@ -64,6 +64,7 @@ MEDIA_TYPES = {
     ".heic": "image/heic",
     ".heif": "image/heif",
 }
+CACHE_IMMUTABLE = {"Cache-Control": "private, max-age=86400"}
 
 
 # --------------------------------------------------------------------------- serialisation
@@ -97,22 +98,43 @@ def image_out(image: Image) -> ImageOut:
     )
 
 
-def tags_by_image(session: Session, image_ids: list[int]) -> dict[int, dict[str, list[TagRef]]]:
-    """One query for the whole page: tags grouped by category, confirmed first."""
+def tags_by_image(
+    session: Session, image_ids: list[int], *, status: TagStatus = TagStatus.confirmed
+) -> dict[int, dict[str, list[TagRef]]]:
+    """One query for the whole page: tags of one status grouped by category.
+
+    Series are also *derived* from the confirmed characters (character -> series
+    implication), so an image of ``rem_(re:zero)`` shows ``re:zero`` even if nothing
+    tagged the series directly.
+    """
     if not image_ids:
         return {}
     rows = session.execute(
-        select(ImageTag.image_id, Tag.id, Tag.name, Tag.category, ImageTag.status)
+        select(
+            ImageTag.image_id, Tag.id, Tag.name, Tag.category, ImageTag.source, Tag.series_tag_id
+        )
         .join(Tag, Tag.id == ImageTag.tag_id)
-        .where(ImageTag.image_id.in_(image_ids))
+        .where(ImageTag.image_id.in_(image_ids), ImageTag.status == status)
         .order_by(ImageTag.image_id, Tag.category, Tag.name)
     ).all()
     out: dict[int, dict[str, list[TagRef]]] = {i: {} for i in image_ids}
-    for image_id, tag_id, name, category, status in rows:
-        if status == TagStatus.suggested:
-            continue  # suggested tags are surfaced in the review UI, not the grid
+    series_wanted: dict[int, set[int]] = {}
+    for image_id, tag_id, name, category, source, series_id in rows:
         bucket = out[image_id].setdefault(category.value, [])
-        bucket.append(TagRef(id=tag_id, name=name, category=category.value))
+        bucket.append(TagRef(id=tag_id, name=name, category=category.value, source=source.value))
+        if status == TagStatus.confirmed and category == TagCategory.character and series_id:
+            series_wanted.setdefault(image_id, set()).add(int(series_id))
+    if series_wanted:
+        all_ids = set().union(*series_wanted.values())
+        names = dict(session.execute(select(Tag.id, Tag.name).where(Tag.id.in_(all_ids))).all())
+        for image_id, ids in series_wanted.items():
+            bucket = out[image_id].setdefault("series", [])
+            have = {t.id for t in bucket}
+            for sid in sorted(ids):
+                if sid not in have and sid in names:
+                    bucket.append(
+                        TagRef(id=sid, name=names[sid], category="series", source="implied")
+                    )
     return out
 
 
@@ -126,7 +148,7 @@ def get_image_or_404(session: Session, image_id: int) -> Image:
 def rating_ceiling(request: Request, explicit: str | None) -> str | None:
     """Safe mode is a per-request filter so the grid can blur without hiding rows server-side."""
     if explicit is not None:
-        return None if explicit in {"all", "*"} else explicit
+        return None if explicit in {"all", "*", ""} else explicit
     cookie = request.cookies.get(SAFE_MODE_COOKIE)
     safe = (cookie == "1") if cookie is not None else settings.safe_mode_default
     return settings.safe_rating_ceiling if safe else None
@@ -143,39 +165,39 @@ def search(
     cursor: Annotated[str | None, Query()] = None,
     limit: Annotated[int | None, Query(ge=1)] = None,
     rating: Annotated[str | None, Query(description="rating ceiling, or 'all'")] = None,
+    with_total: Annotated[bool | None, Query(description="default: first page only")] = None,
 ):
+    page_size = min(limit or settings.page_size_default, settings.page_size_max)
+    ceiling = rating_ceiling(request, rating)
     try:
         parsed = parse_query(q)
+        stmt = search_statement(session, parsed, cursor, rating_max=ceiling).options(
+            selectinload(Image.paths)
+        )
+        rows = session.execute(stmt.limit(page_size + 1)).all()
+        # Counting is the expensive half of a search; later pages reuse the first total.
+        want_total = with_total if with_total is not None else cursor is None
+        total = count_matches(session, parsed, rating_max=ceiling) if want_total else -1
     except QueryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    page_size = min(limit or settings.page_size_default, settings.page_size_max)
-    ceiling = rating_ceiling(request, rating)
-    stmt = search_statement(session, parsed, cursor, rating_max=ceiling).options(
-        selectinload(Image.paths)
-    )
-    rows = session.execute(stmt.limit(page_size + 1)).scalars().all()
     has_more = len(rows) > page_size
     page = rows[:page_size]
-
-    total = count_matches(session, parsed, rating_max=ceiling)
     next_cursor = None
     if has_more and page:
-        next_cursor = encode_cursor(page[-1], parsed, len(page) + _cursor_offset(cursor))
+        last_image, last_key = page[-1][0], page[-1][1]
+        next_cursor = encode_cursor(last_image, last_key, parsed)
 
     return SearchResponse(
         query=q,
-        parsed_warnings=parsed.warnings,
+        parsed_warnings=list(dict.fromkeys(parsed.warnings)),
         total=total,
-        items=[image_out(img) for img in page],
+        count_exact=want_total,
+        items=[image_out(row[0]) for row in page],
         next_cursor=next_cursor,
         limit=page_size,
+        seed=parsed.seed,
     )
-
-
-def _cursor_offset(cursor: str | None) -> int:
-    data = decode_cursor(cursor)
-    return int(data.get("off", 0)) if data else 0
 
 
 @router.get("/api/search/count")
@@ -187,9 +209,10 @@ def search_count(
 ):
     try:
         parsed = parse_query(q)
+        total = count_matches(session, parsed, rating_max=rating_ceiling(request, rating))
     except QueryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"total": count_matches(session, parsed, rating_max=rating_ceiling(request, rating))}
+    return {"total": total}
 
 
 @router.get("/api/autocomplete")
@@ -199,23 +222,22 @@ def suggest(session: Db, q: str = "", limit: Annotated[int, Query(ge=1, le=50)] 
 
 @router.get("/api/duplicates")
 def duplicate_groups(session: Db, limit: Annotated[int, Query(ge=1, le=200)] = 50):
-    """Exact phash groups (spec section 8: duplicates are grouped, never auto-deleted)."""
+    """Near-duplicate groups (spec section 8: grouped as versions, never auto-deleted)."""
     rows = session.execute(
-        select(Image.phash, func.count(Image.id))
-        .where(Image.phash.is_not(None))
-        .group_by(Image.phash)
-        .having(func.count(Image.id) > 1)
+        select(Image.dup_group, func.count(Image.id))
+        .where(Image.dup_group.is_not(None))
+        .group_by(Image.dup_group)
         .order_by(func.count(Image.id).desc())
         .limit(limit)
     ).all()
     groups = []
-    for phash, count in rows:
+    for group, count in rows:
         ids = (
-            session.execute(select(Image.id).where(Image.phash == phash).order_by(Image.id))
+            session.execute(select(Image.id).where(Image.dup_group == group).order_by(Image.id))
             .scalars()
             .all()
         )
-        groups.append({"phash": phash, "count": count, "image_ids": list(ids)})
+        groups.append({"group": group, "count": count, "image_ids": list(ids)})
     return {"groups": groups}
 
 
@@ -225,12 +247,15 @@ def duplicate_groups(session: Db, limit: Annotated[int, Query(ge=1, le=200)] = 5
 def detection_out(detection: Detection) -> dict[str, Any]:
     return {
         "id": detection.id,
+        "image_id": detection.image_id,
         "x": detection.x,
         "y": detection.y,
         "w": detection.w,
         "h": detection.h,
         "status": detection.status.value,
+        "source": detection.source.value if detection.source else None,
         "confidence": detection.confidence,
+        "detector": detection.detector,
         "detector_score": detection.detector_score,
         "character_tag_id": detection.character_tag_id,
         "character": detection.character_tag.name if detection.character_tag else None,
@@ -241,17 +266,23 @@ def detection_out(detection: Detection) -> dict[str, Any]:
 
 
 def similar_image_ids(session: Session, image_id: int, k: int = 12) -> list[int]:
-    """kNN over detection embeddings. pgvector only; SQLite dev mode returns nothing."""
+    """kNN over detection embeddings using the HNSW index. Postgres only."""
     if session.get_bind().dialect.name != "postgresql":
         return []
     rows = session.execute(
         text(
             """
-            SELECT o.image_id, min(d.embedding <=> o.embedding) AS dist
+            SELECT n.image_id, min(n.dist) AS dist
             FROM detections d
-            JOIN detections o ON o.embedding IS NOT NULL AND o.image_id <> d.image_id
+            CROSS JOIN LATERAL (
+                SELECT o.image_id, o.embedding <=> d.embedding AS dist
+                FROM detections o
+                WHERE o.embedding IS NOT NULL AND o.image_id <> d.image_id
+                ORDER BY o.embedding <=> d.embedding
+                LIMIT :k
+            ) n
             WHERE d.image_id = :image_id AND d.embedding IS NOT NULL
-            GROUP BY o.image_id
+            GROUP BY n.image_id
             ORDER BY dist ASC
             LIMIT :k
             """
@@ -269,6 +300,7 @@ def image_detail(
 ):
     image = get_image_or_404(session, image_id)
     grouped = tags_by_image(session, [image_id]).get(image_id, {})
+    suggested = tags_by_image(session, [image_id], status=TagStatus.suggested).get(image_id, {})
     detections = [detection_out(d) for d in image.detections]
     collections = [
         row
@@ -297,15 +329,28 @@ def image_detail(
             exif_data = {**exif_summary(source), **png_text_chunks(source)}
         except StageError:
             exif_data = {}
+    versions: list[int] = []
+    if image.dup_group:
+        versions = [
+            int(i)
+            for i in session.execute(
+                select(Image.id)
+                .where(Image.dup_group == image.dup_group, Image.id != image_id)
+                .order_by(Image.id)
+                .limit(50)
+            ).scalars()
+        ]
 
     detail = image_out(image).model_dump()
     detail.update(
         tags=grouped,
+        suggested_tags=suggested,
         detections=detections,
         collections=collections,
         similar=similar_image_ids(session, image_id) if similar else [],
         exif=exif_data,
         paths=paths,
+        versions=versions,
     )
     return ImageDetail(**detail)
 
@@ -336,82 +381,96 @@ def image_similar(session: Db, image_id: int, k: Annotated[int, Query(ge=1, le=1
 # --------------------------------------------------------------------------- editing
 
 
+def _category(value: str) -> TagCategory:
+    try:
+        return TagCategory(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"unknown category {value!r}") from exc
+
+
 @router.post("/api/images/{image_id}/tags", status_code=201)
 def add_tag(session: Db, image_id: int, payload: TagInput):
     get_image_or_404(session, image_id)
     try:
-        category = TagCategory(payload.category)
+        tag = get_tag(session, payload.name, _category(payload.category))
     except ValueError as exc:
-        raise HTTPException(
-            status_code=400, detail=f"unknown category {payload.category!r}"
-        ) from exc
-    tag = get_tag(session, payload.name, category)
-    exists = session.execute(
-        select(ImageTag.id).where(ImageTag.image_id == image_id, ImageTag.tag_id == tag.id)
-    ).first()
-    if exists is None:
-        session.add(
-            ImageTag(
-                image_id=image_id,
-                tag_id=tag.id,
-                source=TagSource.manual,
-                status=TagStatus.confirmed,
-                confidence=1.0,
-            )
-        )
-        bump_counts(session, [tag.id], 1)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    set_manual_tag(session, image_id, tag)
     session.commit()
     return {"image_id": image_id, "tag_id": tag.id, "name": tag.name}
 
 
 @router.delete("/api/images/{image_id}/tags/{tag_id}", status_code=204)
 def remove_tag(session: Db, image_id: int, tag_id: int):
-    removed = session.execute(
-        delete(ImageTag).where(ImageTag.image_id == image_id, ImageTag.tag_id == tag_id)
-    )
-    if removed.rowcount:
-        bump_counts(session, [tag_id], -1)
+    """Remove a tag and remember the decision (spec: rejected tags are never re-applied)."""
+    if session.get(Image, image_id) is None:
+        return
+    reject_tag(session, image_id, tag_id)
+    from ..pipeline.tags import sync_character_tags
+
+    sync_character_tags(session, image_id)
     session.commit()
+
+
+class BulkRemoveInput(BaseModel):
+    image_ids: list[int] = Field(default_factory=list, max_length=5000)
+    tag_ids: list[int] = Field(default_factory=list, max_length=200)
 
 
 @router.post("/api/bulk/tags")
 def bulk_tags(session: Db, payload: TagBulkInput):
-    """Batch tag apply from the grid selection (spec section 8: bulk actions)."""
+    """Batch tag apply from the grid selection (spec section 7: bulk add)."""
     if not payload.image_ids or not payload.tags:
         raise HTTPException(status_code=400, detail="image_ids and tags are both required")
     existing = set(
         session.execute(select(Image.id).where(Image.id.in_(payload.image_ids))).scalars()
     )
-    applied = 0
-    touched: dict[int, int] = {}
-    for image_id in payload.image_ids:
-        if image_id not in existing:
+    resolved = []
+    for item in payload.tags:
+        try:
+            resolved.append(get_tag(session, item.name, _category(item.category)))
+        except ValueError:
             continue
-        for item in payload.tags:
-            try:
-                category = TagCategory(item.category)
-            except ValueError:
-                continue
-            tag = get_tag(session, item.name, category)
-            has = session.execute(
-                select(ImageTag.id).where(ImageTag.image_id == image_id, ImageTag.tag_id == tag.id)
-            ).first()
-            if has is None:
-                session.add(
-                    ImageTag(
-                        image_id=image_id,
-                        tag_id=tag.id,
-                        source=TagSource.manual,
-                        status=TagStatus.confirmed,
-                        confidence=1.0,
-                    )
-                )
-                touched[tag.id] = touched.get(tag.id, 0) + 1
+    applied = 0
+    for image_id in existing:
+        for tag in resolved:
+            if set_manual_tag(session, image_id, tag):
                 applied += 1
-    for tag_id, delta in touched.items():
-        bump_counts(session, [tag_id], delta)
     session.commit()
     return {"applied": applied, "images": len(existing)}
+
+
+@router.post("/api/bulk/tags/remove")
+def bulk_remove_tags(session: Db, payload: BulkRemoveInput):
+    """Batch tag removal from the grid selection (stored as rejections)."""
+    from ..pipeline.tags import sync_character_tags
+
+    if not payload.image_ids or not payload.tag_ids:
+        raise HTTPException(status_code=400, detail="image_ids and tag_ids are both required")
+    removed = 0
+    for image_id in set(payload.image_ids):
+        changed = False
+        for tag_id in set(payload.tag_ids):
+            if reject_tag(session, image_id, tag_id):
+                removed += 1
+                changed = True
+        if changed:
+            sync_character_tags(session, image_id)
+    session.commit()
+    return {"removed": removed}
+
+
+@router.post("/api/bulk/favorite")
+def bulk_favorite(
+    session: Db,
+    image_ids: Annotated[list[int], Body(embed=True, max_length=5000)],
+    favorite: Annotated[bool, Body(embed=True)] = True,
+):
+    rows = session.execute(select(Image).where(Image.id.in_(image_ids))).scalars().all()
+    for image in rows:
+        image.favorite = favorite
+    session.commit()
+    return {"updated": len(rows)}
 
 
 @router.post("/api/images/{image_id}/favorite")
@@ -424,17 +483,19 @@ def set_favorite(session: Db, image_id: int, favorite: Annotated[bool, Query()] 
 
 @router.post("/api/images/{image_id}/reprocess")
 def reprocess(
-    session: Db, image_id: int, stages: Annotated[list[str], Query()] = ("tag", "detect", "embed")
+    session: Db, image_id: int, stages: Annotated[list[str], Query()] = ("tag", "detect")
 ):
     get_image_or_404(session, image_id)
     queued = []
     for stage in stages:
-        try:
-            job_type = JobType(stage)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=f"unknown stage {stage!r}") from exc
+        if stage not in ("tag", "detect", "embed"):
+            raise HTTPException(status_code=400, detail=f"unknown stage {stage!r}")
         job = enqueue(
-            session, job_type, {"image_id": image_id}, priority=20, dedupe_key=f"{stage}:{image_id}"
+            session,
+            JobType(stage),
+            {"image_id": image_id, "force": True},
+            priority=10,
+            dedupe_key=f"{stage}:{image_id}",
         )
         if job is not None:
             queued.append(job.id)
@@ -457,9 +518,11 @@ def thumb_response(session: Session, image_id: int, size: int) -> FileResponse:
             thumbs.build_thumbs(resolve_source(image), image_id, (size,))
         except StageError as exc:
             raise HTTPException(status_code=410, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"thumbnail failed: {exc}") from exc
     if not path.is_file():
         raise HTTPException(status_code=404, detail="thumbnail unavailable")
-    return FileResponse(path, media_type="image/jpeg")
+    return FileResponse(path, media_type="image/jpeg", headers=CACHE_IMMUTABLE)
 
 
 @router.get("/thumbs/{image_id}/{size}")
@@ -483,16 +546,21 @@ def thumbnail(session: Db, image_id: int, size: int):
 def detection_crop(
     session: Db, image_id: int, detection_id: int, size: Annotated[int, Query(ge=32, le=1024)] = 224
 ):
+    cached = thumbs.crop_path(detection_id, size)
+    if cached.is_file():
+        return FileResponse(cached, media_type="image/jpeg", headers=CACHE_IMMUTABLE)
     detection = session.get(Detection, detection_id)
     if detection is None or detection.image_id != image_id:
         raise HTTPException(status_code=404, detail="detection not found")
     image = get_image_or_404(session, image_id)
     try:
         source = resolve_source(image)
-        blob = thumbs.crop_jpeg(source, detection.x, detection.y, detection.w, detection.h, size)
+        blob = thumbs.crop_jpeg(
+            source, detection.x, detection.y, detection.w, detection.h, size, detection.id
+        )
     except StageError as exc:
         raise HTTPException(status_code=410, detail=str(exc)) from exc
-    return Response(content=blob, media_type="image/jpeg")
+    return Response(content=blob, media_type="image/jpeg", headers=CACHE_IMMUTABLE)
 
 
 def file_response(session: Session, image_id: int, *, inline: bool) -> FileResponse:
@@ -502,10 +570,12 @@ def file_response(session: Session, image_id: int, *, inline: bool) -> FileRespo
     except StageError as exc:
         raise HTTPException(status_code=410, detail=str(exc)) from exc
     media = MEDIA_TYPES.get(source.suffix.lower(), "application/octet-stream")
-    headers = {
-        "Content-Disposition": "inline" if inline else f'attachment; filename="{source.name}"'
-    }
-    return FileResponse(source, media_type=media, headers=headers)
+    return FileResponse(
+        source,
+        media_type=media,
+        filename=None if inline else source.name,
+        content_disposition_type="inline" if inline else "attachment",
+    )
 
 
 @router.get("/api/images/{image_id}/file")
@@ -562,22 +632,20 @@ def delete_collection(session: Db, collection_id: int):
 def collection_images(
     session: Db,
     collection_id: int,
-    offset: int = 0,
+    before: Annotated[int | None, Query(description="keyset cursor: last image id")] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 60,
 ):
-    rows = (
-        session.execute(
-            select(Image)
-            .join(CollectionImage, CollectionImage.image_id == Image.id)
-            .where(CollectionImage.collection_id == collection_id)
-            .options(selectinload(Image.paths))
-            .order_by(Image.id.desc())
-            .offset(offset)
-            .limit(limit)
-        )
-        .scalars()
-        .all()
+    stmt = (
+        select(Image)
+        .join(CollectionImage, CollectionImage.image_id == Image.id)
+        .where(CollectionImage.collection_id == collection_id)
+        .options(selectinload(Image.paths))
+        .order_by(Image.id.desc())
+        .limit(limit)
     )
+    if before is not None:
+        stmt = stmt.where(Image.id < before)
+    rows = session.execute(stmt).scalars().all()
     return [image_out(img) for img in rows]
 
 

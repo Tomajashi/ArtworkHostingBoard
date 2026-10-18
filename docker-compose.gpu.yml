@@ -1,0 +1,30 @@
+# NVIDIA GPU for the worker (optional speed-up; CPU always works).
+#
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+#
+# Host requirements: NVIDIA driver >= 535 and the NVIDIA Container Toolkit
+# (`nvidia-ctk runtime configure --runtime=docker`). TrueNAS SCALE: enable the NVIDIA
+# driver under Apps > Configuration first. Proxmox: pass the GPU through to the VM (or bind
+# /dev/nvidia* into a privileged LXC) and install the toolkit inside it.
+services:
+  app:
+    image: ${APP_IMAGE:-artwork-hosting-board:cuda}
+    build:
+      args:
+        ACCEL: cuda
+  worker:
+    image: ${APP_IMAGE:-artwork-hosting-board:cuda}
+    build:
+      args:
+        ACCEL: cuda
+    environment:
+      USE_GPU: "true"
+      GPU_BACKEND: cuda
+      BATCH_IMAGES: ${BATCH_IMAGES:-32}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

@@ -59,6 +59,7 @@ class JobType(str, enum.Enum):
     artist_import = "artist_import"
     export = "export"
     dedup = "dedup"
+    calibrate = "calibrate"
 
 
 class JobStatus(str, enum.Enum):

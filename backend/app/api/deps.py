@@ -5,15 +5,21 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
+import logging
 import os
 import secrets
+import threading
 import time
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import lru_cache
 
 from fastapi import HTTPException, Request
 
 from ..settings import settings
+
+log = logging.getLogger(__name__)
 
 SESSION_COOKIE = "board_session"
 SAFE_MODE_COOKIE = "safe_mode"
@@ -57,19 +63,38 @@ def verify_password(password: str, stored: str | None) -> bool:
     return hmac.compare_digest(base64.urlsafe_b64encode(candidate).decode(), digest)
 
 
+_key_lock = threading.Lock()
+_generated_key: bytes | None = None
+
+
 def _secret() -> bytes:
-    if settings.session_secret:
+    """The cookie-signing key.
+
+    A SESSION_SECRET left at the value shipped in .env.example is public knowledge, so it is
+    ignored in favour of a random per-install key persisted in the data volume (shared by
+    every API replica that mounts the same /data).
+    """
+    global _generated_key
+    if settings.session_secret_is_set:
         return settings.session_secret.encode("utf-8")
-    # Not secret material: a per-install key derived at first use, persisted in the data dir.
-    key_file = settings.cache_dir / "session.key"
-    key_file.parent.mkdir(parents=True, exist_ok=True)
-    if key_file.is_file():
-        return key_file.read_bytes()
-    key = secrets.token_bytes(32)
-    key_file.write_bytes(key)
-    with suppress(OSError):
-        os.chmod(key_file, 0o600)
-    return key
+    with _key_lock:
+        if _generated_key is not None:
+            return _generated_key
+        key_file = settings.cache_dir / "session.key"
+        try:
+            key_file.parent.mkdir(parents=True, exist_ok=True)
+            if key_file.is_file() and key_file.stat().st_size >= 32:
+                _generated_key = key_file.read_bytes()
+                return _generated_key
+            key = secrets.token_bytes(32)
+            key_file.write_bytes(key)
+            with suppress(OSError):
+                os.chmod(key_file, 0o600)
+            _generated_key = key
+        except OSError as exc:  # read-only /data: sessions last until the next restart
+            log.warning("cannot persist session key (%s); logins reset on restart", exc)
+            _generated_key = secrets.token_bytes(32)
+        return _generated_key
 
 
 def make_token(user: str) -> str:
@@ -101,6 +126,32 @@ def read_token(token: str | None) -> str | None:
 # --------------------------------------------------------------------------- request auth
 
 
+@lru_cache(maxsize=8)
+def _trusted_networks(raw: str) -> tuple:
+    nets = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            log.warning("ignoring invalid TRUSTED_PROXIES entry %r", part)
+    return tuple(nets)
+
+
+def from_trusted_proxy(request: Request) -> bool:
+    nets = _trusted_networks(settings.trusted_proxies)
+    if not nets:
+        return True  # documented: only safe when the port is reachable via the proxy alone
+    host = request.client.host if request.client else ""
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(addr in net for net in nets)
+
+
 def current_user(request: Request) -> Principal:
     mode = settings.auth_mode
     if mode == "none":
@@ -108,7 +159,7 @@ def current_user(request: Request) -> Principal:
     if mode == "proxy-header":
         header = settings.proxy_user_header or "x-forwarded-user"
         name = request.headers.get(header)
-        if not name:
+        if not name or not from_trusted_proxy(request):
             raise HTTPException(status_code=401, detail=f"missing auth header {header!r}")
         return Principal(name, authenticated=True)
     if mode == "password":
@@ -119,16 +170,30 @@ def current_user(request: Request) -> Principal:
     raise HTTPException(status_code=500, detail=f"unknown AUTH_MODE {mode!r}")
 
 
-def public_routes(path: str) -> bool:
-    """Endpoints reachable before login."""
-    return path in {
+PUBLIC_PATHS = frozenset(
+    {
         "/healthz",
         "/api/config",
         "/api/login",
+        "/api/logout",
+        "/api/setup",
         "/docs",
         "/redoc",
         "/openapi.json",
-    } or path.startswith("/thumbs/")
+    }
+)
+# Everything that returns library content. The SPA shell and its JS/CSS stay public so the
+# login page can load; images, crops and originals never do (except with AUTH_MODE=none).
+PROTECTED_PREFIXES = ("/api/", "/thumbs/", "/crops/", "/files/")
+
+
+def public_routes(path: str) -> bool:
+    """Endpoints reachable before login."""
+    return path in PUBLIC_PATHS or path.startswith("/docs/")
+
+
+def needs_auth(path: str) -> bool:
+    return not public_routes(path) and path.startswith(PROTECTED_PREFIXES)
 
 
 def safe_mode_default(request: Request) -> bool:

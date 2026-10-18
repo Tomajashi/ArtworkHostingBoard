@@ -29,10 +29,11 @@ class TagRef(BaseModel):
     id: int
     name: str
     category: str
+    source: str | None = None
 
 
 class TagInput(BaseModel):
-    name: str = Field(min_length=1, max_length=128)
+    name: str = Field(min_length=1, max_length=256)
     category: Literal["general", "character", "series", "artist", "meta", "custom"] = "general"
 
 
@@ -55,6 +56,9 @@ class ImplicationInput(BaseModel):
 
 class DetectionOut(ORMModel):
     id: int
+    image_id: int | None = None
+    source: str | None = None
+    detector: str | None = None
     x: float
     y: float
     w: float
@@ -94,6 +98,8 @@ class ImageOut(ORMModel):
 
 class ImageDetail(ImageOut):
     tags: dict[str, list[TagRef]] = Field(default_factory=dict)
+    suggested_tags: dict[str, list[TagRef]] = Field(default_factory=dict)
+    versions: list[int] = Field(default_factory=list)
     detections: list[DetectionOut] = Field(default_factory=list)
     collections: list[str] = Field(default_factory=list)
     similar: list[int] = Field(default_factory=list)
@@ -109,6 +115,7 @@ class SearchResponse(BaseModel):
     items: list[ImageOut]
     next_cursor: str | None = None
     limit: int
+    seed: int | None = None
 
 
 # --------------------------------------------------------------------------- characters
@@ -135,9 +142,27 @@ class InboxItem(BaseModel):
 
 
 class NameClusterInput(BaseModel):
-    name: str = Field(min_length=1, max_length=128)
+    name: str = Field(min_length=1, max_length=256)
     series: str | None = None
+    aliases: list[str] = Field(default_factory=list, max_length=20)
     create_alias: bool = True
+
+
+class SplitInput(BaseModel):
+    detection_ids: list[int] = Field(min_length=1, max_length=5000)
+    # new_cluster: move to a fresh cluster (optionally named) | reject: not a character /
+    # false detection | unassign: back to the pool for re-clustering
+    action: Literal["new_cluster", "reject", "unassign"] = "new_cluster"
+    name: str | None = None
+
+
+class DetectionBox(BaseModel):
+    x: float = Field(ge=0, le=1)
+    y: float = Field(ge=0, le=1)
+    w: float = Field(gt=0, le=1)
+    h: float = Field(gt=0, le=1)
+    tag: int | None = None
+    name: str | None = None
 
 
 class AssignInput(BaseModel):
@@ -147,6 +172,7 @@ class AssignInput(BaseModel):
 class ReviewDecision(BaseModel):
     action: Literal["accept", "reject", "ignore", "undo"]
     tag: int | None = None
+    name: str | None = None  # accept as a (possibly new) character by name
 
 
 class BulkAcceptInput(BaseModel):
@@ -184,7 +210,9 @@ class SettingsPatch(BaseModel):
 
 class ArtistRuleInput(BaseModel):
     name: str = Field(min_length=1, max_length=128)
-    kind: str = "folder_regex"
+    kind: Literal["folder_regex", "filename_regex", "series_regex", "character_regex"] = (
+        "folder_regex"
+    )
     pattern: str = Field(min_length=1, max_length=512)
     group: int = 1
     enabled: bool = True
@@ -202,7 +230,12 @@ class SavedSearchInput(BaseModel):
 
 
 class LoginInput(BaseModel):
-    password: str
+    password: str = Field(max_length=1024)
+
+
+class PasswordChange(BaseModel):
+    current: str = Field(max_length=1024)
+    new: str = Field(max_length=1024)
 
 
 class TagBulkInput(BaseModel):

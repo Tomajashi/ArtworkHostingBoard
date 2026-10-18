@@ -1,39 +1,42 @@
-"""Character pipeline endpoints: the review inbox, cluster actions, character browse."""
+"""Character pipeline endpoints: the review inbox, cluster actions, character browse.
+
+Spec section 6 in API form. Every action that changes a detection re-syncs the character
+tags of the affected images in the same transaction, so search results follow at once.
+"""
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from ..db import get_session
-from ..enums import (
-    ClusterState,
-    DetectionStatus,
-    JobType,
-    TagCategory,
-    TagSource,
-)
+from ..enums import ClusterState, DetectionStatus, JobType, TagCategory, TagSource, TagStatus
 from ..ml.assign import (
-    apply_weak_labels,
+    apply_cluster_name,
     bulk_accept,
     character_stats,
-    propagate_cluster_names,
     review_queue,
+    spot_check,
 )
-from ..ml.cluster import pending_count, recompute_centroid
-from ..models import Cluster, Detection, Image, ImageTag, Tag, TagAlias, TagCount
+from ..ml.cluster import FROZEN_STATES, pending_count, recompute_centroid
+from ..models import Cluster, Detection, Image, ImageTag, SettingKV, Tag, TagAlias, TagCount
+from ..pipeline import thumbs
 from ..pipeline.queue import enqueue
 from ..pipeline.tags import add_alias, get_tag, sync_character_tags
+from ..settings import settings
 from .routes_library import detection_out, image_out
 from .schemas import (
     AssignInput,
     BulkAcceptInput,
+    DetectionBox,
     NameClusterInput,
     ReviewDecision,
+    SplitInput,
 )
 
 log = logging.getLogger(__name__)
@@ -55,20 +58,35 @@ def get_detection_or_404(session: Session, detection_id: int) -> Detection:
     return detection
 
 
+def character_tag(session: Session, name: str, series: str | None = None) -> Tag:
+    try:
+        tag = get_tag(session, name, TagCategory.character)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if series:
+        tag.series_tag_id = get_tag(session, series, TagCategory.series).id
+    return tag
+
+
 def cluster_out(session: Session, cluster: Cluster, samples: int = 8) -> dict[str, Any]:
-    image_ids = [
-        row
-        for row in session.execute(
-            select(Detection.image_id)
-            .where(Detection.cluster_id == cluster.id)
-            .group_by(Detection.image_id)
-            .order_by(func.count(Detection.id).desc())
-            .limit(samples)
-        ).scalars()
-    ]
+    crops = session.execute(
+        select(Detection.id, Detection.image_id)
+        .where(
+            Detection.cluster_id == cluster.id,
+            Detection.status.notin_([DetectionStatus.rejected, DetectionStatus.ignored]),
+        )
+        .order_by(Detection.confidence.desc(), Detection.detector_score.desc(), Detection.id)
+        .limit(samples)
+    ).all()
+    images = session.execute(
+        select(func.count(func.distinct(Detection.image_id))).where(
+            Detection.cluster_id == cluster.id
+        )
+    ).scalar_one()
     return {
         "id": cluster.id,
         "size": cluster.size,
+        "image_count": int(images or 0),
         "state": cluster.state.value,
         "cohesion": cluster.cohesion,
         "suggested_name": cluster.suggested_name,
@@ -76,11 +94,12 @@ def cluster_out(session: Session, cluster: Cluster, samples: int = 8) -> dict[st
         "review_needed": cluster.review_needed,
         "named_tag_id": cluster.named_tag_id,
         "named_tag": cluster.named_tag.name if cluster.named_tag else None,
-        "sample_image_ids": image_ids,
+        "samples": [{"detection_id": d, "image_id": i} for d, i in crops],
+        "sample_image_ids": list(dict.fromkeys(i for _d, i in crops)),
     }
 
 
-def image_tag_ids(session: Session, cluster_id: int) -> list[int]:
+def cluster_image_ids(session: Session, cluster_id: int) -> list[int]:
     return list(
         session.execute(
             select(Detection.image_id).where(Detection.cluster_id == cluster_id).distinct()
@@ -88,11 +107,30 @@ def image_tag_ids(session: Session, cluster_id: int) -> list[int]:
     )
 
 
-def resync_images(session: Session, image_ids: list[int]) -> None:
+def resync_images(session: Session, image_ids) -> None:
     """Character tags on images must follow whatever we just did to their detections."""
-    for image_id in image_ids:
-        sync_character_tags(session, image_id)
-    session.commit()
+    for image_id in sorted(set(image_ids)):
+        sync_character_tags(session, int(image_id))
+
+
+def queue_assign(session: Session, reason: str) -> int | None:
+    job = enqueue(session, JobType.assign, {"reason": reason}, dedupe_key="assign", priority=35)
+    return job.id if job else None
+
+
+def named_cluster_for(session: Session, tag: Tag) -> Cluster:
+    """The character's main cluster (created on demand), where manual crops are filed."""
+    cluster = session.execute(
+        select(Cluster)
+        .where(Cluster.named_tag_id == tag.id, Cluster.state == ClusterState.named)
+        .order_by(Cluster.size.desc(), Cluster.id)
+        .limit(1)
+    ).scalar_one_or_none()
+    if cluster is None:
+        cluster = Cluster(state=ClusterState.named, named_tag_id=tag.id, size=0)
+        session.add(cluster)
+        session.flush()
+    return cluster
 
 
 # --------------------------------------------------------------------------- inbox
@@ -103,36 +141,26 @@ def inbox(
     session: Db,
     limit: Annotated[int, Query(ge=1, le=200)] = 60,
     offset: Annotated[int, Query(ge=0)] = 0,
-    status: Annotated[str, Query(description="suggested|unassigned|review")] = "suggested",
+    status: Annotated[str, Query(description="review|unassigned")] = "review",
 ):
-    """The review queue: ambiguous detections first, with the hints we have about them."""
-    if status == "review":
-        rows = (
-            session.execute(
-                select(Detection)
-                .where(Detection.status == DetectionStatus.suggested)
-                .order_by(Detection.confidence.asc(), Detection.id.desc())
-                .limit(limit)
-                .offset(offset)
-            )
-            .scalars()
-            .all()
-        )
-    elif status == "unassigned":
+    """The "needs review" queue: suggested detections, most ambiguous first."""
+    if status == "unassigned":
         rows = (
             session.execute(
                 select(Detection)
                 .where(Detection.status == DetectionStatus.unassigned)
-                .where(Detection.cluster_id.isnot(None))
-                .order_by(Detection.id.desc())
+                .where(Detection.cluster_id.is_(None), Detection.embedding.isnot(None))
+                .order_by(Detection.detector_score.desc(), Detection.id.desc())
                 .limit(limit)
                 .offset(offset)
             )
             .scalars()
             .all()
         )
+        total_status = DetectionStatus.unassigned
     else:
         rows = review_queue(session, limit=limit, offset=offset)
+        total_status = DetectionStatus.suggested
 
     items = []
     for detection in rows:
@@ -145,7 +173,9 @@ def inbox(
                 select(Tag, ImageTag)
                 .join(ImageTag, ImageTag.tag_id == Tag.id)
                 .where(
-                    ImageTag.image_id == detection.image_id, Tag.category == TagCategory.character
+                    ImageTag.image_id == detection.image_id,
+                    Tag.category == TagCategory.character,
+                    ImageTag.status != TagStatus.rejected,
                 )
                 .order_by(ImageTag.confidence.desc())
                 .limit(5)
@@ -155,16 +185,14 @@ def inbox(
             {
                 "detection": detection_out(detection),
                 "image": image_out(image),
-                "cluster": cluster_out(session, detection.cluster, samples=4)
+                "cluster": cluster_out(session, detection.cluster, samples=6)
                 if detection.cluster
                 else None,
                 "candidates": hints,
             }
         )
     total = session.execute(
-        select(func.count())
-        .select_from(Detection)
-        .where(Detection.status == DetectionStatus.suggested)
+        select(func.count()).select_from(Detection).where(Detection.status == total_status)
     ).scalar_one()
     return {"total": int(total), "offset": offset, "items": items}
 
@@ -173,65 +201,84 @@ def inbox(
 def inbox_stats(session: Db):
     stats = character_stats(session)
     stats["unclustered"] = pending_count(session)
+    stats["clusters_new"] = int(
+        session.execute(
+            select(func.count())
+            .select_from(Cluster)
+            .where(Cluster.state == ClusterState.new, Cluster.size >= settings.inbox_min_size)
+        ).scalar_one()
+    )
     return stats
 
 
 @router.post("/api/inbox/accept")
 def accept_suggestions(session: Db, payload: BulkAcceptInput):
-    """Bulk-accept confident suggestions. Off by default in the UI (spec section 12)."""
-    image_ids = list(
-        session.execute(
-            select(Detection.image_id)
-            .where(
-                Detection.status == DetectionStatus.suggested,
-                Detection.confidence >= payload.min_confidence,
-            )
-            .distinct()
-        ).scalars()
-    )
+    """Bulk-accept confident suggestions (spec section 6)."""
     accepted = bulk_accept(session, min_confidence=payload.min_confidence)
-    resync_images(session, image_ids)
-    return {"accepted": accepted, "images": len(image_ids)}
+    return {"accepted": accepted}
 
 
 @router.post("/api/inbox/weak-labels")
 def weak_labels(session: Db):
-    """Re-derive WD14 character hints for detections (used before clustering runs)."""
-    return {"updated": apply_weak_labels(session)}
+    """Re-derive weak labels (solo + confident WD14 character) and re-cluster."""
+    job = enqueue(
+        session,
+        JobType.cluster,
+        {"refresh_weak_labels": True},
+        dedupe_key="cluster",
+        priority=40,
+    )
+    session.commit()
+    return {"cluster_job": job.id if job else None}
 
 
 @router.post("/api/detections/{detection_id}/decision")
 def detection_decision(session: Db, detection_id: int, payload: ReviewDecision):
+    """Accept / reject / ignore / undo one detection (inbox, review queue, image overlay)."""
     detection = get_detection_or_404(session, detection_id)
+    old_cluster = detection.cluster_id
     action = payload.action
     if action == "accept":
-        detection.status = DetectionStatus.confirmed
+        tag: Tag | None = None
         if payload.tag is not None:
             tag = session.get(Tag, payload.tag)
-            if tag is None:
-                raise HTTPException(status_code=404, detail="tag not found")
-            detection.character_tag_id = tag.id
+            if tag is None or tag.category != TagCategory.character:
+                raise HTTPException(status_code=404, detail="character tag not found")
+        elif payload.name:
+            tag = character_tag(session, payload.name)
+        elif detection.character_tag_id is not None:
+            tag = session.get(Tag, detection.character_tag_id)
+        if tag is None:
+            raise HTTPException(status_code=400, detail="accept needs a character (tag or name)")
+        changed_character = detection.character_tag_id != tag.id
+        detection.character_tag_id = tag.id
+        detection.status = DetectionStatus.confirmed
+        detection.confidence = 1.0
+        if changed_character or payload.tag is not None or payload.name:
             detection.source = TagSource.manual
-        detection.confidence = max(detection.confidence, 1.0)
-    elif action == "reject":
+        current = session.get(Cluster, detection.cluster_id) if detection.cluster_id else None
+        if current is None or current.named_tag_id != tag.id:
+            # file it with the character so it becomes a kNN sample for future matches
+            detection.cluster_id = named_cluster_for(session, tag).id
+    elif action == "reject":  # "not a character / false detection"
         detection.status = DetectionStatus.rejected
         detection.character_tag_id = None
-    elif action == "ignore":
+    elif action == "ignore":  # a real person, but an extra / mob we do not care about
         detection.status = DetectionStatus.ignored
         detection.character_tag_id = None
-    elif action == "undo":
-        # send it back through clustering
+    elif action == "undo":  # send it back through clustering
         detection.status = DetectionStatus.unassigned
         detection.cluster_id = None
         detection.character_tag_id = None
         detection.confidence = 0.0
     else:  # pragma: no cover - pydantic Literal guards this
         raise HTTPException(status_code=400, detail=f"unknown action {action!r}")
-    session.commit()
-    if detection.cluster_id is not None:
-        recompute_centroid(session, detection.cluster_id)
+    session.flush()
+    for cid in {old_cluster, detection.cluster_id} - {None}:
+        recompute_centroid(session, cid, commit=False)
     sync_character_tags(session, detection.image_id)
     session.commit()
+    session.refresh(detection)  # reload the character relationship for the response
     return {"detection": detection_out(detection)}
 
 
@@ -241,31 +288,41 @@ def detection_decision(session: Db, detection_id: int, payload: ReviewDecision):
 @router.get("/api/clusters")
 def list_clusters(
     session: Db,
-    state: Annotated[str, Query(description="new|named|ignored|review")] = "new",
+    state: Annotated[str, Query(description="new|named|ignored|review|all")] = "new",
     limit: Annotated[int, Query(ge=1, le=200)] = 60,
     offset: Annotated[int, Query(ge=0)] = 0,
+    min_size: Annotated[int | None, Query(ge=1)] = None,
+    q: Annotated[str, Query(description="filter by suggested/named name")] = "",
 ):
+    """Characters inbox: clusters sorted by size, small ones hidden (spec default N=3)."""
     stmt = select(Cluster)
     if state == "review":
-        stmt = stmt.where(Cluster.review_needed > 0)
-    elif state == "all":
-        pass
-    else:
+        stmt = stmt.where(Cluster.review_needed > 0, Cluster.state == ClusterState.new)
+    elif state != "all":
         try:
             stmt = stmt.where(Cluster.state == ClusterState(state))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=f"unknown state {state!r}") from exc
+    default_floor = settings.inbox_min_size if state in ("new", "review") else 1
+    floor = min_size if min_size is not None else default_floor
+    stmt = stmt.where(Cluster.size >= floor)
+    if q:
+        stmt = stmt.outerjoin(Tag, Tag.id == Cluster.named_tag_id).where(
+            func.lower(func.coalesce(Tag.name, Cluster.suggested_name, "")).like(f"%{q.lower()}%")
+        )
     total = session.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
-    if state == "new":
-        stmt = stmt.order_by(Cluster.size.desc(), Cluster.suggested_score.desc(), Cluster.id.desc())
-    else:
-        stmt = stmt.order_by(Cluster.size.desc(), Cluster.id.desc())
+    stmt = stmt.order_by(Cluster.size.desc(), Cluster.suggested_score.desc(), Cluster.id.desc())
     rows = session.execute(stmt.limit(limit).offset(offset)).scalars().all()
-    return {"total": int(total), "offset": offset, "items": [cluster_out(session, c) for c in rows]}
+    return {
+        "total": int(total),
+        "offset": offset,
+        "min_size": floor,
+        "items": [cluster_out(session, c) for c in rows],
+    }
 
 
 @router.get("/api/clusters/{cluster_id}")
-def cluster_detail(session: Db, cluster_id: int):
+def cluster_detail(session: Db, cluster_id: int, limit: Annotated[int, Query(ge=1, le=2000)] = 500):
     cluster = get_cluster_or_404(session, cluster_id)
     out = cluster_out(session, cluster, samples=24)
     out["detections"] = [
@@ -273,7 +330,8 @@ def cluster_detail(session: Db, cluster_id: int):
         for d in session.execute(
             select(Detection)
             .where(Detection.cluster_id == cluster_id)
-            .order_by(Detection.confidence.desc(), Detection.id)
+            .order_by(Detection.status, Detection.confidence.desc(), Detection.id)
+            .limit(limit)
         ).scalars()
     ]
     return out
@@ -281,30 +339,25 @@ def cluster_detail(session: Db, cluster_id: int):
 
 @router.post("/api/clusters/{cluster_id}/name")
 def name_cluster(session: Db, cluster_id: int, payload: NameClusterInput):
-    """Naming is a human action: it creates the character tag and propagates it (spec section 6)."""
+    """Name a cluster: creates (or reuses) the character tag and tags every member image.
+
+    Naming with an existing character's name is how a cluster is merged into a character
+    the library already knows (same character, another outfit or art style).
+    """
     cluster = get_cluster_or_404(session, cluster_id)
-    tag = get_tag(session, payload.name.strip(), TagCategory.character)
-    if payload.series:
-        series = get_tag(session, payload.series.strip(), TagCategory.series)
-        tag.series_tag_id = series.id
+    tag = character_tag(session, payload.name.strip(), payload.series)
+    for alias in payload.aliases:
+        add_alias(session, tag, alias)
     if payload.create_alias and cluster.suggested_name and cluster.suggested_name != tag.name:
         add_alias(session, tag, cluster.suggested_name)
-    cluster.named_tag_id = tag.id
-    cluster.state = ClusterState.named
-    session.commit()
-
-    propagated = propagate_cluster_names(session)
-    image_ids = image_tag_ids(session, cluster_id)
-    resync_images(session, image_ids)
-    job = enqueue(
-        session, JobType.assign, {"reason": f"named cluster {cluster_id}"}, dedupe_key="assign"
-    )
+    confirmed = apply_cluster_name(session, cluster, tag)
+    job = queue_assign(session, f"named cluster {cluster_id}")
     session.commit()
     return {
         "cluster": cluster_out(session, cluster),
         "tag": {"id": tag.id, "name": tag.name},
-        "propagated": propagated,
-        "assign_job": job.id if job else None,
+        "confirmed": confirmed,
+        "assign_job": job,
     }
 
 
@@ -317,18 +370,26 @@ def assign_cluster(session: Db, cluster_id: int, payload: AssignInput):
         raise HTTPException(status_code=404, detail="tag not found")
     if tag.category != TagCategory.character:
         raise HTTPException(status_code=400, detail="tag must be category=character")
-    cluster.named_tag_id = tag.id
-    cluster.state = ClusterState.named
+    confirmed = apply_cluster_name(session, cluster, tag)
+    job = queue_assign(session, f"assigned cluster {cluster_id}")
     session.commit()
-    propagated = propagate_cluster_names(session)
-    resync_images(session, image_tag_ids(session, cluster_id))
-    return {"cluster": cluster_out(session, cluster), "propagated": propagated}
+    return {"cluster": cluster_out(session, cluster), "confirmed": confirmed, "assign_job": job}
 
 
 @router.post("/api/clusters/{cluster_id}/ignore")
 def ignore_cluster(session: Db, cluster_id: int):
+    """Extras, mobs, non-characters: park the cluster and freeze its undecided crops."""
     cluster = get_cluster_or_404(session, cluster_id)
     cluster.state = ClusterState.ignored
+    session.execute(
+        update(Detection)
+        .where(
+            Detection.cluster_id == cluster_id,
+            Detection.status.in_([DetectionStatus.unassigned, DetectionStatus.suggested]),
+        )
+        .values(status=DetectionStatus.ignored, character_tag_id=None)
+    )
+    resync_images(session, cluster_image_ids(session, cluster_id))
     session.commit()
     return {"cluster": cluster_out(session, cluster)}
 
@@ -336,71 +397,84 @@ def ignore_cluster(session: Db, cluster_id: int):
 @router.post("/api/clusters/{cluster_id}/unignore")
 def unignore_cluster(session: Db, cluster_id: int):
     cluster = get_cluster_or_404(session, cluster_id)
-    cluster.state = ClusterState.named if cluster.named_tag_id else ClusterState.new
-    session.commit()
-    job = enqueue(
-        session, JobType.assign, {"reason": f"unignored cluster {cluster_id}"}, dedupe_key="assign"
+    session.execute(
+        update(Detection)
+        .where(Detection.cluster_id == cluster_id, Detection.status == DetectionStatus.ignored)
+        .values(status=DetectionStatus.unassigned)
     )
+    if cluster.named_tag_id:
+        tag = session.get(Tag, cluster.named_tag_id)
+        if tag is not None:
+            apply_cluster_name(session, cluster, tag)
+    else:
+        cluster.state = ClusterState.new
+    job = queue_assign(session, f"unignored cluster {cluster_id}")
     session.commit()
-    return {"cluster": cluster_out(session, cluster), "assign_job": job.id if job else None}
+    return {"cluster": cluster_out(session, cluster), "assign_job": job}
 
 
 @router.post("/api/clusters/{cluster_id}/merge")
 def merge_clusters(
     session: Db, cluster_id: int, into: Annotated[int, Query(description="target cluster id")]
 ):
-    """Merge this cluster into another one."""
+    """Merge this cluster into another one (cheap, per spec section 12)."""
     source = get_cluster_or_404(session, cluster_id)
     target = get_cluster_or_404(session, into)
     if source.id == target.id:
         raise HTTPException(status_code=400, detail="cannot merge a cluster into itself")
-    affected = set(image_tag_ids(session, source.id)) | set(image_tag_ids(session, target.id))
+    if source.named_tag_id and target.named_tag_id and source.named_tag_id != target.named_tag_id:
+        raise HTTPException(
+            status_code=409,
+            detail="both clusters are named after different characters; rename one first",
+        )
+    affected = set(cluster_image_ids(session, source.id)) | set(
+        cluster_image_ids(session, target.id)
+    )
+    name_id = target.named_tag_id or source.named_tag_id
     session.execute(
         update(Detection).where(Detection.cluster_id == source.id).values(cluster_id=target.id)
     )
     session.delete(source)
+    session.flush()
+    if name_id:
+        tag = session.get(Tag, name_id)
+        if tag is not None:
+            apply_cluster_name(session, target, tag)
+    else:
+        recompute_centroid(session, target.id, commit=False)
+    resync_images(session, affected)
+    queue_assign(session, f"merged {cluster_id} into {into}")
     session.commit()
-    recompute_centroid(session, target.id)
-    if target.named_tag_id:
-        propagate_cluster_names(session)
-    resync_images(session, sorted(affected))
     return {"target": cluster_out(session, target)}
 
 
 @router.post("/api/clusters/{cluster_id}/split")
-def split_cluster(
-    session: Db,
-    cluster_id: int,
-    detection_ids: Annotated[list[int], Query(description="detections to move out")],
-    name: Annotated[str | None, Query(description="optional name for the new cluster")] = None,
-):
-    """Pull detections out of a cluster; they either form a named cluster or re-cluster later."""
+def split_cluster(session: Db, cluster_id: int, payload: SplitInput):
+    """Pull selected crops out of a cluster (spec section 6, "split / reject crops")."""
     cluster = get_cluster_or_404(session, cluster_id)
-    ids = [int(d) for d in detection_ids]
-    if not ids:
-        raise HTTPException(status_code=400, detail="detection_ids required")
-    affected = set(image_tag_ids(session, cluster_id))
-    if name:
-        new_cluster = Cluster(state=ClusterState.new, size=0)
-        session.add(new_cluster)
-        session.commit()
-        tag = get_tag(session, name.strip(), TagCategory.character)
-        new_cluster.named_tag_id = tag.id
-        new_cluster.state = ClusterState.named
+    ids = list(
         session.execute(
-            update(Detection)
-            .where(Detection.id.in_(ids), Detection.cluster_id == cluster_id)
-            .values(
-                cluster_id=new_cluster.id, status=DetectionStatus.confirmed, character_tag_id=tag.id
+            select(Detection.id).where(
+                Detection.id.in_(payload.detection_ids), Detection.cluster_id == cluster_id
             )
-        )
-        session.commit()
-        recompute_centroid(session, new_cluster.id)
-        moved_to = new_cluster.id
-    else:
+        ).scalars()
+    )
+    if not ids:
+        raise HTTPException(status_code=400, detail="none of those detections are in the cluster")
+    affected = set(
+        session.execute(select(Detection.image_id).where(Detection.id.in_(ids))).scalars()
+    )
+    moved_to: int | None = None
+    if payload.action == "reject":
         session.execute(
             update(Detection)
-            .where(Detection.id.in_(ids), Detection.cluster_id == cluster_id)
+            .where(Detection.id.in_(ids))
+            .values(status=DetectionStatus.rejected, character_tag_id=None)
+        )
+    elif payload.action == "unassign":
+        session.execute(
+            update(Detection)
+            .where(Detection.id.in_(ids))
             .values(
                 cluster_id=None,
                 status=DetectionStatus.unassigned,
@@ -408,22 +482,34 @@ def split_cluster(
                 confidence=0.0,
             )
         )
-        session.commit()
-        moved_to = None
+    else:
+        new_cluster = Cluster(state=ClusterState.new, size=len(ids))
+        session.add(new_cluster)
+        session.flush()
+        session.execute(
+            update(Detection)
+            .where(Detection.id.in_(ids))
+            .values(
+                cluster_id=new_cluster.id,
+                status=DetectionStatus.unassigned,
+                character_tag_id=None,
+                confidence=0.0,
+            )
+        )
+        session.flush()
+        if payload.name:
+            apply_cluster_name(session, new_cluster, character_tag(session, payload.name))
+        else:
+            recompute_centroid(session, new_cluster.id, commit=False)
+        moved_to = new_cluster.id
 
-    recompute_centroid(session, cluster_id)
-    if cluster.named_tag_id:
-        propagate_cluster_names(session)
-    resync_images(session, sorted(affected))
-    job = enqueue(
-        session, JobType.cluster, {"reason": f"split from {cluster_id}"}, dedupe_key="cluster"
-    )
+    recompute_centroid(session, cluster_id, commit=False)
+    resync_images(session, affected)
     session.commit()
     return {
         "moved": len(ids),
         "new_cluster": moved_to,
         "cluster": cluster_out(session, cluster),
-        "cluster_job": job.id if job else None,
     }
 
 
@@ -431,67 +517,65 @@ def split_cluster(
 
 
 @router.post("/api/images/{image_id}/detections", status_code=201)
-def create_detection(
-    session: Db,
-    image_id: int,
-    x: Annotated[float, Query(ge=0, le=1)],
-    y: Annotated[float, Query(ge=0, le=1)],
-    w: Annotated[float, Query(gt=0, le=1)],
-    h: Annotated[float, Query(gt=0, le=1)],
-    tag: Annotated[int | None, Query(description="character tag id")] = None,
-):
-    """Human-drawn box (spec section 6: manual correction of missed detections)."""
+def create_detection(session: Db, image_id: int, payload: DetectionBox):
+    """Human-drawn box (spec section 6: add a missed character manually)."""
     image = session.get(Image, image_id)
     if image is None:
         raise HTTPException(status_code=404, detail=f"image {image_id} not found")
-    if x + w > 1.0001 or y + h > 1.0001:
+    if payload.x + payload.w > 1.0001 or payload.y + payload.h > 1.0001:
         raise HTTPException(status_code=400, detail="box extends past the image")
-    character_tag_id: int | None = None
-    if tag is not None:
-        character = session.get(Tag, tag)
-        if character is None or character.category != TagCategory.character:
+    tag: Tag | None = None
+    if payload.tag is not None:
+        tag = session.get(Tag, payload.tag)
+        if tag is None or tag.category != TagCategory.character:
             raise HTTPException(status_code=400, detail="tag must be an existing character tag")
-        character_tag_id = character.id
+    elif payload.name:
+        tag = character_tag(session, payload.name)
     detection = Detection(
         image_id=image_id,
-        x=x,
-        y=y,
-        w=w,
-        h=h,
+        x=payload.x,
+        y=payload.y,
+        w=payload.w,
+        h=payload.h,
         detector="manual",
         detector_score=1.0,
-        status=DetectionStatus.confirmed if character_tag_id else DetectionStatus.unassigned,
+        status=DetectionStatus.confirmed if tag else DetectionStatus.unassigned,
         source=TagSource.manual,
-        confidence=1.0 if character_tag_id else 0.0,
-        character_tag_id=character_tag_id,
+        confidence=1.0 if tag else 0.0,
+        character_tag_id=tag.id if tag else None,
+        cluster_id=named_cluster_for(session, tag).id if tag else None,
     )
     session.add(detection)
     image.person_count = (image.person_count or 0) + 1
-    session.commit()
+    session.flush()
     sync_character_tags(session, image_id)
-    session.commit()
-    job = enqueue(session, JobType.embed, {"image_id": image_id}, dedupe_key=f"embed:{image_id}")
+    job = enqueue(
+        session, JobType.embed, {"image_id": image_id}, dedupe_key=f"embed:{image_id}", priority=15
+    )
     session.commit()
     return {"detection": detection_out(detection), "embed_job": job.id if job else None}
 
 
 @router.patch("/api/detections/{detection_id}")
-def update_detection(
-    session: Db,
-    detection_id: int,
-    x: Annotated[float | None, Query(ge=0, le=1)] = None,
-    y: Annotated[float | None, Query(ge=0, le=1)] = None,
-    w: Annotated[float | None, Query(gt=0, le=1)] = None,
-    h: Annotated[float | None, Query(gt=0, le=1)] = None,
-):
+def update_detection(session: Db, detection_id: int, payload: Annotated[dict, Body()]):
     detection = get_detection_or_404(session, detection_id)
-    new_x = detection.x if x is None else x
-    new_y = detection.y if y is None else y
-    new_w = detection.w if w is None else w
-    new_h = detection.h if h is None else h
-    if new_x + new_w > 1.0001 or new_y + new_h > 1.0001:
+    box = {k: float(payload[k]) for k in ("x", "y", "w", "h") if k in payload}
+    new = {k: box.get(k, getattr(detection, k)) for k in ("x", "y", "w", "h")}
+    if min(new.values()) < 0 or new["w"] <= 0 or new["h"] <= 0:
+        raise HTTPException(status_code=400, detail="invalid box")
+    if new["x"] + new["w"] > 1.0001 or new["y"] + new["h"] > 1.0001:
         raise HTTPException(status_code=400, detail="box extends past the image")
-    detection.x, detection.y, detection.w, detection.h = new_x, new_y, new_w, new_h
+    for key, value in new.items():
+        setattr(detection, key, value)
+    detection.embedding = None  # the crop changed: re-embed
+    thumbs.drop_crop_cache(detection.id)
+    enqueue(
+        session,
+        JobType.embed,
+        {"image_id": detection.image_id},
+        dedupe_key=f"embed:{detection.image_id}",
+        priority=15,
+    )
     session.commit()
     return {"detection": detection_out(detection)}
 
@@ -500,17 +584,18 @@ def update_detection(
 def delete_detection(session: Db, detection_id: int):
     detection = get_detection_or_404(session, detection_id)
     image_id, cluster_id = detection.image_id, detection.cluster_id
-    image = session.get(Image, image_id)
     session.delete(detection)
-    session.commit()
+    session.flush()
+    thumbs.drop_crop_cache(detection_id)
+    image = session.get(Image, image_id)
     if image is not None:
-        remaining = session.execute(
-            select(func.count()).select_from(Detection).where(Detection.image_id == image_id)
-        ).scalar_one()
-        image.person_count = int(remaining)
-        session.commit()
+        image.person_count = int(
+            session.execute(
+                select(func.count()).select_from(Detection).where(Detection.image_id == image_id)
+            ).scalar_one()
+        )
     if cluster_id is not None:
-        recompute_centroid(session, cluster_id)
+        recompute_centroid(session, cluster_id, commit=False)
     sync_character_tags(session, image_id)
     session.commit()
 
@@ -527,24 +612,24 @@ def list_characters(
     sort: Annotated[str, Query(description="count|name")] = "count",
 ):
     stmt = (
-        select(Tag, TagCount.total)
+        select(Tag, TagCount.confirmed)
         .outerjoin(TagCount, TagCount.tag_id == Tag.id)
-        .where(Tag.category == TagCategory.character)
+        .where(Tag.category == TagCategory.character, Tag.merged_into_id.is_(None))
     )
     if q:
-        stmt = stmt.where(Tag.name.ilike(f"{q}%"))
+        stmt = stmt.where(Tag.name.ilike(f"%{q.replace(' ', '_')}%"))
     total = session.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
     if sort == "name":
         stmt = stmt.order_by(Tag.name)
     else:
-        stmt = stmt.order_by(func.coalesce(TagCount.total, 0).desc(), Tag.name)
+        stmt = stmt.order_by(func.coalesce(TagCount.confirmed, 0).desc(), Tag.name)
     rows = session.execute(stmt.limit(limit).offset(offset)).all()
     items = []
     for tag, count in rows:
         sample = (
             session.execute(
                 select(ImageTag.image_id)
-                .where(ImageTag.tag_id == tag.id)
+                .where(ImageTag.tag_id == tag.id, ImageTag.status == TagStatus.confirmed)
                 .order_by(ImageTag.image_id.desc())
                 .limit(4)
             )
@@ -564,6 +649,39 @@ def list_characters(
     return {"total": int(total), "offset": offset, "items": items}
 
 
+@router.get("/api/characters/calibration")
+def calibration_result(session: Db):
+    row = session.get(SettingKV, "calibration")
+    if row is None:
+        return {"ok": False, "reason": "not run yet"}
+    try:
+        return json.loads(row.value)
+    except ValueError:
+        return {"ok": False, "reason": "stored result unreadable"}
+
+
+@router.post("/api/characters/calibrate")
+def calibrate(session: Db):
+    """Queue threshold calibration from confirmed detections (runs in the worker)."""
+    job = enqueue(session, JobType.calibrate, {}, dedupe_key="calibrate", priority=20)
+    session.commit()
+    return {"job": job.id if job else None}
+
+
+@router.post("/api/characters/calibration/apply")
+def apply_calibration(session: Db):
+    from .. import overrides
+
+    result = calibration_result(session)
+    if not result.get("ok"):
+        raise HTTPException(status_code=409, detail="no usable calibration result yet")
+    values = {**result.get("confirm_setting", {}), **result.get("suggest_setting", {})}
+    applied, rejected = overrides.set_overrides(session, values)
+    queue_assign(session, "calibrated thresholds")
+    session.commit()
+    return {"applied": applied, "rejected": rejected}
+
+
 @router.get("/api/characters/{tag_id}")
 def character_detail(session: Db, tag_id: int):
     tag = session.get(Tag, tag_id)
@@ -580,7 +698,7 @@ def character_detail(session: Db, tag_id: int):
         parent = session.get(Tag, tag.series_tag_id)
         series = {"id": parent.id, "name": parent.name} if parent else None
     clusters = [
-        cluster_out(session, cluster, samples=4)
+        cluster_out(session, cluster, samples=6)
         for cluster in session.execute(
             select(Cluster).where(Cluster.named_tag_id == tag_id).order_by(Cluster.size.desc())
         ).scalars()
@@ -588,8 +706,18 @@ def character_detail(session: Db, tag_id: int):
     count = session.execute(
         select(func.count())
         .select_from(ImageTag)
-        .where(ImageTag.tag_id == tag_id, ImageTag.status != "rejected")
+        .where(ImageTag.tag_id == tag_id, ImageTag.status == TagStatus.confirmed)
     ).scalar_one()
+    by_source = dict(
+        session.execute(
+            select(Detection.source, func.count())
+            .where(
+                Detection.character_tag_id == tag_id,
+                Detection.status == DetectionStatus.confirmed,
+            )
+            .group_by(Detection.source)
+        ).all()
+    )
     return {
         "id": tag.id,
         "name": tag.name,
@@ -598,25 +726,57 @@ def character_detail(session: Db, tag_id: int):
         "series": series,
         "aliases": aliases,
         "image_count": int(count),
+        "detections_by_source": {
+            (k.value if hasattr(k, "value") else str(k)): int(v) for k, v in by_source.items()
+        },
+        "suggested": int(
+            session.execute(
+                select(func.count())
+                .select_from(Detection)
+                .where(
+                    Detection.character_tag_id == tag_id,
+                    Detection.status == DetectionStatus.suggested,
+                )
+            ).scalar_one()
+        ),
         "clusters": clusters,
     }
 
 
 @router.get("/api/characters/{tag_id}/detections")
 def character_detections(
-    session: Db, tag_id: int, limit: Annotated[int, Query(ge=1, le=500)] = 200
+    session: Db,
+    tag_id: int,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+    status: Annotated[str | None, Query()] = None,
 ):
+    stmt = select(Detection).where(Detection.character_tag_id == tag_id)
+    if status:
+        try:
+            stmt = stmt.where(Detection.status == DetectionStatus(status))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"unknown status {status!r}") from exc
     rows = (
-        session.execute(
-            select(Detection)
-            .where(Detection.character_tag_id == tag_id)
-            .order_by(Detection.confidence.desc(), Detection.id.desc())
-            .limit(limit)
-        )
+        session.execute(stmt.order_by(Detection.confidence.asc(), Detection.id.desc()).limit(limit))
         .scalars()
         .all()
     )
     return [detection_out(d) for d in rows]
+
+
+@router.get("/api/characters/{tag_id}/spot-check")
+def character_spot_check(
+    session: Db,
+    tag_id: int,
+    n: Annotated[int, Query(ge=1, le=200)] = 24,
+    seed: Annotated[int | None, Query()] = None,
+):
+    """Random sample of a character's confirmed crops, to estimate precision by eye."""
+    tag = session.get(Tag, tag_id)
+    if tag is None:
+        raise HTTPException(status_code=404, detail="character not found")
+    rows = spot_check(session, tag_id, n=n, seed=seed)
+    return {"tag": {"id": tag.id, "name": tag.name}, "items": [detection_out(d) for d in rows]}
 
 
 @router.post("/api/characters/{tag_id}/alias", status_code=201)
@@ -635,26 +795,31 @@ def add_character_alias(
 
 @router.post("/api/characters/recluster")
 def recluster(session: Db, full: Annotated[bool, Query()] = False):
-    """Queue clustering + assignment. ``full`` resets cluster membership for every detection."""
+    """Queue clustering + assignment.
+
+    ``full`` dissolves every *unnamed* cluster and re-clusters its undecided crops. Named
+    clusters and every confirmed / rejected / ignored detection are left untouched: human
+    decisions are ground truth (spec section 6).
+    """
     if full:
-        session.execute(update(Detection).values(cluster_id=None))
+        new_ids = select(Cluster.id).where(Cluster.state == ClusterState.new)
         session.execute(
-            update(Cluster)
-            .where(Cluster.state != ClusterState.ignored)
-            .values(named_tag_id=None, state=ClusterState.new, centroid=None, size=0, cohesion=0.0)
+            update(Detection)
+            .where(Detection.cluster_id.in_(new_ids))
+            .where(Detection.status.notin_(FROZEN_STATES))
+            .values(cluster_id=None)
         )
-        session.commit()
+        orphaned = select(Detection.cluster_id).where(Detection.cluster_id.isnot(None))
+        session.execute(
+            Cluster.__table__.delete().where(
+                Cluster.state == ClusterState.new, Cluster.id.notin_(orphaned)
+            )
+        )
     cluster_job = enqueue(
         session, JobType.cluster, {"full": full}, priority=30, dedupe_key="cluster"
     )
-    assign_job = enqueue(
-        session, JobType.assign, {"after_cluster": True}, priority=40, dedupe_key="assign"
-    )
     session.commit()
-    return {
-        "cluster_job": cluster_job.id if cluster_job else None,
-        "assign_job": assign_job.id if assign_job else None,
-    }
+    return {"cluster_job": cluster_job.id if cluster_job else None}
 
 
 __all__ = ["router"]

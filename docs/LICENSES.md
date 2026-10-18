@@ -1,17 +1,22 @@
 # Model and dependency license notes
 
-This project does not redistribute model weights. Model files are downloaded at runtime or
-provided by the operator under `/models`; verify the license terms for the exact checkpoint
-and intended use before enabling downloads.
+This project does not redistribute model weights. They are downloaded at first use from
+Hugging Face (`ALLOW_MODEL_DOWNLOAD=true`) or provided by the operator under `/models`.
+Licences below are what the upstream model cards / package metadata declared when checked
+(October 2026); re-check before redistributing anything.
 
-| Component | Source / declared license | Notes |
-| --- | --- | --- |
-| WD14 v3 tagger | SmilingWolf model cards, Apache-2.0 | Attribution and upstream terms apply. |
-| CCIP ONNX models | deepghs/ccip_onnx, OpenRAIL-family terms | Review the model card and use restrictions for the selected checkpoint. |
-| Anime person detector | deepghs/anime_person_detection; upstream declares AGPL-3.0 for the YOLOv8-derived model | Confirm obligations for your deployment and any redistribution. |
-| ONNX Runtime | MIT | GPU runtime is an optional image build. |
-| Pillow / Pillow-HEIF | HPND / Apache-2.0 | Used for decoding and thumbnailing. |
-| scikit-learn / SciPy | BSD-3-Clause / BSD-3-Clause | Used by clustering and numerical routines. |
+| Component | Source | Declared licence | Notes |
+| --- | --- | --- | --- |
+| WD14 v3 taggers (`wd-eva02-large-tagger-v3`, `wd-swinv2-tagger-v3`) | SmilingWolf on Hugging Face | Apache-2.0 | Attribution applies. |
+| WD 1.4 MOAT tagger v2 | SmilingWolf | Apache-2.0 | Optional, lower quality. |
+| CCIP (`ccip-caformer-*`) | `deepghs/ccip_onnx`, trained by 7eu7d7 | OpenRAIL | OpenRAIL carries **use-based restrictions**; read the model card. |
+| Anime person detector (`person_detect_v1.x`) | `deepghs/anime_person_detection` | MIT (model card) | Trained with Ultralytics YOLOv8, whose code is AGPL-3.0. This app only runs the ONNX export with its own decoder; it does not ship Ultralytics code. |
+| dghs-imgutils | PyPI `dghs-imgutils` | MIT | *Optional* backend (`pip install .[imgutils]`); not installed in the Docker image. |
+| ONNX Runtime (CPU / GPU / OpenVINO) | Microsoft | MIT | GPU builds pull NVIDIA CUDA/cuDNN wheels under NVIDIA's licence. |
+| pgvector | pgvector | PostgreSQL licence | Database image `pgvector/pgvector`. |
+| Pillow / pillow-heif / pyvips / libvips | — | HPND / BSD-3 / MIT / LGPL-2.1 | Decoding and thumbnails. |
+| scikit-learn / SciPy / NumPy | — | BSD-3-Clause | Clustering and numerics. |
+| FastAPI / SQLAlchemy / Alembic | — | MIT | API and persistence. |
+| React / TanStack Query & Virtual | — | MIT | Frontend. |
 
-The table is an implementation note, not legal advice. Check upstream license files/model
-cards before using or redistributing weights, especially detector weights.
+The table is an implementation note, not legal advice.

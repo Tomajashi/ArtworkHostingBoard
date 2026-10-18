@@ -1,0 +1,33 @@
+# Library on a remote NAS over SMB/CIFS (Windows shares, Synology/QNAP SMB, TrueNAS SMB).
+#
+#   docker compose -f docker-compose.yml -f docker-compose.smb.yml up -d
+#
+# Needs in .env:
+#   NAS_HOST=192.168.1.10   SMB_SHARE=art          (may include a sub-path: art/anime)
+#   SMB_USERNAME=reader     SMB_PASSWORD=...       (a read-only NAS account is ideal)
+# The Docker host needs CIFS support (Debian/Ubuntu: `apt install cifs-utils`).
+# Docker Desktop on Windows/macOS: this also works there and is the only reliable way to
+# reach a NAS share from containers (mapped drive letters are invisible to Docker).
+#
+# Passwords containing a comma break the option string; pick one without commas. The
+# options (including the password) are visible in `docker volume inspect`.
+#
+# Changed an option below? Docker caches volume options: run
+#   docker compose down && docker volume rm <project>_nas_library
+services:
+  app:
+    volumes:
+      - nas_library:/library:ro
+  worker:
+    volumes:
+      - nas_library:/library:ro
+
+volumes:
+  nas_library:
+    driver: local
+    driver_opts:
+      type: cifs
+      # uid/gid make the files readable by the app user; noserverino avoids inode-number
+      # clashes some NAS firmwares report; actimeo caches attributes for faster rescans.
+      o: "addr=${NAS_HOST:?set NAS_HOST in .env},username=${SMB_USERNAME:?set SMB_USERNAME},password=${SMB_PASSWORD:?set SMB_PASSWORD},vers=${SMB_VERSION:-3.0},ro,uid=${PUID:-568},gid=${PGID:-568},file_mode=0444,dir_mode=0555,iocharset=utf8,noserverino,actimeo=30"
+      device: "//${NAS_HOST}/${SMB_SHARE:?set SMB_SHARE in .env}"

@@ -71,9 +71,11 @@ def test_queue_lifecycle(client):
 def test_pipeline_triggers_are_idempotent(client):
     r = client.post("/api/scan")
     assert r.status_code == 200 and r.json()["queued"]
+    first = r.json()["job"]["id"]
 
+    # "Scan now" again pulls the same queued scan forward instead of stacking another
     r = client.post("/api/scan")
-    assert r.status_code == 200 and r.json()["queued"] is False
+    assert r.status_code == 200 and r.json()["job"]["id"] == first
 
     assert client.post("/api/backfill").status_code == 200
     assert client.post("/api/backfill?stages=tag,bogus").status_code == 422

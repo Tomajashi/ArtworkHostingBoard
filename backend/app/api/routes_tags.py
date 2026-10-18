@@ -20,7 +20,13 @@ from ..models import (
     TagImplication,
 )
 from ..pipeline.queue import enqueue
-from ..pipeline.tags import add_alias, get_tag, refresh_tag_counts
+from ..pipeline.tags import (
+    add_alias,
+    canonical_name,
+    get_tag,
+    refresh_tag_counts,
+    sync_character_tags,
+)
 from .schemas import (
     AliasInput,
     ImplicationInput,
@@ -73,8 +79,9 @@ def list_tags(
         func.coalesce(TagCount.confirmed, 0),
         func.coalesce(TagCount.suggested, 0),
     ).outerjoin(TagCount, TagCount.tag_id == Tag.id)
+    stmt = stmt.where(Tag.merged_into_id.is_(None))  # merged tags are redirect tombstones
     if q:
-        stmt = stmt.where(Tag.name.ilike(f"%{q}%"))
+        stmt = stmt.where(Tag.name.ilike(f"%{q.replace(' ', '_')}%"))
     if category:
         try:
             stmt = stmt.where(Tag.category == TagCategory(category))
@@ -123,14 +130,22 @@ def tag_detail(session: Db, tag_id: int):
 
 
 @router.get("/api/tags/{tag_id}/images")
-def tag_images(session: Db, tag_id: int, limit: Annotated[int, Query(ge=1, le=200)] = 60):
+def tag_images(
+    session: Db,
+    tag_id: int,
+    limit: Annotated[int, Query(ge=1, le=200)] = 60,
+    before: Annotated[int | None, Query(description="keyset cursor: last image id")] = None,
+):
     get_tag_or_404(session, tag_id)
-    rows = session.execute(
+    stmt = (
         select(ImageTag.image_id, ImageTag.status, ImageTag.confidence, ImageTag.source)
         .where(ImageTag.tag_id == tag_id)
         .order_by(ImageTag.image_id.desc())
         .limit(limit)
-    ).all()
+    )
+    if before is not None:
+        stmt = stmt.where(ImageTag.image_id < before)
+    rows = session.execute(stmt).all()
     return [
         {
             "image_id": image_id,
@@ -150,7 +165,10 @@ def create_tag(session: Db, payload: TagInput):
         raise HTTPException(
             status_code=400, detail=f"unknown category {payload.category!r}"
         ) from exc
-    tag = get_tag(session, payload.name, category)
+    try:
+        tag = get_tag(session, payload.name, category)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     session.commit()
     return tag_payload(session, tag)
 
@@ -165,6 +183,8 @@ def update_tag(
     series: Annotated[str | None, Query(description="series tag name; empty string clears")] = None,
 ):
     tag = get_tag_or_404(session, tag_id)
+    if name:
+        name = canonical_name(name)
     if name and name != tag.name:
         clash = session.execute(
             select(Tag.id).where(Tag.name == name, Tag.category == tag.category, Tag.id != tag_id)
@@ -266,12 +286,20 @@ def merge_tags(session: Db, payload: MergeInput):
     )
     if source.series_tag_id and not target.series_tag_id:
         target.series_tag_id = source.series_tag_id
+    # Keep the source as a redirect tombstone: searches for the old name and future WD14
+    # runs that predict it both land on the target (get_tag / resolve_tag follow merges).
     source.merged_into_id = target.id
-    session.commit()
-    session.delete(source)
+    add_alias(session, target, source.name)
     session.commit()
 
-    refresh_tag_counts(session, [target.id])
+    refresh_tag_counts(session, [target.id, source.id])
+    affected = list(
+        session.execute(
+            select(Detection.image_id).where(Detection.character_tag_id == target.id).distinct()
+        ).scalars()
+    )
+    for image_id in affected:
+        sync_character_tags(session, int(image_id))
     job = enqueue(
         session,
         JobType.stats,
@@ -351,6 +379,20 @@ def delete_implication(session: Db, tag_id: int, implied_id: int):
 @router.post("/api/tags/refresh-counts")
 def recount(session: Db):
     return {"tags": refresh_tag_counts(session)}
+
+
+@router.post("/api/tags/rethreshold")
+def rethreshold(session: Db):
+    """Re-apply the current WD14 thresholds to every image from stored raw scores."""
+    job = enqueue(
+        session,
+        JobType.backfill,
+        {"rethreshold": True},
+        dedupe_key="rethreshold",
+        priority=55,
+    )
+    session.commit()
+    return {"job": job.id if job else None}
 
 
 __all__ = ["router"]

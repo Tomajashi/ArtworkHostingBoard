@@ -7,7 +7,7 @@ import logging
 from collections.abc import Iterable, Sequence
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from ..enums import JobStatus, JobType
@@ -29,15 +29,8 @@ def enqueue(
     max_attempts: int = 4,
 ) -> Job | None:
     """Add a job. Returns None when an equivalent job is already queued/running."""
-    if dedupe_key:
-        existing = session.execute(
-            select(Job.id).where(
-                Job.dedupe_key == dedupe_key,
-                Job.status.in_([JobStatus.pending, JobStatus.running]),
-            )
-        ).first()
-        if existing:
-            return None
+    if dedupe_key and has_open(session, dedupe_key):
+        return None
     job = Job(
         type=type_,
         payload=payload or {},
@@ -127,11 +120,50 @@ def fail(session: Session, job: Job, error: str) -> None:
     session.flush()
 
 
-def pause_all(session: Session) -> int:
+def release(session: Session, job: Job) -> None:
+    """Hand a claimed-but-unstarted job back to the queue without spending an attempt."""
+    job.status = JobStatus.pending
+    job.started_at = None
+    job.attempts = max(0, job.attempts - 1)
+    session.flush()
+
+
+def last_finished(session: Session, type_: JobType) -> dt.datetime | None:
     return session.execute(
-        update(Job)
-        .where(Job.status.in_([JobStatus.pending, JobStatus.running]))
-        .values(status=JobStatus.paused)
+        select(func.max(Job.finished_at)).where(
+            Job.type == type_, Job.status.in_([JobStatus.done, JobStatus.failed])
+        )
+    ).scalar_one_or_none()
+
+
+def has_open(session: Session, dedupe_key: str) -> bool:
+    return (
+        session.execute(
+            select(Job.id).where(
+                Job.dedupe_key == dedupe_key,
+                Job.status.in_([JobStatus.pending, JobStatus.running, JobStatus.paused]),
+            )
+        ).first()
+        is not None
+    )
+
+
+def prune_finished(session: Session, *, keep_days: int = 7) -> int:
+    """Finished jobs pile up at ~3 per image; keep a week of history."""
+    cutoff = dt.datetime.now(dt.UTC) - dt.timedelta(days=keep_days)
+    return session.execute(
+        delete(Job).where(
+            Job.status.in_([JobStatus.done, JobStatus.cancelled]),
+            Job.finished_at.isnot(None),
+            Job.finished_at < cutoff,
+        )
+    ).rowcount
+
+
+def pause_all(session: Session) -> int:
+    """Park queued work. Jobs already running finish normally."""
+    return session.execute(
+        update(Job).where(Job.status == JobStatus.pending).values(status=JobStatus.paused)
     ).rowcount
 
 

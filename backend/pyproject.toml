@@ -1,6 +1,6 @@
 [project]
 name = "artwork-board"
-version = "0.1.0"
+version = "0.2.0"
 description = "Self-hosted anime artwork library with automatic character recognition"
 requires-python = ">=3.12,<3.14"
 
@@ -14,7 +14,7 @@ dependencies = [
     "pydantic==2.10.3",
     "pydantic-settings==2.6.1",
     "python-multipart==0.0.12",
-    "onnxruntime==1.20.1",
+    "onnxruntime==1.22.0",
     "numpy==2.1.3",
     "pillow==11.0.0",
     "pillow-heif==0.20.0",
@@ -32,7 +32,12 @@ dependencies = [
 [project.optional-dependencies]
 # libvips is a system dependency; only useful inside the container image.
 vips = ["pyvips==2.2.3"]
-gpu = ["onnxruntime-gpu==1.20.1"]
+# NVIDIA: CUDA 12 + cuDNN 9 come from pip wheels (the Docker ACCEL=cuda build does this)
+gpu = ["onnxruntime-gpu[cuda,cudnn]==1.22.0"]
+# Intel iGPU / Arc
+openvino = ["onnxruntime-openvino==1.22.0"]
+# Optional alternative backend for detection/CCIP; keeps its own Hugging Face cache.
+imgutils = ["dghs-imgutils==0.19.0"]
 dev = [
     "pytest==8.3.4",
     "pytest-asyncio==0.24.0",

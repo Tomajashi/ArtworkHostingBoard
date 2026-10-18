@@ -1,86 +1,145 @@
+# Artwork Hosting Board - base stack (db + app + worker).
+#
+#   cp .env.example .env      # then edit it
+#   docker compose up -d --build
+#
+# The library is mounted READ-ONLY at /library. Where it comes from is chosen with
+# override files (see docs/DOCKER_SETUP.md):
+#
+#   local disk / NAS running Docker itself : this file alone (LIBRARY_HOST_PATH)
+#   remote NAS over NFS                    : -f docker-compose.yml -f docker-compose.nfs.yml
+#   remote NAS over SMB/CIFS               : -f docker-compose.yml -f docker-compose.smb.yml
+#   NVIDIA GPU                             : ... -f docker-compose.gpu.yml
+#   Intel iGPU / Arc (OpenVINO)            : ... -f docker-compose.intel.yml
+#
+# Keep DATA_HOST_PATH and POSTGRES_HOST_PATH on local disk/SSD (or a local ZFS dataset),
+# never on an SMB share: PostgreSQL needs real fsync and file locking.
+
+x-app-env: &app-env
+  POSTGRES_HOST: db
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: ${POSTGRES_DB:-board}
+  POSTGRES_USER: ${POSTGRES_USER:-board}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+  LIBRARY_PATH: /library
+  DATA_PATH: /data
+  MODELS_PATH: /models
+  EXPORT_PATH: /export
+  PUID: ${PUID:-568}
+  PGID: ${PGID:-568}
+  EXTRA_GIDS: ${EXTRA_GIDS:-}
+  TZ: ${TZ:-UTC}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  AUTH_MODE: ${AUTH_MODE:-password}
+  PASSWORD_HASH: ${PASSWORD_HASH:-}
+  SESSION_SECRET: ${SESSION_SECRET:-}
+  COOKIE_SECURE: ${COOKIE_SECURE:-false}
+  PROXY_USER_HEADER: ${PROXY_USER_HEADER:-x-forwarded-user}
+  TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+  TAGGER_MODEL: ${TAGGER_MODEL:-wd-eva02-large-tagger-v3}
+  DETECTOR_MODEL: ${DETECTOR_MODEL:-person_detect_v1.3_s}
+  EMBED_MODEL: ${EMBED_MODEL:-ccip-caformer-24-randaug-pruned}
+  ALLOW_MODEL_DOWNLOAD: ${ALLOW_MODEL_DOWNLOAD:-true}
+  HF_TOKEN: ${HF_TOKEN:-}
+  USE_GPU: ${USE_GPU:-false}
+  GPU_BACKEND: ${GPU_BACKEND:-cuda}
+  ONNX_THREADS: ${ONNX_THREADS:-0}
+  GENERAL_THRESHOLD: ${GENERAL_THRESHOLD:-0.35}
+  CHARACTER_THRESHOLD: ${CHARACTER_THRESHOLD:-0.85}
+  WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-1}
+  WORKER_THROTTLE_MS: ${WORKER_THROTTLE_MS:-0}
+  BATCH_IMAGES: ${BATCH_IMAGES:-16}
+  SCAN_INTERVAL_MINUTES: ${SCAN_INTERVAL_MINUTES:-60}
+  SCAN_THREADS: ${SCAN_THREADS:-4}
+  SCAN_IO_PAUSE_MS: ${SCAN_IO_PAUSE_MS:-0}
+  LIBRARY_SENTINEL: ${LIBRARY_SENTINEL:-}
+  EXPORT_SYMLINK_ROOT: ${EXPORT_SYMLINK_ROOT:-}
+  SAFE_MODE_DEFAULT: ${SAFE_MODE_DEFAULT:-false}
+  SAFE_RATING_CEILING: ${SAFE_RATING_CEILING:-sensitive}
+
+x-app-volumes: &app-volumes
+  - ${LIBRARY_HOST_PATH:-./library}:/library:ro
+  - ${DATA_HOST_PATH:-./data}:/data
+  - ${MODELS_HOST_PATH:-./models}:/models
+  - ${EXPORT_HOST_PATH:-./export}:/export
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   db:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:0.8.0-pg16
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-board}
       POSTGRES_USER: ${POSTGRES_USER:-board}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-this-password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       TZ: ${TZ:-UTC}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${PG_SHARED_BUFFERS:-512MB}
+      - -c
+      - maintenance_work_mem=${PG_MAINTENANCE_WORK_MEM:-512MB}
+      - -c
+      - max_connections=100
+    shm_size: 256mb
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - ${POSTGRES_HOST_PATH:-./postgres}:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
       interval: 10s
       timeout: 5s
       retries: 10
-      start_period: 20s
+      start_period: 30s
     restart: unless-stopped
+    logging: *logging
 
   app:
-    build:
+    image: ${APP_IMAGE:-artwork-hosting-board:local}
+    build: &build
       context: .
       args:
-        INSTALL_GPU: ${INSTALL_GPU:-0}
-    image: artwork-hosting-board:local
-    environment: &app-env
-      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://board:change-this-password@db:5432/board}
-      LIBRARY_PATH: /library
-      DATA_PATH: /data
-      MODELS_PATH: /models
-      EXPORT_PATH: /export
-      AUTH_MODE: ${AUTH_MODE:-none}
-      PASSWORD_HASH: ${PASSWORD_HASH:-}
-      SESSION_SECRET: ${SESSION_SECRET:-replace-this-with-a-long-random-value}
-      CORS_ORIGINS: ${CORS_ORIGINS:-}
-      TAGGER_MODEL: ${TAGGER_MODEL:-wd-eva02-large-tagger-v3}
-      DETECTOR_MODEL: ${DETECTOR_MODEL:-person_detect_v1.1_n}
-      EMBED_MODEL: ${EMBED_MODEL:-ccip-caformer-24-randaug-pruned}
-      GENERAL_THRESHOLD: ${GENERAL_THRESHOLD:-0.35}
-      CHARACTER_THRESHOLD: ${CHARACTER_THRESHOLD:-0.85}
-      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
-      WORKER_THROTTLE_MS: ${WORKER_THROTTLE_MS:-0}
-      SCAN_INTERVAL_MINUTES: ${SCAN_INTERVAL_MINUTES:-30}
-      USE_GPU: ${USE_GPU:-false}
-      ALLOW_MODEL_DOWNLOAD: ${ALLOW_MODEL_DOWNLOAD:-true}
-      HF_TOKEN: ${HF_TOKEN:-}
-      SAFE_MODE_DEFAULT: ${SAFE_MODE_DEFAULT:-false}
-      SAFE_RATING_CEILING: ${SAFE_RATING_CEILING:-sensitive}
-      PUID: ${PUID:-568}
-      PGID: ${PGID:-568}
-      TZ: ${TZ:-UTC}
-    volumes:
-      - ${LIBRARY_HOST_PATH:-./library}:/library:ro
-      - ${DATA_HOST_PATH:-./data}:/data
-      - ${MODELS_HOST_PATH:-./models}:/models
-      - ${EXPORT_HOST_PATH:-./export}:/export
+        ACCEL: ${ACCEL:-cpu}
+    environment: *app-env
+    volumes: *app-volumes
     ports:
       - "${PORT:-8000}:8000"
     depends_on:
       db:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)"]
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 30s
+      start_period: 60s
     restart: unless-stopped
+    logging: *logging
 
   worker:
-    image: artwork-hosting-board:local
+    image: ${APP_IMAGE:-artwork-hosting-board:local}
+    build: *build  # same image; cached, so this costs nothing
     command: ["board", "worker"]
     environment: *app-env
-    volumes:
-      - ${LIBRARY_HOST_PATH:-./library}:/library:ro
-      - ${DATA_HOST_PATH:-./data}:/data
-      - ${MODELS_HOST_PATH:-./models}:/models
-      - ${EXPORT_HOST_PATH:-./export}:/export
+    volumes: *app-volumes
     depends_on:
       db:
         condition: service_healthy
       app:
-        condition: service_healthy
+        condition: service_healthy  # the app runs the migrations first
+    healthcheck:
+      # the worker writes a heartbeat every 30 s, even in the middle of a long job
+      test: ["CMD", "python", "-c", "import os,sys,time; sys.exit(0 if time.time()-os.path.getmtime('/data/cache/worker.heartbeat') < 180 else 1)"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+    # Uncomment to cap how much of the NAS CPU indexing may use:
+    # cpus: "4"
+    # mem_limit: 6g
     restart: unless-stopped
-
-volumes:
-  postgres_data:
+    stop_grace_period: 30s
+    logging: *logging

@@ -1,0 +1,157 @@
+import { useInfiniteQuery } from "@tanstack/react-query";
+import { useWindowVirtualizer } from "@tanstack/react-virtual";
+import { MouseEvent, useEffect, useMemo, useRef, useState } from "react";
+import { api, ImageItem, ratingAbove, SearchPage, thumbUrl } from "../api";
+import { useSafeMode } from "../safe";
+import { BulkBar } from "./BulkBar";
+
+function columnCount(width: number): number {
+  if (width < 480) return 2;
+  if (width < 760) return 3;
+  if (width < 1050) return 4;
+  if (width < 1400) return 5;
+  return 6;
+}
+
+/** Virtualised, cursor-paginated grid. Only visible rows are in the DOM, so 100k+ is fine. */
+export function Gallery({ query, onOpen }: { query: string; onOpen: (id: number, ids: number[]) => void }) {
+  const safe = useSafeMode();
+  const sentinel = useRef<HTMLDivElement>(null);
+  const [columns, setColumns] = useState(() => columnCount(window.innerWidth));
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [anchor, setAnchor] = useState<number | null>(null);
+  const ratingParam = safe.enabled && safe.style === "hide" ? safe.ceiling : "all";
+
+  const search = useInfiniteQuery({
+    queryKey: ["search", query, ratingParam],
+    queryFn: ({ pageParam }) =>
+      api<SearchPage>(
+        `/api/search?q=${encodeURIComponent(query)}&limit=90&rating=${ratingParam}${
+          pageParam ? `&cursor=${encodeURIComponent(pageParam)}` : ""
+        }`,
+      ),
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.next_cursor,
+  });
+
+  useEffect(() => setSelected(new Set()), [query]);
+  useEffect(() => {
+    if (!sentinel.current) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0].isIntersecting && search.hasNextPage && !search.isFetchingNextPage) void search.fetchNextPage();
+      },
+      { rootMargin: "1200px" },
+    );
+    observer.observe(sentinel.current);
+    return () => observer.disconnect();
+  }, [search.hasNextPage, search.isFetchingNextPage, search.fetchNextPage]);
+  useEffect(() => {
+    const resize = () => setColumns(columnCount(window.innerWidth));
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
+
+  const images = useMemo(() => search.data?.pages.flatMap((page) => page.items) ?? [], [search.data]);
+  const ids = useMemo(() => images.map((i) => i.id), [images]);
+  const rows: ImageItem[][] = useMemo(() => {
+    const out: ImageItem[][] = [];
+    for (let i = 0; i < images.length; i += columns) out.push(images.slice(i, i + columns));
+    return out;
+  }, [images, columns]);
+  const virtualizer = useWindowVirtualizer({ count: rows.length, estimateSize: () => 262, overscan: 6 });
+  const virtualRows = virtualizer.getVirtualItems();
+  const first = search.data?.pages[0];
+  const selecting = selected.size > 0;
+
+  const click = (event: MouseEvent, image: ImageItem, index: number) => {
+    if (event.shiftKey && anchor !== null) {
+      const [a, b] = [Math.min(anchor, index), Math.max(anchor, index)];
+      setSelected((prev) => new Set([...prev, ...ids.slice(a, b + 1)]));
+      return;
+    }
+    if (event.ctrlKey || event.metaKey || selecting) {
+      setSelected((prev) => {
+        const next = new Set(prev);
+        if (next.has(image.id)) next.delete(image.id);
+        else next.add(image.id);
+        return next;
+      });
+      setAnchor(index);
+      return;
+    }
+    onOpen(image.id, ids);
+  };
+
+  return (
+    <div>
+      <div className="results-line">
+        <b>{first ? (first.total >= 0 ? first.total.toLocaleString() : "…") : "—"}</b> works
+        {first?.parsed_warnings.map((warning) => (
+          <span className="warning" key={warning}>
+            {warning}
+          </span>
+        ))}
+        <span className="hint-inline">Ctrl/⌘-click or Shift-click to select</span>
+      </div>
+      {search.isError && <p className="error">{search.error.message}</p>}
+      {!search.isLoading && !images.length && !search.isError && (
+        <div className="empty">
+          <span>✳</span>
+          <h2>{query ? "Nothing matches" : "No art indexed yet"}</h2>
+          <p>{query ? "Try fewer terms, or check the warnings above." : "Open Processing and run a scan of your library."}</p>
+        </div>
+      )}
+      <div className="gallery-virtual">
+        <div style={{ height: virtualRows[0]?.start ?? 0 }} />
+        {virtualRows.map((virtualRow) => (
+          <div
+            className="gallery-row"
+            style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}
+            key={virtualRow.key}
+            ref={virtualizer.measureElement}
+            data-index={virtualRow.index}
+          >
+            {rows[virtualRow.index].map((image, col) => {
+              const index = virtualRow.index * columns + col;
+              const blurred = safe.enabled && safe.style === "blur" && ratingAbove(image.rating, safe.ceiling);
+              const isSelected = selected.has(image.id);
+              return (
+                <button
+                  className={`art-card${isSelected ? " selected" : ""}`}
+                  key={image.id}
+                  onClick={(event) => click(event, image, index)}
+                  title={image.path ?? `Image ${image.id}`}
+                  data-testid="art-card"
+                >
+                  <img loading="lazy" src={thumbUrl(image.id)} alt="" className={blurred ? "blurred" : ""} />
+                  <span className="image-meta">
+                    <span>{image.missing ? "⚠ missing" : `#${image.id}`}</span>
+                    <span>
+                      {image.dup_group ? "⧉ " : ""}
+                      {image.person_count ? `👤${image.person_count} ` : ""}
+                      {image.favorite ? "★" : ""}
+                    </span>
+                  </span>
+                  {selecting && <span className={`check${isSelected ? " on" : ""}`}>{isSelected ? "✓" : ""}</span>}
+                  {blurred && <span className="blur-cover">{image.rating}</span>}
+                </button>
+              );
+            })}
+          </div>
+        ))}
+        <div style={{ height: Math.max(0, virtualizer.getTotalSize() - (virtualRows.at(-1)?.end ?? 0)) }} />
+      </div>
+      <div ref={sentinel} className="sentinel">
+        {search.isFetchingNextPage ? "Loading more…" : search.hasNextPage ? "" : images.length ? "You’re all caught up." : ""}
+      </div>
+      {selecting && (
+        <BulkBar
+          ids={[...selected]}
+          onClear={() => setSelected(new Set())}
+          onSelectAll={() => setSelected(new Set(ids))}
+        />
+      )}
+    </div>
+  );
+}

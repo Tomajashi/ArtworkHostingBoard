@@ -1,0 +1,25 @@
+# Intel iGPU / Arc via OpenVINO for the worker (optional, experimental).
+#
+#   docker compose -f docker-compose.yml -f docker-compose.intel.yml up -d --build
+#
+# The container user must be in the group that owns /dev/dri/renderD128. Find it on the
+# host with `stat -c %g /dev/dri/renderD128` and put it in .env as EXTRA_GIDS (comma
+# separated with any NAS share group), e.g. EXTRA_GIDS=107.
+# If OpenVINO cannot use the GPU it falls back to CPU; check `board doctor` in the worker.
+services:
+  app:
+    image: ${APP_IMAGE:-artwork-hosting-board:openvino}
+    build:
+      args:
+        ACCEL: openvino
+  worker:
+    image: ${APP_IMAGE:-artwork-hosting-board:openvino}
+    build:
+      args:
+        ACCEL: openvino
+    devices:
+      - /dev/dri:/dev/dri
+    environment:
+      USE_GPU: "true"
+      GPU_BACKEND: openvino
+      OPENVINO_DEVICE: ${OPENVINO_DEVICE:-GPU}

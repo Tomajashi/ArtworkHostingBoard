@@ -55,6 +55,11 @@ class Image(Base):
     """A unique piece of artwork, identified by content hash (never by path)."""
 
     __tablename__ = "images"
+    __table_args__ = (
+        # keyset pagination: every sort is (column, id)
+        Index("ix_images_mtime_id", "file_mtime", "id"),
+        Index("ix_images_size_id", "size_bytes", "id"),
+    )
 
     id: Mapped[int] = mapped_column(BigIntPK, primary_key=True)
     sha256: Mapped[str] = mapped_column(String(64), unique=True, index=True)
@@ -66,6 +71,8 @@ class Image(Base):
     has_alpha: Mapped[bool] = mapped_column(Boolean, default=False)
     size_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
     duration_ms: Mapped[int | None] = mapped_column(Integer)  # animated sources
+    # newest mtime across the image's paths, denormalised so sort:newest is an index scan
+    file_mtime: Mapped[float] = mapped_column(Float, default=0.0)
 
     # WD14 rating scores, kept denormalised for fast rating filtering
     rating_general: Mapped[float] = mapped_column(Float, default=0.0)
@@ -117,7 +124,15 @@ class ImagePath(Base):
     """Where an image currently lives. One image can appear at several paths."""
 
     __tablename__ = "image_paths"
-    __table_args__ = (UniqueConstraint("path", name="uq_image_paths_path"),)
+    __table_args__ = (
+        UniqueConstraint("path", name="uq_image_paths_path"),
+        # LIKE 'prefix%' (folder: searches, scan scoping) needs pattern ops on Postgres
+        Index(
+            "ix_image_paths_path_pattern",
+            "path",
+            postgresql_ops={"path": "text_pattern_ops"},
+        ).ddl_if(dialect="postgresql"),
+    )
 
     id: Mapped[int] = mapped_column(BigIntPK, primary_key=True)
     image_id: Mapped[int] = mapped_column(ForeignKey("images.id", ondelete="CASCADE"), index=True)
@@ -273,6 +288,14 @@ class Detection(Base):
     __table_args__ = (
         Index("ix_detections_status_cluster", "status", "cluster_id"),
         Index("ix_detections_char", "character_tag_id"),
+        # pgvector HNSW for "visually similar" and candidate retrieval (spec section 4)
+        Index(
+            "ix_detections_embedding_hnsw",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_with={"m": 16, "ef_construction": 64},
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+        ).ddl_if(dialect="postgresql"),
     )
 
     id: Mapped[int] = mapped_column(BigIntPK, primary_key=True)

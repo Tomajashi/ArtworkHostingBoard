@@ -5,11 +5,16 @@ Supported (spec §7)::
     rem blue_hair -solo
     character:rem artist:wamp series:re_zero
     (smile or laughing) -rating:explicit
-    characters:>=2  rating:general  folder:pixiv/2024  date:>2024-01-01  size:>1920x1080
-    sort:newest|oldest|random|random_seed|added|size
+    characters:>=2  people:3  rating:safe  folder:pixiv/2024  date:>2024-01-01
+    size:>1920x1080  size:>2mb  fav:true  dup:true  missing:true
+    sort:newest|oldest|added|added_asc|size|width|name|id|random|random_seed  seed:42
 
 Aliases and implications are honoured: a term that resolves to a series tag matches every
-image carrying any character of that series.
+image carrying any character of that series, and searching ``b`` also finds images tagged
+with any ``a`` that implies ``b``.
+
+Pagination is keyset-only (spec section 4: no OFFSET at 100k+ images): the cursor carries
+the last row's sort value and id.
 """
 
 from __future__ import annotations
@@ -17,16 +22,17 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import random
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 
-from sqlalchemy import BigInteger, Select, and_, cast, func, or_, select
+from sqlalchemy import BigInteger, Select, and_, case, cast, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.enums import DetectionStatus, PathFlag, TagCategory
+from app.enums import PathFlag, TagCategory, TagStatus
 from app.models import (
-    Detection,
     Image,
     ImagePath,
     ImageTag,
@@ -41,12 +47,23 @@ MAX_CLAUSES = 64
 
 # WD14's four rating heads, ordered by how permissive a viewing context they allow.
 RATING_LEVELS = ("general", "sensitive", "questionable", "explicit")
+# booru shorthands: Danbooru's g/s/q/e, and the older "safe"
+RATING_ALIASES = {
+    "g": "general",
+    "safe": "general",
+    "sfw": "general",
+    "s": "sensitive",
+    "q": "questionable",
+    "e": "explicit",
+    "nsfw": "explicit",
+}
 
 FIELDS = {
     "tag",
     "general",
     "character",
     "characters",
+    "people",
     "series",
     "artist",
     "rating",
@@ -61,6 +78,7 @@ FIELDS = {
     "pixels",
     "id",
     "fav",
+    "dup",
     "missing",
     "sort",
     "seed",
@@ -72,7 +90,7 @@ _TOKEN_RE = re.compile(r"\(|\)|[^\s()]+")
 
 
 class QueryError(ValueError):
-    """Raised for malformed queries; surfaced to the UI as a 400 with the token offset."""
+    """Raised for malformed queries; surfaced to the UI as a 400."""
 
 
 @dataclass
@@ -99,6 +117,11 @@ class ParsedQuery:
 
     def is_empty(self) -> bool:
         return not self.terms
+
+
+def normalize_rating(value: str) -> str:
+    value = value.strip().lower()
+    return RATING_ALIASES.get(value, value)
 
 
 def tokenize(text: str) -> list[str]:
@@ -153,11 +176,24 @@ def parse_query(text: str) -> ParsedQuery:
             terms = _flatten_or(stack.pop())
             if not terms:
                 raise QueryError("Empty group '()'")
-            if frame_negate.pop() or pending_negate:
-                for term in terms:
-                    term.negated = not term.negated
-                pending_negate = False
-            stack[-1].extend(terms)
+            negate = frame_negate.pop() or pending_negate
+            pending_negate = False
+            if negate:
+                if len(terms) == 1 and isinstance(terms[0], Term) or len(terms) == 1:
+                    terms[0].negated = not terms[0].negated
+                    stack[-1].append(terms[0])
+                elif all(isinstance(t, Term) for t in terms):
+                    # -(a b): NOT (a AND b) == (-a or -b)
+                    for term in terms:
+                        term.negated = not term.negated
+                    stack[-1].append(OrGroup(list(terms)))
+                else:
+                    raise QueryError(
+                        "Negating a group that mixes AND and OR is not supported; "
+                        "split it into separate -( ... ) groups"
+                    )
+            else:
+                stack[-1].extend(terms)
             continue
 
         negated = pending_negate
@@ -256,16 +292,53 @@ class Resolved:
     found: bool
 
 
-def resolve_tag(session: Session, name: str) -> Resolved:
-    """Resolve a query term to tag ids, following aliases, merges, and series membership."""
-    needle = name.lower().replace(" ", "_")
-    tag = session.execute(select(Tag).where(func.lower(Tag.name) == needle)).scalar_one_or_none()
+_SPECIFICITY = case(
+    (Tag.category == TagCategory.character, 0),
+    (Tag.category == TagCategory.artist, 1),
+    (Tag.category == TagCategory.series, 2),
+    (Tag.category == TagCategory.general, 3),
+    else_=4,
+)
+
+
+def _lookup(session: Session, needle: str, category: TagCategory | None) -> Tag | None:
+    stmt = select(Tag).where(func.lower(Tag.name) == needle)
+    if category is not None:
+        stmt = stmt.where(Tag.category == category)
+    tag = session.execute(stmt.order_by(_SPECIFICITY, Tag.id).limit(1)).scalar_one_or_none()
     if tag is None:
-        tag = session.execute(
+        stmt = (
             select(Tag)
             .join(TagAlias, TagAlias.tag_id == Tag.id)
             .where(func.lower(TagAlias.alias) == needle)
-        ).scalar_one_or_none()
+        )
+        if category is not None:
+            stmt = stmt.where(Tag.category == category)
+        tag = session.execute(stmt.order_by(_SPECIFICITY, Tag.id).limit(1)).scalar_one_or_none()
+    return tag
+
+
+def _implying(session: Session, tag_ids: set[int]) -> set[int]:
+    """Every tag that (transitively) implies one of ``tag_ids``."""
+    found: set[int] = set()
+    frontier = set(tag_ids)
+    for _depth in range(8):  # implication chains are short; the cap guards against cycles
+        if not frontier:
+            break
+        rows = set(
+            session.execute(
+                select(TagImplication.tag_id).where(TagImplication.implied_tag_id.in_(frontier))
+            ).scalars()
+        )
+        frontier = rows - found - tag_ids
+        found |= rows
+    return found
+
+
+def resolve_tag(session: Session, name: str, category: TagCategory | None = None) -> Resolved:
+    """Resolve a query term to tag ids, following aliases, merges, implications and series."""
+    needle = name.lower().replace(" ", "_")
+    tag = _lookup(session, needle, category)
 
     # Merged tags redirect to their survivor.
     seen: set[int] = set()
@@ -273,31 +346,22 @@ def resolve_tag(session: Session, name: str) -> Resolved:
         seen.add(tag.id)
         tag = session.get(Tag, tag.merged_into_id)
 
-    ids: list[int] = []
+    ids: set[int] = set()
     series_ids: list[int] = []
     if tag is not None:
-        ids.append(tag.id)
+        ids.add(tag.id)
         if tag.category == TagCategory.series:
             # "searching a series includes its characters"
             series_ids.append(tag.id)
-            ids.extend(
+            ids.update(
                 session.execute(select(Tag.id).where(Tag.series_tag_id == tag.id)).scalars().all()
             )
-        elif tag.series_tag_id:
-            # Recorded for the UI breadcrumb; deliberately *not* expanded, or searching a
-            # character would return every other character in its series.
-            series_ids.append(tag.series_tag_id)
-        ids.extend(
-            session.execute(
-                select(TagImplication.implied_tag_id).where(TagImplication.tag_id == tag.id)
-            )
-            .scalars()
-            .all()
-        )
+        # booru semantics: a -> b means every a is also a b, so searching b includes a.
+        ids |= _implying(session, ids)
 
     return Resolved(
-        tag_ids=sorted(set(ids)),
-        series_ids=sorted(set(series_ids)),
+        tag_ids=sorted(ids),
+        series_ids=series_ids,
         name=tag.name if tag else name,
         found=tag is not None,
     )
@@ -306,13 +370,14 @@ def resolve_tag(session: Session, name: str) -> Resolved:
 # --------------------------------------------------------------------------- compilation
 
 
-def _tag_exists(tag_ids: list[int], *, category: str | None = None) -> Select:
-    # select(ImageTag.id), not count(): an aggregate always yields a row, which would
-    # make EXISTS true even when nothing matched.
+def _tag_exists(tag_ids: list[int], *, category: str | None = None):
+    # Only confirmed links count: suggestions live in the review queue until a human (or a
+    # high-confidence match) confirms them. select(id), not count(): an aggregate always
+    # yields a row, which would make EXISTS true even when nothing matched.
     stmt = (
         select(ImageTag.id)
         .where(ImageTag.image_id == Image.id)
-        .where(ImageTag.status != "rejected")
+        .where(ImageTag.status == TagStatus.confirmed)
         .where(ImageTag.tag_id.in_(tag_ids))
     )
     if category:
@@ -322,32 +387,16 @@ def _tag_exists(tag_ids: list[int], *, category: str | None = None) -> Select:
     return stmt.exists()
 
 
-def _character_exists(tag_ids: list[int]) -> Select:
-    """Characters may come from confirmed detections as well as materialised tags."""
-    from_tag = (
-        select(ImageTag.id)
-        .where(ImageTag.image_id == Image.id, ImageTag.tag_id.in_(tag_ids))
-        .where(ImageTag.status != "rejected")
-    ).exists()
-    from_detection = (
-        select(Detection.id)
-        .where(Detection.image_id == Image.id)
-        .where(Detection.character_tag_id.in_(tag_ids))
-        .where(Detection.status.in_([DetectionStatus.confirmed, DetectionStatus.suggested]))
-    ).exists()
-    return or_(from_tag, from_detection)
-
-
-def _series_exists(series_ids: list[int]) -> Select:
+def _series_exists(series_ids: list[int]):
     return (
         select(ImageTag.id)
         .join(Tag, Tag.id == ImageTag.tag_id)
         .where(ImageTag.image_id == Image.id, Tag.series_tag_id.in_(series_ids))
-        .where(ImageTag.status != "rejected")
+        .where(ImageTag.status == TagStatus.confirmed)
     ).exists()
 
 
-def _path_exists(condition) -> Select:
+def _path_exists(condition):
     """Match against any known path of the image (moves leave old rows behind)."""
     return (select(ImagePath.id).where(ImagePath.image_id == Image.id, condition)).exists()
 
@@ -360,22 +409,22 @@ def _parse_date(value: str) -> datetime:
             return datetime(int(value[:4]), int(value[5:]), 1, tzinfo=UTC)
         return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=UTC)
     except ValueError as exc:
-        raise QueryError(f"Invalid date '{value}'") from exc
+        raise QueryError(f"Invalid date '{value}' (use YYYY, YYYY-MM or YYYY-MM-DD)") from exc
 
 
-def _compare(column, op: str | None, value, as_date: bool = False):
-    if as_date and isinstance(value, str):
-        value = _parse_date(value)
-    if op in (">", ">="):
-        return column >= value if op == ">=" else column > value
-    if op in ("<", "<="):
-        return column <= value if op == "<=" else column < value
-    if op == "=":
-        return column == value
+def _compare(column, op: str | None, value):
+    if op == ">":
+        return column > value
+    if op == ">=":
+        return column >= value
+    if op == "<":
+        return column < value
+    if op == "<=":
+        return column <= value
     return column == value
 
 
-def _numeric_term(term: Term):
+def _numeric_term(term: Term) -> float:
     try:
         return float(term.value)
     except ValueError as exc:
@@ -386,11 +435,11 @@ def _size_term(term: Term):
     match = _SIZE_RE.match(term.value)
     if match:
         w, h = int(match.group(1)), int(match.group(2))
-        return or_(
-            and_(Image.width >= w, Image.height >= h)
-            if term.op in (">", ">=", None)
-            else and_(Image.width <= w, Image.height <= h)
-        )
+        if term.op in ("<", "<="):
+            return and_(Image.width <= w, Image.height <= h)
+        if term.op in (">", ">=", None):
+            return and_(Image.width >= w, Image.height >= h)
+        return and_(Image.width == w, Image.height == h)
     # "size:5mb" / "size:>100000" -> bytes
     value = term.value.lower().strip()
     multiplier = 1
@@ -409,10 +458,24 @@ def _like_escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
 
 
+def _truthy(value: str) -> bool:
+    return value.lower() in ("true", "1", "yes", "y")
+
+
+def library_prefix(value: str) -> str:
+    """``pixiv/2024`` -> ``/library/pixiv/2024`` (absolute container paths pass through)."""
+    root = str(settings.library_path).replace("\\", "/").rstrip("/")
+    value = value.replace("\\", "/").strip()
+    if value.startswith(root + "/") or value == root:
+        return value
+    return f"{root}/{value.lstrip('/')}"
+
+
 def rating_ceiling(level: str) -> tuple[str, ...]:
     """Every rating level at or below ``level`` (safe mode = up to the configured ceiling)."""
+    level = normalize_rating(level)
     if level not in RATING_LEVELS:
-        raise QueryError(f"rating must be one of: {', '.join(RATING_LEVELS)}")
+        raise QueryError(f"rating must be one of: {', '.join(RATING_LEVELS)} (or safe/g/s/q/e)")
     return RATING_LEVELS[: RATING_LEVELS.index(level) + 1]
 
 
@@ -434,90 +497,86 @@ def build_filters(session: Session, parsed: ParsedQuery, *, rating_max: str | No
             resolved = resolve_tag(session, term.value)
             if not resolved.found:
                 parsed.warnings.append(f"Unknown tag '{term.value}'")
-                # Still allow literal matching so typos don't silently return everything.
-                return _tag_exists([-1])
-            parts = []
-            if resolved.tag_ids:
-                parts.append(_tag_exists(resolved.tag_ids))
+                return _tag_exists([-1])  # typos must not silently return everything
+            parts = [_tag_exists(resolved.tag_ids)]
             if resolved.series_ids:
                 parts.append(_series_exists(resolved.series_ids))
-            return or_(*parts) if parts else _tag_exists([-1])
+            return or_(*parts)
 
         if term.field == "general":
-            resolved = resolve_tag(session, term.value)
+            resolved = resolve_tag(session, term.value, TagCategory.general)
             return _tag_exists(resolved.tag_ids or [-1], category=TagCategory.general)
 
         if term.field == "character":
-            resolved = resolve_tag(session, term.value)
+            resolved = resolve_tag(session, term.value, TagCategory.character)
+            if not resolved.found:
+                resolved = resolve_tag(session, term.value, TagCategory.series)
             if not resolved.found:
                 parsed.warnings.append(f"Unknown character '{term.value}'")
-            if resolved.series_ids and not resolved.tag_ids:
-                return _series_exists(resolved.series_ids)
-            return _character_exists(resolved.tag_ids or [-1])
+            if resolved.series_ids:
+                return or_(
+                    _tag_exists(resolved.tag_ids or [-1]), _series_exists(resolved.series_ids)
+                )
+            return _tag_exists(resolved.tag_ids or [-1])
 
         if term.field == "characters":
-            op = term.op or ">="
+            # Distinct confirmed characters on the image, from any source.
             count = (
-                select(func.count(func.distinct(Detection.character_tag_id)))
-                .where(Detection.image_id == Image.id)
-                .where(Detection.character_tag_id.isnot(None))
-                .where(Detection.status.in_([DetectionStatus.confirmed, DetectionStatus.suggested]))
+                select(func.count(func.distinct(ImageTag.tag_id)))
+                .join(Tag, Tag.id == ImageTag.tag_id)
+                .where(ImageTag.image_id == Image.id)
+                .where(ImageTag.status == TagStatus.confirmed)
+                .where(Tag.category == TagCategory.character)
                 .scalar_subquery()
             )
-            return _compare(count, op, int(_numeric_term(term)))
+            return _compare(count, term.op or "=", int(_numeric_term(term)))
+
+        if term.field == "people":
+            return _compare(Image.person_count, term.op or "=", int(_numeric_term(term)))
 
         if term.field == "series":
-            series = session.execute(
-                select(Tag).where(
-                    func.lower(Tag.name) == term.value.lower(),
-                    Tag.category == TagCategory.series,
-                )
-            ).scalar_one_or_none()
-            if series is None:
+            resolved = resolve_tag(session, term.value, TagCategory.series)
+            if not resolved.found:
                 parsed.warnings.append(f"Unknown series '{term.value}'")
-                return _series_exists([-1])
-            tag_ids = list(
-                session.execute(select(Tag.id).where(Tag.series_tag_id == series.id))
-                .scalars()
-                .all()
-            )
-            parts = [_series_exists([series.id])]
-            if tag_ids:
-                parts.append(_tag_exists(tag_ids))
-            return or_(*parts)
+                return _tag_exists([-1])
+            return or_(_tag_exists(resolved.tag_ids), _series_exists(resolved.series_ids))
 
         if term.field == "artist":
-            resolved = resolve_tag(session, term.value)
+            resolved = resolve_tag(session, term.value, TagCategory.artist)
             if not resolved.found:
                 parsed.warnings.append(f"Unknown artist '{term.value}'")
             return _tag_exists(resolved.tag_ids or [-1], category=TagCategory.artist)
 
         if term.field == "rating":
-            value = term.value.lower()
+            value = normalize_rating(term.value)
             allowed = rating_ceiling(value)
             if term.op in ("<", "<="):
-                return Image.rating.in_(allowed)
+                return Image.rating.in_(allowed if term.op == "<=" else allowed[:-1] or ("",))
             if term.op in (">", ">="):
-                return Image.rating.in_(RATING_LEVELS[RATING_LEVELS.index(value) :])
+                above = RATING_LEVELS[RATING_LEVELS.index(value) :]
+                return Image.rating.in_(above if term.op == ">=" else above[1:] or ("",))
             return Image.rating == value
 
         if term.field == "folder":
-            pattern = _like_escape(term.value)
-            return _path_exists(ImagePath.path.like(f"{pattern}%"))
+            # Written relative to the library ("pixiv/2024"); container paths work too.
+            pattern = _like_escape(library_prefix(term.value))
+            return _path_exists(ImagePath.path.like(f"{pattern}%", escape="\\"))
 
-        if term.field == "path":
+        if term.field in ("path", "name"):
             pattern = _like_escape(term.value)
-            return _path_exists(ImagePath.path.like(f"%{pattern}%"))
-
-        if term.field == "name":
-            pattern = _like_escape(term.value)
-            return _path_exists(ImagePath.path.like(f"%{pattern}%"))
+            return _path_exists(ImagePath.path.like(f"%{pattern}%", escape="\\"))
 
         if term.field == "date":
-            return _path_exists(_compare(ImagePath.mtime, term.op, term.value, as_date=True))
+            # file modification time (epoch seconds, newest across the image's paths)
+            moment = _parse_date(term.value).timestamp()
+            if term.op is None:
+                span = {4: 366, 7: 31}.get(len(term.value), 1) * 86400
+                return and_(Image.file_mtime >= moment, Image.file_mtime < moment + span)
+            return _compare(Image.file_mtime, term.op, moment)
 
         if term.field == "added":
-            return _compare(Image.added_at, term.op, term.value, as_date=True)
+            moment = _parse_date(term.value)
+            return _compare(Image.added_at, term.op or ">=", moment)
 
         if term.field == "size":
             return _size_term(term)
@@ -530,16 +589,17 @@ def build_filters(session: Session, parsed: ParsedQuery, *, rating_max: str | No
             return _compare(Image.width * Image.height, term.op, _numeric_term(term))
 
         if term.field == "id":
-            return Image.id == int(_numeric_term(term))
+            return _compare(Image.id, term.op, int(_numeric_term(term)))
 
         if term.field == "fav":
-            if term.value.lower() not in ("true", "1", "yes"):
-                raise QueryError("fav expects true")
-            return Image.favorite.is_(True)
+            return Image.favorite.is_(_truthy(term.value))
+
+        if term.field == "dup":
+            return Image.dup_group.isnot(None) if _truthy(term.value) else Image.dup_group.is_(None)
 
         if term.field == "missing":
-            flag = _path_exists(ImagePath.flag == PathFlag.missing)
-            return flag if term.value.lower() in ("true", "1", "yes") else ~flag
+            ok = _path_exists(ImagePath.flag == PathFlag.ok)
+            return ~ok if _truthy(term.value) else ok
 
         raise QueryError(f"Unsupported field '{term.field}'")
 
@@ -548,13 +608,9 @@ def build_filters(session: Session, parsed: ParsedQuery, *, rating_max: str | No
 
     for item in parsed.terms:
         if isinstance(item, OrGroup):
-            parts = []
-            for sub in item.terms:
-                if isinstance(sub, OrGroup):
-                    continue
-                parts.append(term_expression(sub))
+            parts = [wrap(sub, term_expression(sub)) for sub in item.terms]
             expr = or_(*parts) if parts else True
-            clauses.append(wrap(item, expr))
+            clauses.append(~expr if item.negated else expr)
         else:
             clauses.append(wrap(item, term_expression(item)))
 
@@ -565,33 +621,30 @@ def build_filters(session: Session, parsed: ParsedQuery, *, rating_max: str | No
     return clauses
 
 
-# Sorting by file date or path needs the image's *current* path, which lives in image_paths.
-# A correlated scalar subquery keeps that a filterable/orderable expression rather than a
-# join that would multiply rows.
-_latest_mtime = (
-    select(func.max(ImagePath.mtime))
-    .where(ImagePath.image_id == Image.id)
-    .correlate(Image)
-    .scalar_subquery()
-)
-_first_path = (
+# --------------------------------------------------------------------------- sorting / cursors
+
+# Sorting by path needs the image's current path, which lives in image_paths. A correlated
+# scalar subquery keeps that an orderable expression rather than a row-multiplying join.
+_first_path = func.coalesce(
     select(func.min(ImagePath.path))
     .where(ImagePath.image_id == Image.id)
     .correlate(Image)
-    .scalar_subquery()
+    .scalar_subquery(),
+    "",
 )
 
-SORTS: dict[str, tuple] = {
-    # expression, ascending
-    "newest": (_latest_mtime, False),
-    "oldest": (_latest_mtime, True),
-    "added": (Image.added_at, False),
-    "added_asc": (Image.added_at, True),
-    "name": (_first_path, True),
-    "path": (_first_path, True),
-    "size": (Image.size_bytes, False),
-    "width": (Image.width, False),
-    "id": (Image.id, True),
+# name -> (expression, ascending, cursor value kind)
+SORTS: dict[str, tuple[Any, bool, str]] = {
+    "newest": (Image.file_mtime, False, "float"),
+    "oldest": (Image.file_mtime, True, "float"),
+    # ids are assigned when a file is first indexed, so id order *is* "date added"
+    "added": (Image.id, False, "int"),
+    "added_asc": (Image.id, True, "int"),
+    "name": (_first_path, True, "str"),
+    "path": (_first_path, True, "str"),
+    "size": (Image.size_bytes, False, "int"),
+    "width": (Image.width, False, "int"),
+    "id": (Image.id, True, "int"),
 }
 
 # Knuth multiplicative hash: deterministic pseudo-random ordering that works on both
@@ -604,29 +657,54 @@ def _random_key(seed: int):
     return func.mod(cast(Image.id, BigInteger) * _HASH_MUL + int(seed), _HASH_MOD)
 
 
-def _sort_spec(parsed: ParsedQuery) -> tuple[list, bool]:
-    """Return (ORDER BY expressions, ascending)."""
+def sort_spec(parsed: ParsedQuery) -> tuple[Any, bool, str]:
+    """(sort expression, ascending, value kind) for the parsed query."""
     sort = parsed.sort or "newest"
     if sort in ("random", "random_seed"):
-        return [_random_key(parsed.seed or 0).asc(), Image.id.asc()], True
+        if parsed.seed is None:
+            parsed.seed = random.randint(1, 2**31 - 1)  # carried in the cursor
+        return _random_key(parsed.seed), True, "int"
     if sort not in SORTS:
-        raise QueryError(f"Unknown sort '{sort}'. Try: {', '.join(sorted(SORTS))}")
-    column, ascending = SORTS[sort]
-    order = column.asc() if ascending else column.desc()
-    tie = Image.id.asc() if ascending else Image.id.desc()
-    return [order, tie], ascending
+        raise QueryError(f"Unknown sort '{sort}'. Try: {', '.join(sorted(SORTS))}, random")
+    return SORTS[sort]
 
 
-def apply_sort(stmt: Select, parsed: ParsedQuery) -> Select:
-    order, _ascending = _sort_spec(parsed)
-    return stmt.order_by(*order)
+def _encode_value(value: Any, kind: str) -> Any:
+    if value is None:
+        return None
+    if kind == "datetime":
+        return value.isoformat() if hasattr(value, "isoformat") else str(value)
+    if kind == "float":
+        return float(value)
+    if kind == "int":
+        return int(value)
+    return str(value)
 
 
-def encode_cursor(row: Image, parsed: ParsedQuery, offset: int) -> str:
-    """Opaque "next page" token. Keyset for the id sort, offset for everything else."""
-    payload: dict = {"off": offset + 1, "sort": parsed.sort or "newest"}
-    if (parsed.sort or "newest") == "id":
-        payload["id"] = row.id
+def _decode_value(value: Any, kind: str) -> Any:
+    if value is None:
+        return None
+    if kind == "datetime":
+        try:
+            return datetime.fromisoformat(str(value))
+        except ValueError as exc:
+            raise QueryError("Invalid cursor") from exc
+    if kind == "float":
+        return float(value)
+    if kind == "int":
+        return int(value)
+    return str(value)
+
+
+def encode_cursor(row: Image, sort_value: Any, parsed: ParsedQuery) -> str:
+    """Opaque "next page" token: (sort, seed, last sort value, last id)."""
+    _expr, _asc, kind = sort_spec(parsed)
+    payload = {
+        "s": parsed.sort or "newest",
+        "seed": parsed.seed,
+        "v": _encode_value(sort_value, kind),
+        "id": int(row.id),
+    }
     return base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
 
 
@@ -635,9 +713,9 @@ def decode_cursor(cursor: str | None) -> dict | None:
         return None
     try:
         data = json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
-    except (ValueError, binascii.Error) as exc:
+    except (ValueError, binascii.Error, UnicodeDecodeError) as exc:
         raise QueryError("Invalid cursor") from exc
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or "id" not in data:
         raise QueryError("Invalid cursor")
     return data
 
@@ -646,9 +724,23 @@ def apply_cursor(stmt: Select, parsed: ParsedQuery, cursor: str | None) -> Selec
     data = decode_cursor(cursor)
     if not data:
         return stmt
-    if (parsed.sort or "newest") == "id" and data.get("id") is not None:
-        return stmt.where(Image.id > int(data["id"]))
-    return stmt.offset(int(data.get("off", 0)))
+    if data.get("s") != (parsed.sort or "newest"):
+        raise QueryError("Cursor does not belong to this sort order")
+    if data.get("seed") is not None:
+        parsed.seed = int(data["seed"])
+    expr, ascending, kind = sort_spec(parsed)
+    value = _decode_value(data.get("v"), kind)
+    last_id = int(data["id"])
+    if ascending:
+        return stmt.where(or_(expr > value, and_(expr == value, Image.id > last_id)))
+    return stmt.where(or_(expr < value, and_(expr == value, Image.id < last_id)))
+
+
+def apply_sort(stmt: Select, parsed: ParsedQuery) -> Select:
+    expr, ascending, _kind = sort_spec(parsed)
+    if ascending:
+        return stmt.order_by(expr.asc(), Image.id.asc())
+    return stmt.order_by(expr.desc(), Image.id.desc())
 
 
 def search_statement(
@@ -658,8 +750,14 @@ def search_statement(
     *,
     rating_max: str | None = None,
 ) -> Select:
+    """``SELECT image, sort_key ...``; ``.scalars()`` still yields the Image rows."""
     filters = build_filters(session, parsed, rating_max=rating_max)
-    stmt = select(Image)
+    if cursor:
+        data = decode_cursor(cursor)
+        if data and data.get("seed") is not None:
+            parsed.seed = int(data["seed"])
+    expr, _asc, _kind = sort_spec(parsed)
+    stmt = select(Image, expr.label("sort_key"))
     if filters:
         stmt = stmt.where(and_(*filters))
     stmt = apply_cursor(stmt, parsed, cursor)
@@ -674,48 +772,63 @@ def count_matches(session: Session, parsed: ParsedQuery, *, rating_max: str | No
     return int(session.execute(stmt).scalar_one())
 
 
+# --------------------------------------------------------------------------- autocomplete
+
+_PREFIXED = ("character", "artist", "series")
+
+
 def autocomplete(session: Session, prefix: str, *, limit: int = 10) -> list[dict]:
     """Tag suggestions with live match counts, for the search box."""
-    prefix = (prefix or "").lower().replace(" ", "_")
+    prefix = (prefix or "").strip().lower().replace(" ", "_")
+    category: TagCategory | None = None
+    if ":" in prefix:
+        field_name, _, rest = prefix.partition(":")
+        if field_name in _PREFIXED:
+            category, prefix = TagCategory(field_name), rest
     if not prefix:
         return []
+    pattern = _like_escape(prefix) + "%"
 
-    rows = session.execute(
+    stmt = (
         select(Tag, TagCount.total)
         .outerjoin(TagCount, TagCount.tag_id == Tag.id)
-        .where(func.lower(Tag.name).like(f"{prefix}%"))
-        .order_by(func.coalesce(TagCount.total, 0).desc(), Tag.name)
-        .limit(limit)
+        .where(func.lower(Tag.name).like(pattern, escape="\\"))
+        .where(Tag.merged_into_id.is_(None))
+    )
+    if category is not None:
+        stmt = stmt.where(Tag.category == category)
+    rows = session.execute(
+        stmt.order_by(func.coalesce(TagCount.total, 0).desc(), Tag.name).limit(limit)
     ).all()
 
-    out = [
-        {
-            "name": tag.name,
-            "category": tag.category,
-            "usage": int(total or 0),
+    def entry(name: str, tag: Tag, usage: int, alias_of: str | None = None) -> dict:
+        cat = tag.category.value
+        item = {
+            "name": name,
+            "category": cat,
+            "usage": usage,
             # A field prefix is only useful for the fields the grammar actually supports.
-            "prefix": f"{tag.category}:"
-            if tag.category in ("character", "artist", "series")
-            else "",
+            "prefix": f"{cat}:" if cat in _PREFIXED else "",
         }
-        for tag, total in rows
-    ]
-    aliases = session.execute(
-        select(TagAlias, Tag)
+        if alias_of:
+            item["alias_of"] = alias_of
+        return item
+
+    out = [entry(tag.name, tag, int(total or 0)) for tag, total in rows]
+    seen = {item["name"] for item in out}
+    alias_stmt = (
+        select(TagAlias, Tag, TagCount.total)
         .join(Tag, Tag.id == TagAlias.tag_id)
-        .where(func.lower(TagAlias.alias).like(f"{prefix}%"))
-        .limit(limit)
-    ).all()
-    for alias, tag in aliases:
-        out.append(
-            {
-                "name": alias.alias,
-                "category": tag.category,
-                "usage": 0,
-                "prefix": f"{tag.category}:"
-                if tag.category in ("character", "artist", "series")
-                else "",
-                "alias_of": tag.name,
-            }
-        )
+        .outerjoin(TagCount, TagCount.tag_id == Tag.id)
+        .where(func.lower(TagAlias.alias).like(pattern, escape="\\"))
+    )
+    if category is not None:
+        alias_stmt = alias_stmt.where(Tag.category == category)
+    for alias, tag, total in session.execute(alias_stmt.limit(limit)).all():
+        if tag.name in seen:
+            continue
+        # Insert the canonical name (what the search understands), show the alias as a hint.
+        out.append(entry(tag.name, tag, int(total or 0), alias_of=alias.alias))
+        seen.add(tag.name)
+    out.sort(key=lambda item: -item["usage"])
     return out[:limit]

@@ -1,0 +1,204 @@
+// Typed client for the FastAPI backend. Same origin; cookies carry the session.
+
+export type Rating = "general" | "sensitive" | "questionable" | "explicit";
+export const RATINGS: Rating[] = ["general", "sensitive", "questionable", "explicit"];
+
+export type ImageItem = {
+  id: number;
+  path: string | null;
+  width: number;
+  height: number;
+  rating: Rating;
+  favorite: boolean;
+  person_count: number;
+  dup_group: string | null;
+  missing: boolean;
+  size_bytes: number | null;
+  format: string | null;
+};
+
+export type SearchPage = {
+  items: ImageItem[];
+  total: number;
+  next_cursor: string | null;
+  parsed_warnings: string[];
+  seed: number | null;
+};
+
+export type TagRef = { id: number; name: string; category: string; source?: string | null };
+
+export type DetectionItem = {
+  id: number;
+  image_id: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  status: "unassigned" | "suggested" | "confirmed" | "rejected" | "ignored";
+  source: string | null;
+  confidence: number | null;
+  detector: string | null;
+  detector_score: number | null;
+  character_tag_id: number | null;
+  character: string | null;
+  weak_label: string | null;
+  cluster_id: number | null;
+  has_embedding: boolean;
+};
+
+export type ImageDetail = ImageItem & {
+  tags: Record<string, TagRef[]>;
+  suggested_tags: Record<string, TagRef[]>;
+  detections: DetectionItem[];
+  collections: string[];
+  similar: number[];
+  versions: number[];
+  exif: Record<string, string>;
+  paths: Array<{ path: string; flag: string; size_bytes: number; mtime: number; error: string | null }>;
+  tag_model: string | null;
+  detect_model: string | null;
+};
+
+export type ClusterItem = {
+  id: number;
+  size: number;
+  image_count: number;
+  state: "new" | "named" | "ignored";
+  cohesion: number | null;
+  suggested_name: string | null;
+  suggested_score: number | null;
+  review_needed: number;
+  named_tag_id: number | null;
+  named_tag: string | null;
+  samples: Array<{ detection_id: number; image_id: number }>;
+  sample_image_ids: number[];
+};
+
+export type ClusterDetail = ClusterItem & { detections: DetectionItem[] };
+
+export type InboxItem = {
+  detection: DetectionItem;
+  image: ImageItem;
+  cluster: ClusterItem | null;
+  candidates: Array<{ id: number; name: string; confidence: number }>;
+};
+
+export type Suggestion = {
+  name: string;
+  category: string;
+  usage: number;
+  prefix: string;
+  alias_of?: string;
+};
+
+export type Config = {
+  version: string;
+  auth_mode: "none" | "password" | "proxy-header";
+  needs_setup: boolean;
+  safe_mode_default: boolean;
+  safe_rating_ceiling: Rating;
+  safe_mode_style: "hide" | "blur";
+  thumb_size: number;
+  preview_size: number;
+  inbox_min_size: number;
+  sorts: string[];
+  tag_categories: string[];
+};
+
+export type Job = {
+  id: number;
+  type: string;
+  status: string;
+  priority: number;
+  attempts: number;
+  max_attempts: number;
+  error: string | null;
+  progress_done: number;
+  progress_total: number;
+  eta_seconds: number | null;
+  created_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+};
+
+export type Character = {
+  id: number;
+  name: string;
+  display_name: string | null;
+  count: number;
+  series: number | null;
+  sample_image_ids: number[];
+};
+
+export type TagRow = {
+  id: number;
+  name: string;
+  category: string;
+  display_name: string | null;
+  series_tag_id: number | null;
+  total: number;
+  confirmed: number;
+  suggested: number;
+};
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+// Fired on any 401 so the shell can show the login page instead of broken screens.
+export const authEvents = new EventTarget();
+
+export async function api<T>(path: string, init?: RequestInit & { json?: unknown }): Promise<T> {
+  const { json, ...rest } = init ?? {};
+  const response = await fetch(path, {
+    credentials: "same-origin",
+    ...rest,
+    headers: { ...(json !== undefined ? { "Content-Type": "application/json" } : {}), ...rest.headers },
+    body: json !== undefined ? JSON.stringify(json) : rest.body,
+  });
+  if (response.status === 401) authEvents.dispatchEvent(new Event("unauthorized"));
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    const detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail ?? "");
+    throw new ApiError(response.status, detail || `${response.status} ${response.statusText}`);
+  }
+  if (response.status === 204) return undefined as T;
+  return response.json() as Promise<T>;
+}
+
+export const post = <T>(path: string, json?: unknown) => api<T>(path, { method: "POST", json: json ?? {} });
+export const del = <T>(path: string) => api<T>(path, { method: "DELETE" });
+
+export const thumbUrl = (id: number, size = 256) => `/thumbs/${id}/${size}`;
+export const cropUrl = (imageId: number, detectionId: number, size = 224) =>
+  `/thumbs/${imageId}/crop/${detectionId}?size=${size}`;
+export const fileUrl = (id: number, download = false) => `/api/images/${id}/file${download ? "?download=true" : ""}`;
+
+export const pretty = (name: string) => name.replaceAll("_", " ");
+
+export function ratingAbove(rating: Rating, ceiling: Rating): boolean {
+  return RATINGS.indexOf(rating) > RATINGS.indexOf(ceiling);
+}
+
+export function formatBytes(n: number | null | undefined): string {
+  if (!n) return "—";
+  const units = ["B", "KB", "MB", "GB"];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v.toFixed(v >= 10 || i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+export function formatEta(hours: number | null | undefined): string {
+  if (hours == null) return "";
+  if (hours < 1) return `~${Math.max(1, Math.round(hours * 60))} min left`;
+  if (hours < 48) return `~${hours.toFixed(1)} h left`;
+  return `~${(hours / 24).toFixed(1)} days left`;
+}

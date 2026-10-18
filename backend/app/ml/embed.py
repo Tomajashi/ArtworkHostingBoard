@@ -102,13 +102,14 @@ class CcipEmbedder:
         )
 
     def _preprocess(self, image: Image.Image) -> np.ndarray:
+        """Same as ``imgutils.metrics.ccip._preprocess_image``: CHW, CLIP mean/std."""
         img = image.convert("RGB").resize(
             (self.input_size, self.input_size), Image.Resampling.BILINEAR
         )
-        data = np.asarray(img, dtype=np.float32) / 255.0
+        data = np.asarray(img, dtype=np.float32).transpose(2, 0, 1) / 255.0  # HWC -> CHW
         mean = np.asarray(CCIP_MEAN, dtype=np.float32)[:, None, None]
         std = np.asarray(CCIP_STD, dtype=np.float32)[:, None, None]
-        return np.transpose((data - mean) / std, (2, 0, 1))
+        return (data - mean) / std
 
     def embed(self, images: list[Image.Image]) -> np.ndarray:
         if not images:
