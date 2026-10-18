@@ -12,7 +12,7 @@ It covers the two common layouts, every way of reaching the NAS, GPUs, and day-2
 - [7. Reverse proxy and login](#7-reverse-proxy-and-login)
 - [8. Keeping the NAS responsive](#8-keeping-the-nas-responsive)
 - [9. Operations: updates, backups, offline models](#9-operations)
-- [9b. Deleting duplicates](#9b-deleting-duplicates)
+- [9b. Deleting artwork and duplicates](#9b-deleting-artwork-and-duplicates)
 - [10. Troubleshooting](#10-troubleshooting)
 
 ---
@@ -396,7 +396,18 @@ library path, readability, uid/gid and inference providers.
 open the report from the data folder. Calibrate assignment thresholds from your own named
 characters any time with **Settings → Calibrate from my data**.
 
-## 9b. Deleting duplicates
+## 9b. Deleting artwork and duplicates
+
+To delete artwork you are looking at, select it in the library (Ctrl/⌘-click or
+Shift-click, then **Delete…** in the selection bar) or open it and press **Delete…** (or
+the `Del` key). Every copy of it leaves its folder on the NAS, together with a `.json`
+metadata file next to it. You choose:
+
+- **Move to the NAS trash** (default): the files go to `.artwork-board-trash/` on the share
+  and can be restored from **Duplicates → Trash**.
+- **Delete permanently**: the files are erased from the NAS right away and the artwork
+  leaves the library (tags, character crops, collections). This cannot be undone, apart
+  from NAS snapshots (see below).
 
 The **Duplicates** page has three lists:
 

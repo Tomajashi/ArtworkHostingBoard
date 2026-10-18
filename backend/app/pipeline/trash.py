@@ -17,7 +17,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from ..enums import PathFlag, TagCategory, TagSource, TagStatus
@@ -104,8 +104,42 @@ def _move(src: Path, dst: Path) -> None:
         shutil.move(str(src), str(dst))
 
 
+def sidecar_of(path: Path | str) -> Path:
+    """gallery-dl / downloader metadata written next to the file: ``<file>.<ext>.json``."""
+    return Path(str(path) + ".json")
+
+
+def _own_sidecars(path: Path) -> list[tuple[Path, bool]]:
+    """Metadata files that belong to this artwork alone: ``(sidecar, full_name_style)``.
+
+    Matches :func:`artist_rules.sidecar_path`: ``art.png.json`` always, ``art.json`` only
+    when no other image called ``art.*`` sits in the same folder (it would be theirs too).
+    """
+    from .hashing import SUPPORTED_EXTENSIONS
+
+    out: list[tuple[Path, bool]] = []
+    if sidecar_of(path).is_file():
+        out.append((sidecar_of(path), True))
+    stem = path.with_suffix(".json")
+    if stem.is_file():
+        others = {e for ext in SUPPORTED_EXTENSIONS for e in (ext, ext.upper())}
+        others -= {path.suffix.lower(), path.suffix.upper(), path.suffix}
+        if not any(path.with_suffix(ext).is_file() for ext in others):
+            out.append((stem, False))
+    return out
+
+
+def _move_sidecars(sidecars: list[tuple[Path, bool]], artwork: Path) -> None:
+    """Follow the artwork to its new path; a sidecar left behind never undoes the move."""
+    for sidecar, full_name_style in sidecars:
+        target = sidecar_of(artwork) if full_name_style else artwork.with_suffix(".json")
+        if not target.exists():
+            with suppress(OSError):
+                _move(sidecar, target)
+
+
 def trash_path_row(session: Session, row: ImagePath, now: dt.datetime) -> None:
-    """Move one file into the trash and remember where it went."""
+    """Move one file (and its ``.json`` sidecar) into the trash; remember where it went."""
     src = Path(row.path)
     rel = _relative(src)
     if not src.is_file():
@@ -113,7 +147,9 @@ def trash_path_row(session: Session, row: ImagePath, now: dt.datetime) -> None:
     dst = trash_root() / rel
     if dst.exists():  # the same name was trashed before
         dst = dst.with_name(f"{dst.stem}.{row.id}{dst.suffix}")
+    sidecars = _own_sidecars(src)
     _move(src, dst)
+    _move_sidecars(sidecars, dst)
     row.flag = PathFlag.trashed
     row.trash_path = dst.as_posix()
     row.error = None
@@ -125,6 +161,7 @@ def _refresh_trashed_state(session: Session, image: Image, now: dt.datetime) -> 
     live = any(p.flag == PathFlag.ok for p in image.paths)
     if not live and image.trashed_at is None:
         image.trashed_at = now
+        _drop_queued_jobs(session, [image.id])  # its files are gone: tagging would only fail
         return True
     if live:
         image.trashed_at = None
@@ -223,27 +260,49 @@ def restore_image(session: Session, image: Image) -> int:
         if not src.is_file():
             raise TrashError(f"{row.trash_path} is gone from the trash")
         _relative(dst)  # still inside the library
+        sidecars = _own_sidecars(src)
         _move(src, dst)
+        _move_sidecars(sidecars, dst)
         row.flag = PathFlag.ok
         row.trash_path = None
         restored += 1
     _refresh_trashed_state(session, image, dt.datetime.now(dt.UTC))
+    if restored:
+        _queue_unfinished(session, image)
     session.flush()
     return restored
 
 
-def empty_trash(session: Session, image_ids: list[int] | None = None) -> dict:
-    """Permanently delete trashed files (all, or only these images). Cannot be undone."""
+def empty_trash(
+    session: Session, image_ids: list[int] | None = None, *, drop_dead_paths: bool = False
+) -> dict:
+    """Permanently delete trashed files (all, or only these images). Cannot be undone.
+
+    ``drop_dead_paths`` also forgets paths of those images that are already gone from the
+    NAS (missing / unreadable), so the artwork itself can be removed from the database.
+    """
+    from ..ml.cluster import recompute_centroid
+    from ..models import Detection
     from .thumbs import drop_crop_cache, thumb_path
 
     ensure_enabled()
+    touched: set[int] = set()
+    if image_ids and drop_dead_paths:
+        touched.update(image_ids)
+        for dead in session.execute(
+            select(ImagePath).where(
+                ImagePath.image_id.in_(image_ids),
+                ImagePath.flag.in_([PathFlag.missing, PathFlag.corrupt, PathFlag.too_large]),
+            )
+        ).scalars():
+            session.delete(dead)
+        session.flush()
     stmt = select(ImagePath).where(ImagePath.flag == PathFlag.trashed)
     if image_ids:
         stmt = stmt.where(ImagePath.image_id.in_(image_ids))
     rows = session.execute(stmt).scalars().all()
     deleted_files = 0
     errors: list[str] = []
-    touched: set[int] = set()
     for row in rows:
         if row.trash_path:
             target = Path(row.trash_path)
@@ -253,22 +312,37 @@ def empty_trash(session: Session, image_ids: list[int] | None = None) -> dict:
                 errors.append(f"{row.trash_path} is not inside the trash folder; skipped")
                 continue
             if rel.parts and target.is_file():
+                sidecars = _own_sidecars(target)
                 try:
                     target.unlink()
                     deleted_files += 1
                 except OSError as exc:
                     errors.append(f"{row.trash_path}: {exc}")
                     continue
+                for sidecar, _kind in sidecars:
+                    with suppress(OSError):
+                        sidecar.unlink(missing_ok=True)
         touched.add(row.image_id)
         session.delete(row)
     session.flush()
 
-    removed_images = 0
+    removed: list[int] = []
     tag_ids: set[int] = set()
+    cluster_ids: set[int] = set()
     for image_id in touched:
         image = session.get(Image, image_id)
-        if image is None or image.paths:
+        if image is None:
+            continue
+        session.expire(image, ["paths"])
+        if image.paths:
             continue  # other copies of this content are still in the library
+        cluster_ids.update(
+            session.execute(
+                select(Detection.cluster_id).where(
+                    Detection.image_id == image_id, Detection.cluster_id.isnot(None)
+                )
+            ).scalars()
+        )
         tag_ids.update(
             session.execute(select(ImageTag.tag_id).where(ImageTag.image_id == image_id)).scalars()
         )
@@ -277,12 +351,89 @@ def empty_trash(session: Session, image_ids: list[int] | None = None) -> dict:
         for size in (settings.thumb_size, settings.preview_size):
             thumb_path(image_id, size).unlink(missing_ok=True)
         session.delete(image)
-        removed_images += 1
+        removed.append(image_id)
     session.flush()
+    _drop_queued_jobs(session, removed)
     if tag_ids:
         tag_layer.refresh_tag_counts(session, tag_ids)
+    # the deleted images' crops have left their clusters: refresh size and centroid
+    for cluster_id in sorted(cluster_ids):
+        recompute_centroid(session, cluster_id, commit=False)
     _prune_empty_dirs(trash_root())
-    return {"deleted_files": deleted_files, "removed_images": removed_images, "errors": errors}
+    return {"deleted_files": deleted_files, "removed_images": len(removed), "errors": errors}
+
+
+def _queue_unfinished(session: Session, image: Image) -> None:
+    """A restored image picks up the tagging/detection it missed while in the trash."""
+    from ..enums import JobType
+    from . import queue
+
+    for job_type, done in ((JobType.tag, image.tagged_at), (JobType.detect, image.detected_at)):
+        if done is None:
+            queue.enqueue(
+                session,
+                job_type,
+                {"image_id": image.id},
+                dedupe_key=f"{job_type.value}:{image.id}",
+                priority=30,
+            )
+
+
+def _drop_queued_jobs(session: Session, image_ids: list[int]) -> None:
+    """Queued tag/detect/embed work for deleted images would only fail: drop it."""
+    from ..enums import JobStatus, JobType
+    from ..models import Job
+
+    stages = (JobType.tag.value, JobType.detect.value, JobType.embed.value)
+    keys = [f"{stage}:{image_id}" for image_id in image_ids for stage in stages]
+    for start in range(0, len(keys), 900):
+        session.execute(
+            delete(Job).where(
+                Job.dedupe_key.in_(keys[start : start + 900]),
+                Job.status.in_([JobStatus.pending, JobStatus.paused]),
+            )
+        )
+
+
+def delete_images(session: Session, image_ids: list[int], *, permanent: bool) -> dict:
+    """Delete artwork from the NAS: every copy of each image leaves its library folder.
+
+    Without ``permanent`` the files go to the trash folder on the share (restorable from
+    the Trash tab). With it they are erased from the NAS straight away and the artwork is
+    removed from the database.
+    """
+    ensure_enabled()
+    now = dt.datetime.now(dt.UTC)
+    ids = list(dict.fromkeys(int(i) for i in image_ids))
+    out: dict = {
+        "requested": len(ids),
+        "trashed_files": 0,
+        "trashed_images": 0,
+        "deleted_files": 0,
+        "removed_images": 0,
+        "errors": [],
+    }
+    found: list[int] = []
+    for image_id in ids:
+        image = session.get(Image, image_id)
+        if image is None:
+            out["errors"].append(f"image {image_id} not found")
+            continue
+        found.append(image_id)
+        for row in [p for p in image.paths if p.flag == PathFlag.ok]:
+            try:
+                trash_path_row(session, row, now)
+                out["trashed_files"] += 1
+            except (TrashError, OSError) as exc:
+                out["errors"].append(f"{row.path}: {exc}")
+        out["trashed_images"] += int(_refresh_trashed_state(session, image, now))
+    session.flush()
+    if permanent and found:
+        purged = empty_trash(session, found, drop_dead_paths=True)
+        out["deleted_files"] = purged["deleted_files"]
+        out["removed_images"] = purged["removed_images"]
+        out["errors"] += purged["errors"]
+    return out
 
 
 def _prune_empty_dirs(root: Path) -> None:

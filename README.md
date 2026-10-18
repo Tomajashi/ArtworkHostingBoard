@@ -16,8 +16,10 @@ browse and search booru-style. Originals are never moved or modified.
   PNG/EXIF fields and Pixiv filenames; aliases, implications, collections, saved
   searches, safe mode (hide or blur).
 - **Duplicates**: byte-identical copies and near-identical versions side by side, with a
-  recommended keeper. Optional deletion moves extras to a restorable trash folder on the
-  NAS (off by default; the library stays read-only unless you enable it).
+  recommended keeper.
+- **Deleting** (off by default; the library stays read-only unless you enable it): remove
+  duplicates or any selected artwork from the NAS, either to a restorable trash folder on
+  the share or permanently.
 - **Built for NAS libraries**: NFS/SMB mounts handled by Docker, one read per file while
   scanning, guards against unmounted shares, CPU caps, CPU-only by default with optional
   NVIDIA/Intel acceleration.

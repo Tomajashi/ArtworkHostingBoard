@@ -56,6 +56,12 @@ class EmptyInput(BaseModel):
     confirm: bool = False
 
 
+class DeleteInput(BaseModel):
+    image_ids: list[int] = Field(min_length=1, max_length=5000)
+    permanent: bool = False  # True: erase from the NAS now instead of moving to its trash
+    confirm: bool = False  # required with permanent
+
+
 def _bits(a: int | None, b: int | None) -> int | None:
     if a is None or b is None:
         return None
@@ -301,6 +307,29 @@ def restore(session: Db, image_id: int):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     session.commit()
     return {"restored": restored}
+
+
+@router.get("/api/delete/status")
+def deletion_status():
+    """Whether deleting is possible, and if not, why (shown next to delete buttons)."""
+    return delete_status()
+
+
+@router.post("/api/images/delete")
+def delete_selected(session: Db, body: DeleteInput):
+    """Delete the selected artwork from the NAS (to its trash, or permanently)."""
+    from ..pipeline.trash import delete_images
+
+    if body.permanent and not body.confirm:
+        raise HTTPException(
+            status_code=422, detail="permanent deletion needs confirm=true: it cannot be undone"
+        )
+    try:
+        result = delete_images(session, body.image_ids, permanent=body.permanent)
+    except TrashError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    session.commit()
+    return result
 
 
 @router.post("/api/trash/empty")

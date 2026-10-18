@@ -25,3 +25,13 @@ artwork from the duplicates view. Deleting is therefore allowed, with these limi
   (several paths of one image) delete a path, never the last one.
 * **Paths are confined.** Every move is checked to stay inside the library, and emptying
   only removes files inside the trash folder.
+
+## Addendum: deleting selected artwork
+
+The owner then asked to delete any selected artwork (library selection or detail view),
+with the deletion happening on the NAS. The same switches and code path apply: every copy
+of the image is moved to the trash folder first, along with a `<file>.json` sidecar next
+to it. "Delete permanently" is that move followed by emptying the trash for those images
+only, so it inherits the path confinement; the API refuses it without `confirm=true`. Once
+an image has no files left it leaves the database, and the character clusters its crops
+belonged to get their size and centroid recomputed.

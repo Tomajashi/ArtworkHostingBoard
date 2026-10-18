@@ -125,6 +125,12 @@ export default function App() {
               ids={modal.ids}
               onClose={() => setModal(null)}
               onNavigate={(id) => setModal({ id, ids: modal.ids })}
+              onDeleted={(gone) => {
+                const at = modal.ids.indexOf(gone);
+                const rest = modal.ids.filter((x) => x !== gone);
+                const next = at >= 0 ? (rest[at] ?? rest[at - 1]) : undefined;
+                setModal(next !== undefined ? { id: next, ids: rest } : null);
+              }}
             />
           )}
         </div>

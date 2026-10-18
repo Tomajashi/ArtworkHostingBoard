@@ -69,7 +69,7 @@ function DisabledBanner({ status }: { status: DeleteStatus }) {
   return (
     <div className="warning-box">
       <b>Deleting is off.</b> {status.reason} You can still review groups and mark them as not duplicates. See{" "}
-      <code>docs/DOCKER_SETUP.md</code> → “Deleting duplicates”.
+      <code>docs/DOCKER_SETUP.md</code> → “Deleting artwork and duplicates”.
     </div>
   );
 }
