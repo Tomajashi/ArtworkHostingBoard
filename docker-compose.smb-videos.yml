@@ -1,0 +1,23 @@
+# Video archive on an SMB share, mounted at /videos next to the art library.
+#
+# Same NAS and account as docker-compose.smb.yml; set the share (and folder) in .env:
+#   SMB_VIDEO_SHARE=media/anime-videos
+# and add this file after the SMB overlay:
+#   COMPOSE_FILE=docker-compose.yml;docker-compose.smb.yml;docker-compose.smb-videos.yml;...
+# (":" instead of ";" on Linux/macOS). Docker caches volume options: after changing the
+# share, `docker compose down && docker volume rm <project>_nas_videos`.
+services:
+  app:
+    volumes:
+      - nas_videos:/videos:${VIDEO_MODE:-ro}
+  worker:
+    volumes:
+      - nas_videos:/videos:${VIDEO_MODE:-ro}
+
+volumes:
+  nas_videos:
+    driver: local
+    driver_opts:
+      type: cifs
+      o: "addr=${NAS_HOST:?set NAS_HOST in .env},username=${SMB_USERNAME:?set SMB_USERNAME},password=${SMB_PASSWORD:?set SMB_PASSWORD},vers=${SMB_VERSION:-3.0},${VIDEO_MODE:-ro},uid=${PUID:-568},gid=${PGID:-568},file_mode=0444,dir_mode=0555,iocharset=utf8,noserverino,actimeo=30"
+      device: "//${NAS_HOST}/${SMB_VIDEO_SHARE:?set SMB_VIDEO_SHARE in .env}"

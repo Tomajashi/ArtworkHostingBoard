@@ -1,0 +1,145 @@
+"""Videos: a second library root, scanned, thumbnailed, searchable and served for playback."""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import pytest
+from sqlalchemy import select
+
+from app.enums import PathFlag
+from app.models import Image, ImagePath
+from app.pipeline import scan as scan_mod
+from app.pipeline import thumbs
+from app.pipeline.video import frame_at, quick_hash, sample_frames
+from app.settings import settings
+
+COLOURS = [(220, 40, 40), (40, 200, 60), (50, 80, 230), (240, 220, 40)]
+
+
+def write_video(path: Path, *, seconds: int = 4, fps: int = 8, size=(160, 120), colours=COLOURS):
+    """A small MPEG-4 clip: one solid colour per second (the encoder ships with PyAV)."""
+    import av
+    import numpy as np
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with av.open(str(path), "w") as out:
+        stream = out.add_stream("mpeg4", rate=fps)
+        stream.width, stream.height = size
+        stream.pix_fmt = "yuv420p"
+        stream.gop_size = fps  # a keyframe every second, like real encodes
+        for i in range(seconds * fps):
+            colour = colours[(i // fps) % len(colours)]
+            arr = np.zeros((size[1], size[0], 3), dtype=np.uint8)
+            arr[:, :] = colour
+            arr[size[1] // 3 : size[1] // 2, 10 : 10 + 4 * (i % fps + 1)] = 255  # moves per frame
+            frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+            for packet in stream.encode(frame):
+                out.mux(packet)
+        for packet in stream.encode():
+            out.mux(packet)
+    return path
+
+
+@pytest.fixture
+def videos():
+    root = settings.video_path
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True)
+    yield root
+    shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.fixture
+def clip(session, library, make_image, videos):
+    """One picture in the art library and one clip in the video library, scanned."""
+    make_image("art/pic.png", seed=1)
+    path = write_video(videos / "season 1" / "ep01.mp4")
+    scan_mod.scan(session)
+    session.commit()
+    row = session.execute(select(ImagePath).where(ImagePath.path == path.as_posix())).scalar_one()
+    return path, row.image_id
+
+
+def test_frames_are_sampled_across_the_video(videos):
+    path = write_video(videos / "a.mp4")
+    frames = sample_frames(path, 4)
+    assert [f.ms // 1000 for f in frames] == [0, 1, 2, 3]  # one per second, all different
+    reds = [f.image.getpixel((5, 5))[0] for f in frames]
+    assert reds[0] > 180 and reds[2] < 90  # red second, then blue
+    exact = frame_at(path, 2125)
+    assert exact.getpixel((5, 5))[2] > 180  # blue second
+
+
+def test_scan_registers_videos_from_the_video_root(session, clip):
+    path, image_id = clip
+    image = session.get(Image, image_id)
+    assert image.media_kind == "video"
+    assert image.format == "mp4"
+    assert (image.width, image.height) == (160, 120)
+    assert 3500 <= image.duration_ms <= 4500
+    assert image.sha256 == quick_hash(path)
+    assert thumbs.thumb_path(image_id, settings.thumb_size).is_file()  # the grid has a poster
+    kinds = set(session.execute(select(Image.media_kind)).scalars())
+    assert kinds == {"image", "video"}
+
+
+def test_a_renamed_video_keeps_its_identity(session, clip, videos):
+    path, image_id = clip
+    moved = videos / "season 1" / "episode 01.mp4"
+    path.rename(moved)
+    stats = scan_mod.scan(session)
+    session.commit()
+    assert stats.moved == 1 and stats.new_images == 0
+    rows = dict(session.execute(select(ImagePath.path, ImagePath.flag)).all())
+    assert rows[moved.as_posix()] == PathFlag.ok
+    assert rows[path.as_posix()] == PathFlag.missing
+    assert (
+        session.execute(
+            select(ImagePath.image_id).where(ImagePath.path == moved.as_posix())
+        ).scalar_one()
+        == image_id
+    )
+
+
+def test_an_unmounted_video_share_flags_nothing(session, clip, videos):
+    _path, image_id = clip
+    shutil.rmtree(videos / "season 1")  # the share is mounted but shows up empty
+    stats = scan_mod.scan(session)
+    session.commit()
+    assert any("video share not mounted" in e for e in stats.errors)
+    flags = set(
+        session.execute(select(ImagePath.flag).where(ImagePath.image_id == image_id)).scalars()
+    )
+    assert flags == {PathFlag.ok}
+
+
+def test_search_filters_by_type(client, clip):
+    _path, image_id = clip
+    every = client.get("/api/search?q=").json()["items"]
+    assert {i["media_kind"] for i in every} == {"image", "video"}
+    videos = client.get("/api/search?q=type:video").json()["items"]
+    assert [v["id"] for v in videos] == [image_id]
+    assert 3500 <= videos[0]["duration_ms"] <= 4500
+    assert all(
+        i["media_kind"] == "image" for i in client.get("/api/search?q=type:image").json()["items"]
+    )
+    assert client.get("/api/search?q=type:audio").status_code == 400
+
+
+def test_videos_stream_with_range_requests_and_have_previews(client, clip):
+    _path, image_id = clip
+    r = client.get(f"/api/images/{image_id}/file", headers={"Range": "bytes=0-99"})
+    assert r.status_code == 206 and r.headers["content-type"] == "video/mp4"
+    assert len(r.content) == 100  # the browser can seek without downloading everything
+    preview = client.get(f"/thumbs/{image_id}/{settings.preview_size}")
+    assert preview.status_code == 200 and preview.headers["content-type"] == "image/jpeg"
+    detail = client.get(f"/api/images/{image_id}?exif=true").json()
+    assert detail["media_kind"] == "video" and detail["exif"] == {}
+
+
+def test_folders_to_index_do_not_hide_videos(client, clip, monkeypatch):
+    _path, image_id = clip
+    monkeypatch.setattr(settings, "scan_folders", "elsewhere")
+    assert [i["id"] for i in client.get("/api/search?q=").json()["items"]] == [image_id]

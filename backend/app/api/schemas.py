@@ -95,6 +95,8 @@ class ImageOut(ORMModel):
     added_at: dt.datetime | None = None
     tag_model: str | None = None
     detect_model: str | None = None
+    media_kind: str = "image"
+    duration_ms: int | None = None
 
 
 class ImageDetail(ImageOut):

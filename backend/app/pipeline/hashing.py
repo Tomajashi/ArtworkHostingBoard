@@ -46,6 +46,8 @@ class Probe:
     phash: str
     phash_int: int
     thumb: Image.Image | None = None  # small RGB rendition, so the grid works pre-tagging
+    kind: str = "image"  # or "video"
+    duration_ms: int | None = None
 
 
 class ImageReadError(Exception):

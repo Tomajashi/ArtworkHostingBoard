@@ -223,7 +223,11 @@ def regroup_duplicates(session: Session) -> dict[str, int]:
     """
     from .scope import in_scope_clause
 
-    visible = [Image.phash_int.isnot(None), Image.trashed_at.is_(None)]
+    visible = [
+        Image.phash_int.isnot(None),
+        Image.trashed_at.is_(None),
+        Image.media_kind == "image",  # a video poster frame is not a duplicate picture
+    ]
     if (scope := in_scope_clause()) is not None:
         visible.append(scope)
     rows = session.execute(

@@ -56,6 +56,7 @@ NUMERIC_KEYS: dict[str, tuple[str, float | None, float | None]] = {
     "preview_size": ("int", 256, 4096),
     "page_size_default": ("int", 1, 500),
     "page_size_max": ("int", 1, 1000),
+    "video_sample_frames": ("int", 1, 64),
 }
 
 # key -> allowed values (validated case-insensitively, stored as written).

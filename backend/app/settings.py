@@ -58,6 +58,12 @@ class Settings(BaseSettings):
     library_client_path: str = ""
     # URL prefix when served behind a reverse proxy that does not strip it, e.g. /artwork.
     base_path: str = ""
+    # Second library root for videos (compose mounts VIDEO_HOST_PATH or a share here). It is
+    # scanned when the folder exists; videos are tagged from frames sampled across them.
+    video_path: Path = Path("/videos")
+    video_host_path: str = ""
+    smb_video_share: str = ""
+    video_sample_frames: int = 8
     data_path: Path = Path("/data")
     models_path: Path = Path("/models")
     export_path: Path | None = None
@@ -187,7 +193,7 @@ class Settings(BaseSettings):
     page_size_default: int = 60
     page_size_max: int = 200
 
-    @field_validator("library_path", "data_path", "models_path")
+    @field_validator("library_path", "data_path", "models_path", "video_path")
     @classmethod
     def _expand(cls, v: Path) -> Path:
         return Path(str(v)).expanduser()

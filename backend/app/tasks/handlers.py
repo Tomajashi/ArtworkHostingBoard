@@ -102,13 +102,13 @@ def library_root() -> Path:
 
 
 def resolve_source(image: Image) -> Path:
-    """Absolute path for an image, validated to stay inside the library mount."""
+    """Absolute path for an image, validated to stay inside its library mount."""
     candidates = [p.path for p in image.paths if p.flag == PathFlag.ok] or [
         p.path for p in image.paths
     ]
     if not candidates:
         raise StageError("image has no known path")
-    root = library_root()
+    root = settings.video_path.resolve() if image.media_kind == "video" else library_root()
     last_error = "missing file"
     for raw in candidates:
         try:
@@ -294,6 +294,9 @@ def handle_tag(session: Session, job: Job) -> None:
     for item in jobs:
         try:
             image = load_image(session, int(item.payload["image_id"]))
+            if image.media_kind == "video":  # frame sampling arrives in a later step
+                queue.complete(session, item)
+                continue
             path, pil = open_source(image)
         except (StageError, KeyError, TypeError, ValueError) as exc:
             queue.fail(session, item, str(exc))  # per-image retry; siblings carry on
@@ -378,6 +381,10 @@ def embed_detections(session: Session, image: Image, pil, detections: list[Detec
 def handle_detect(session: Session, job: Job) -> None:
     payload: dict[str, Any] = job.payload or {}
     image = load_image(session, int(payload.get("image_id", 0)))
+    if image.media_kind == "video":  # frame sampling arrives in a later step
+        queue.complete(session, job)
+        session.commit()
+        return
 
     existing = (
         session.execute(select(Detection).where(Detection.image_id == image.id)).scalars().all()

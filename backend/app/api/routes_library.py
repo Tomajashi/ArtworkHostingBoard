@@ -26,6 +26,7 @@ from ..pipeline import thumbs
 from ..pipeline.location import client_path
 from ..pipeline.queue import enqueue
 from ..pipeline.tags import get_tag, reject_tag, set_manual_tag
+from ..pipeline.video import MEDIA_TYPES as VIDEO_MEDIA_TYPES
 from ..search.query import (
     QueryError,
     autocomplete,
@@ -64,6 +65,7 @@ MEDIA_TYPES = {
     ".avif": "image/avif",
     ".heic": "image/heic",
     ".heif": "image/heif",
+    **VIDEO_MEDIA_TYPES,
 }
 CACHE_IMMUTABLE = {"Cache-Control": "private, max-age=86400"}
 
@@ -97,6 +99,8 @@ def image_out(image: Image) -> ImageOut:
         added_at=image.added_at,
         tag_model=image.tag_model,
         detect_model=image.detect_model,
+        media_kind=image.media_kind or "image",
+        duration_ms=image.duration_ms,
     )
 
 
@@ -303,7 +307,7 @@ def image_detail(
         for p in image.paths
     ]
     exif_data: dict[str, str] = {}
-    if exif:
+    if exif and image.media_kind != "video":
         from ..pipeline.hashing import exif_summary, png_text_chunks
 
         try:

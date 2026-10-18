@@ -79,6 +79,8 @@ def build_thumbs(
     decoded: Image.Image | None = None,
 ) -> list[Path]:
     """Generate every requested size. Idempotent; reuses ``decoded`` to avoid a NAS re-read."""
+    from .video import is_video, poster_frame
+
     ensure_dirs()
     made: list[Path] = []
     for size in sizes:
@@ -86,6 +88,8 @@ def build_thumbs(
         if out.exists():
             made.append(out)
             continue
+        if decoded is None and is_video(src):
+            decoded = poster_frame(src)
         if decoded is not None:
             made.append(write_thumb(decoded, image_id, size))
             continue
