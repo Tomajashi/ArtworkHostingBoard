@@ -14,10 +14,10 @@
 services:
   app:
     volumes:
-      - nas_library:/library:ro
+      - nas_library:/library:${LIBRARY_MODE:-ro}
   worker:
     volumes:
-      - nas_library:/library:ro
+      - nas_library:/library:${LIBRARY_MODE:-ro}
 
 volumes:
   nas_library:
@@ -26,7 +26,7 @@ volumes:
       type: nfs
       # soft + timeo: a NAS that disappears returns I/O errors (the scanner copes) instead
       # of hanging the worker forever. Use nfsvers=3 for older appliances.
-      o: "addr=${NAS_HOST:?set NAS_HOST in .env},nfsvers=${NFS_VERSION:-4.1},ro,soft,timeo=150,retrans=3,noatime,rsize=1048576"
+      o: "addr=${NAS_HOST:?set NAS_HOST in .env},nfsvers=${NFS_VERSION:-4.1},${LIBRARY_MODE:-ro},soft,timeo=150,retrans=3,noatime,rsize=1048576"
       device: ":${NFS_EXPORT:?set NFS_EXPORT in .env}"
 
   # Optional: write the folder-per-character export back to the NAS (read-write export).

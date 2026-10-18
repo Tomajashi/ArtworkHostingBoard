@@ -3,7 +3,8 @@
 #   cp .env.example .env      # then edit it
 #   docker compose up -d --build
 #
-# The library is mounted READ-ONLY at /library. Where it comes from is chosen with
+# The library is mounted READ-ONLY at /library (LIBRARY_MODE=rw only for duplicate
+# deletion, see docs/DOCKER_SETUP.md). Where it comes from is chosen with
 # override files (see docs/DOCKER_SETUP.md):
 #
 #   local disk / NAS running Docker itself : this file alone (LIBRARY_HOST_PATH)
@@ -55,11 +56,13 @@ x-app-env: &app-env
   SCAN_IO_PAUSE_MS: ${SCAN_IO_PAUSE_MS:-0}
   LIBRARY_SENTINEL: ${LIBRARY_SENTINEL:-}
   EXPORT_SYMLINK_ROOT: ${EXPORT_SYMLINK_ROOT:-}
+  ALLOW_DELETE: ${ALLOW_DELETE:-false}
+  TRASH_DIR: ${TRASH_DIR:-.artwork-board-trash}
   SAFE_MODE_DEFAULT: ${SAFE_MODE_DEFAULT:-false}
   SAFE_RATING_CEILING: ${SAFE_RATING_CEILING:-sensitive}
 
 x-app-volumes: &app-volumes
-  - ${LIBRARY_HOST_PATH:-./library}:/library:ro
+  - ${LIBRARY_HOST_PATH:-./library}:/library:${LIBRARY_MODE:-ro}
   - ${DATA_HOST_PATH:-./data}:/data
   - ${MODELS_HOST_PATH:-./models}:/models
   - ${EXPORT_HOST_PATH:-./export}:/export

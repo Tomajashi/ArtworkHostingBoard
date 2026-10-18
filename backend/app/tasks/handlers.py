@@ -22,13 +22,13 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..enums import ClusterState, DetectionStatus, JobType, PathFlag
 from ..models import Cluster, Detection, Image, ImagePath, Job, SettingKV, Stats
 from ..pipeline import queue, scan, tags, thumbs
+from ..pipeline.dedup import near_duplicate_groups, regroup_duplicates  # noqa: F401
 from ..pipeline.hashing import ImageReadError, open_image, read_crop, to_rgb
 from ..settings import settings
 
@@ -603,90 +603,13 @@ def handle_export(session: Session, job: Job) -> None:
 # --------------------------------------------------------------------- dedup
 
 
-_POPCOUNT8 = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
-
-
-def _popcount64(values: np.ndarray) -> np.ndarray:
-    if hasattr(np, "bitwise_count"):  # numpy >= 2.0
-        return np.bitwise_count(values)
-    as_bytes = values.astype(np.uint64).view(np.uint8).reshape(*values.shape, 8)
-    return _POPCOUNT8[as_bytes].sum(axis=-1)
-
-
-def near_duplicate_groups(rows: list[tuple[int, int]], max_distance: int) -> list[list[int]]:
-    """Group image ids whose 64-bit pHashes differ in at most ``max_distance`` bits.
-
-    Multi-index hashing: split each hash into ``max_distance + 1`` bands; by pigeonhole any
-    two hashes within the distance share at least one identical band, so only hashes in
-    the same (band, value) bucket are compared. Union-find joins the matches.
-    """
-    if not rows:
-        return []
-    ids = np.asarray([r[0] for r in rows], dtype=np.int64)
-    hashes = np.asarray([int(r[1]) & 0xFFFFFFFFFFFFFFFF for r in rows], dtype=np.uint64)
-    parent = list(range(len(ids)))
-
-    def find(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    bands = max(1, max_distance + 1)
-    width = 64 // bands
-    for band in range(bands):
-        shift = np.uint64(band * width)
-        bits = 64 - band * width if band == bands - 1 else width
-        mask = np.uint64((1 << bits) - 1)
-        keys = (hashes >> shift) & mask
-        order = np.argsort(keys, kind="stable")
-        sorted_keys = keys[order]
-        starts = np.flatnonzero(np.r_[True, sorted_keys[1:] != sorted_keys[:-1]])
-        ends = np.r_[starts[1:], len(order)]
-        for start, end in zip(starts, ends, strict=True):
-            if end - start < 2:
-                continue
-            members = order[start:end]
-            if len(members) > 5000:  # e.g. thousands of blank images; skip the bucket
-                continue
-            block = hashes[members]
-            dist = _popcount64(block[:, None] ^ block[None, :])
-            a_idx, b_idx = np.nonzero(np.triu(dist <= max_distance, k=1))
-            for a, b in zip(members[a_idx], members[b_idx], strict=True):
-                ra, rb = find(int(a)), find(int(b))
-                if ra != rb:
-                    parent[max(ra, rb)] = min(ra, rb)
-
-    groups: dict[int, list[int]] = {}
-    for i in range(len(ids)):
-        groups.setdefault(find(i), []).append(int(ids[i]))
-    return [sorted(g) for g in groups.values() if len(g) > 1]
-
-
 def handle_dedup(session: Session, job: Job) -> None:
-    """Group near-duplicates as collapsible "versions". Never deletes anything."""
-    rows = [
-        (int(i), int(h))
-        for i, h in session.execute(
-            select(Image.id, Image.phash_int).where(Image.phash_int.isnot(None))
-        ).all()
-    ]
-    groups = near_duplicate_groups(rows, settings.dedup_max_distance)
-    session.execute(update(Image).where(Image.dup_group.isnot(None)).values(dup_group=None))
-    grouped = 0
-    for members in groups:
-        label = f"dup:{members[0]}"
-        for start in range(0, len(members), 1000):
-            session.execute(
-                update(Image)
-                .where(Image.id.in_(members[start : start + 1000]))
-                .values(dup_group=label)
-            )
-        grouped += len(members)
-    queue.set_progress(session, job, len(rows), len(rows))
+    """Group same-image copies and variants for the Duplicates page (never deletes)."""
+    result = regroup_duplicates(session)
+    queue.set_progress(session, job, result["considered"], result["considered"])
     queue.complete(session, job)
     session.commit()
-    log.info("dedup: %d images in %d near-duplicate groups", grouped, len(groups))
+    log.info("dedup: %s", result)
 
 
 # --------------------------------------------------------------------- stats

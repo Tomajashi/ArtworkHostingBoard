@@ -89,6 +89,12 @@ real models on sample images, or in the running UI; anything not verified says s
 - First-run password setup instead of an unusable `password` mode without a hash; login
   brake on failure; `COOKIE_SECURE`.
 
+## Deliberate deviations requested later
+
+- **Duplicate deletion** (spec §1 "input only", §8 "never auto-deleted"): added at the
+  owner's request as an opt-in, manual, trash-based feature (ADR 0006). The library stays
+  read-only unless `ALLOW_DELETE=true` and `LIBRARY_MODE=rw` are both set.
+
 ## Not done / not verifiable here
 
 - **Docker images were not built on this machine** (no Docker). The CI workflow builds

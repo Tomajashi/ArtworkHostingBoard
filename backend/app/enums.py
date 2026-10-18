@@ -76,6 +76,7 @@ class PathFlag(str, enum.Enum):
     missing = "missing"
     corrupt = "corrupt"
     too_large = "too_large"
+    trashed = "trashed"  # moved into the trash folder by a duplicate cleanup
 
 
 def pg_enum(enum_cls: type[enum.Enum], name: str) -> SAEnum[Any]:

@@ -91,7 +91,8 @@ def image_out(image: Image) -> ImageOut:
         favorite=image.favorite,
         dup_group=image.dup_group,
         person_count=image.person_count,
-        missing=missing,
+        missing=missing and image.trashed_at is None,
+        trashed=image.trashed_at is not None,
         added_at=image.added_at,
         tag_model=image.tag_model,
         detect_model=image.detect_model,
@@ -218,27 +219,6 @@ def search_count(
 @router.get("/api/autocomplete")
 def suggest(session: Db, q: str = "", limit: Annotated[int, Query(ge=1, le=50)] = 10):
     return autocomplete(session, q, limit=limit)
-
-
-@router.get("/api/duplicates")
-def duplicate_groups(session: Db, limit: Annotated[int, Query(ge=1, le=200)] = 50):
-    """Near-duplicate groups (spec section 8: grouped as versions, never auto-deleted)."""
-    rows = session.execute(
-        select(Image.dup_group, func.count(Image.id))
-        .where(Image.dup_group.is_not(None))
-        .group_by(Image.dup_group)
-        .order_by(func.count(Image.id).desc())
-        .limit(limit)
-    ).all()
-    groups = []
-    for group, count in rows:
-        ids = (
-            session.execute(select(Image.id).where(Image.dup_group == group).order_by(Image.id))
-            .scalars()
-            .all()
-        )
-        groups.append({"group": group, "count": count, "image_ids": list(ids)})
-    return {"groups": groups}
 
 
 # --------------------------------------------------------------------------- image detail

@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .api.deps import current_user, needs_auth
 from .api.routes_characters import router as characters_router
+from .api.routes_duplicates import router as duplicates_router
 from .api.routes_library import router as library_router
 from .api.routes_system import VERSION
 from .api.routes_system import router as system_router
@@ -107,6 +108,7 @@ def create_app() -> FastAPI:
     app.include_router(system_router)
     app.include_router(library_router)
     app.include_router(characters_router)
+    app.include_router(duplicates_router)
     app.include_router(tags_router)
 
     root = static_dir()
