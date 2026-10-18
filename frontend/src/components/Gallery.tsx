@@ -10,7 +10,9 @@ function columnCount(width: number): number {
   if (width < 760) return 3;
   if (width < 1050) return 4;
   if (width < 1400) return 5;
-  return 6;
+  if (width < 1800) return 6;
+  if (width < 2200) return 7;
+  return 8;
 }
 
 /** Virtualised, cursor-paginated grid. Only visible rows are in the DOM, so 100k+ is fine. */

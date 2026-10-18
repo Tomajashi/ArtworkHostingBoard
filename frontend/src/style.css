@@ -45,7 +45,8 @@ nav { height: 100%; display: flex; gap: 22px; overflow-x: auto; scrollbar-width:
 .nav.active:after { content: ""; height: 2px; background: var(--accent); position: absolute; bottom: 0; left: 0; right: 0; }
 .safe-toggle { margin-left: auto; color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
 .safe-toggle input { accent-color: var(--accent); }
-.content { max-width: 1560px; margin: 0 auto; padding: 26px 3vw 80px; }
+/* Use the whole window: grids add columns on wide screens instead of leaving margins. */
+.content { width: 100%; margin: 0 auto; padding: 26px clamp(16px, 2.5vw, 48px) 80px; }
 .hero { padding: 20px 0 18px; }
 .eyebrow { font: 500 10px var(--mono); letter-spacing: 0.16em; color: var(--accent2); margin: 0 0 8px; }
 .hero h1, .section-heading h1 { font: 600 clamp(28px, 3.6vw, 44px) var(--display); letter-spacing: -0.04em; margin: 0; }
@@ -191,7 +192,7 @@ nav { height: 100%; display: flex; gap: 22px; overflow-x: auto; scrollbar-width:
 .cluster-head h2 { font: 600 18px var(--display); margin: 0; overflow-wrap: anywhere; }
 .cluster-stat { color: var(--muted); font: 10px var(--mono); text-align: right; line-height: 1.6; }
 .cluster-samples { display: flex; gap: 7px; overflow: hidden; margin: 14px 0 6px; padding: 0; border: 0; background: none; width: 100%; position: relative; }
-.cluster-samples img { flex: 0 0 84px; height: 108px; object-fit: cover; border-radius: 7px; background: #0e1118; }
+.cluster-samples img { flex: 0 0 84px; width: 84px; min-width: 0; height: 108px; object-fit: cover; border-radius: 7px; background: #0e1118; }
 .cluster-samples .more { position: absolute; right: 0; top: 0; bottom: 0; display: grid; place-items: center; padding: 0 12px; background: linear-gradient(90deg, transparent, var(--panel) 40%); color: var(--accent2); font-size: 12px; }
 .cluster-samples.static { overflow-x: auto; }
 .cluster-actions { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
@@ -216,11 +217,18 @@ nav { height: 100%; display: flex; gap: 22px; overflow-x: auto; scrollbar-width:
 .review-body { display: grid; gap: 6px; align-content: start; font-size: 13px; }
 .mini-samples { display: flex; gap: 4px; }
 .mini-samples img { width: 38px; height: 50px; object-fit: cover; border-radius: 4px; }
-.character-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 14px; }
-.character-card { display: grid; gap: 6px; text-decoration: none; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px; }
+.character-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 16px; align-items: start; }
+.character-card { display: flex; flex-direction: column; gap: 8px; min-width: 0; text-decoration: none; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px; }
 .character-card:hover { border-color: #7567a2; }
-.character-thumbs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; aspect-ratio: 1; }
-.character-thumbs img { width: 100%; height: 100%; object-fit: cover; border-radius: 6px; background: #0e1118; }
+/* Fixed square mosaic: rows are explicit and the box clips, so tall portrait art can never
+   grow past the card and cover the name or the next card. */
+.character-thumbs { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap: 4px; aspect-ratio: 1; overflow: hidden; border-radius: 8px; background: #0e1118; }
+.character-thumbs img { display: block; width: 100%; height: 100%; min-width: 0; min-height: 0; object-fit: cover; object-position: center top; background: #0e1118; }
+.character-thumbs.n0, .character-thumbs.n1 { grid-template-columns: 1fr; grid-template-rows: 1fr; }
+.character-thumbs.n2 { grid-template-rows: 1fr; }
+.character-thumbs.n3 img:first-child { grid-row: span 2; }
+.character-label { display: grid; gap: 2px; min-width: 0; }
+.character-label b { font-size: 14px; line-height: 1.3; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .inline-form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
 .inline-form .tag-input { min-width: 220px; }
 
@@ -344,4 +352,6 @@ nav { height: 100%; display: flex; gap: 22px; overflow-x: auto; scrollbar-width:
   .hint-inline { display: none; }
   .section-heading { flex-direction: column; align-items: start; }
   .review-card { grid-template-columns: 96px 1fr; }
+  .character-grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+  .cluster-list { grid-template-columns: 1fr; }
 }
