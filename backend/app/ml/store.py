@@ -298,7 +298,17 @@ def resolve_providers(available: set[str]) -> list[Any]:
         if name not in available:
             continue
         if name == "CUDAExecutionProvider":
-            providers.append(("CUDAExecutionProvider", {"device_id": settings.gpu_device_id}))
+            providers.append(
+                (
+                    "CUDAExecutionProvider",
+                    {
+                        "device_id": settings.gpu_device_id,
+                        # grow the memory arena only as needed (the default doubles it)
+                        "arena_extend_strategy": "kSameAsRequested",
+                        "cudnn_conv_algo_search": "HEURISTIC",
+                    },
+                )
+            )
         elif name == "OpenVINOExecutionProvider":
             providers.append(
                 ("OpenVINOExecutionProvider", {"device_type": settings.openvino_device})
@@ -356,6 +366,24 @@ def onnx_session(path: Path, *, intra_op_threads: int | None = None):
 def clear_sessions() -> None:
     with _SESSION_LOCK:
         _SESSIONS.clear()
+        _RUN_LOCKS.clear()
+
+
+_RUN_LOCKS: dict[int, threading.Lock] = {}
+
+
+def run_session(session: Any, feeds: dict[str, Any], outputs: list[str] | None = None) -> list:
+    """``session.run`` with one inference at a time per model.
+
+    ONNX Runtime allows concurrent ``Run`` calls, but on a GPU two big batches at once only
+    double the activation memory: on Windows/WSL that silently spills into shared system
+    RAM and inference becomes ~20x slower. Worker threads still overlap file reads and
+    decoding; only the model call itself is serialised (on CPU it already uses every core).
+    """
+    with _SESSION_LOCK:
+        lock = _RUN_LOCKS.setdefault(id(session), threading.Lock())
+    with lock:
+        return session.run(outputs, feeds)
 
 
 def input_name(session: Any) -> str:

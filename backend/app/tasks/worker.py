@@ -16,7 +16,7 @@ import threading
 import time
 from collections.abc import Sequence
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from ..db import SessionLocal, wait_for_database
 from ..enums import JobStatus, JobType
@@ -31,10 +31,10 @@ log = logging.getLogger(__name__)
 IDLE_FLOOR = 1.0
 IDLE_CEILING = 20.0
 PAUSE_KEY = "worker_paused"
-HEARTBEAT_KEY = "worker_heartbeat"
+HEARTBEAT_KEY = "worker_heartbeat"  # one row per worker host: worker_heartbeat:<hostname>
 HEARTBEAT_SECONDS = 30
+HEARTBEAT_ALIVE_SECONDS = HEARTBEAT_SECONDS * 4
 SCHEDULE_SECONDS = 60
-STALE_MINUTES = 45
 STATS_INTERVAL_MINUTES = 10
 
 
@@ -60,50 +60,63 @@ def set_worker_paused(session, value: bool) -> None:
     session.commit()
 
 
+def heartbeats(session) -> list[dict]:
+    """Every worker's last heartbeat, newest first, with ``age_seconds`` and ``online``."""
+    out = []
+    for value in session.execute(
+        select(SettingKV.value).where(SettingKV.key.like(f"{HEARTBEAT_KEY}%"))
+    ).scalars():
+        try:
+            data = json.loads(value)
+        except ValueError:
+            continue
+        age = time.time() - float(data.get("ts", 0))
+        data["age_seconds"] = round(age, 1)
+        data["online"] = age < HEARTBEAT_ALIVE_SECONDS
+        out.append(data)
+    out.sort(key=lambda d: d["age_seconds"])
+    return out
+
+
 def worker_status(session) -> dict:
     """What the API shows: is a worker alive, and what is it doing."""
-    row = session.get(SettingKV, HEARTBEAT_KEY)
-    if row is None:
+    beats = heartbeats(session)
+    if not beats:
         return {"online": False, "last_seen": None}
-    try:
-        data = json.loads(row.value)
-    except ValueError:
-        return {"online": False, "last_seen": None}
-    age = time.time() - float(data.get("ts", 0))
-    data["online"] = age < HEARTBEAT_SECONDS * 4
-    data["age_seconds"] = round(age, 1)
+    data = dict(beats[0])
+    data["workers_online"] = sum(1 for b in beats if b["online"])
     return data
 
 
-def reap_stale_jobs(session, *, minutes: int = STALE_MINUTES) -> int:
-    """Recover jobs orphaned by a crashed worker so the queue never wedges."""
-    cutoff = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=minutes)
-    result = session.execute(
-        update(Job)
-        .where(
-            Job.status == JobStatus.running,
-            Job.started_at.isnot(None),
-            Job.started_at < cutoff,
-            # scans of a large NAS share legitimately run for hours
-            Job.type.notin_([JobType.scan, JobType.rescan, JobType.export, JobType.cluster]),
-        )
-        .values(status=JobStatus.pending, started_at=None)
+def reap_orphaned_jobs(session, *, grace_seconds: int = HEARTBEAT_SECONDS * 2) -> int:
+    """Requeue running jobs that no live worker claims in its heartbeat.
+
+    Container restarts change the hostname and kill jobs mid-flight; a crashed worker never
+    finishes its jobs. Each heartbeat lists the job ids its threads are running, so a
+    running job missing from every live heartbeat (after a short grace period for jobs
+    claimed since the last beat) is an orphan, however long it legitimately takes.
+    """
+    live: set[int] = set()
+    for beat in heartbeats(session):
+        if beat["online"]:
+            live.update(int(i) for i in beat.get("jobs", []))
+    cutoff = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=grace_seconds)
+    stmt = update(Job).where(
+        Job.status == JobStatus.running,
+        Job.started_at.isnot(None),
+        Job.started_at < cutoff,
     )
+    if live:
+        stmt = stmt.where(Job.id.notin_(live))
+    result = session.execute(stmt.values(status=JobStatus.pending, started_at=None))
     if result.rowcount:
-        log.warning("requeued %d stale running jobs", result.rowcount)
-    session.commit()
-    return int(result.rowcount)
-
-
-def requeue_own_running(session) -> int:
-    """At worker start nothing can be running yet: anything marked running was ours."""
-    result = session.execute(
-        update(Job)
-        .where(Job.status == JobStatus.running)
-        .values(status=JobStatus.pending, started_at=None)
-    )
+        log.warning("requeued %d orphaned running job(s)", result.rowcount)
     session.commit()
     return int(result.rowcount or 0)
+
+
+# kept for callers that predate heartbeat-based ownership
+reap_stale_jobs = reap_orphaned_jobs
 
 
 def _schedule(session, job_type: JobType, interval_minutes: int, *, priority: int, key: str):
@@ -129,7 +142,10 @@ def schedule_periodic(session) -> None:
     """Keep the periodic jobs queued at their configured intervals (not back-to-back)."""
     from ..ml.cluster import pending_count
 
-    _schedule(session, JobType.scan, settings.scan_interval_minutes, priority=90, key="scan")
+    # Scans go first: they are cheap when nothing changed, and on a first run they put every
+    # file in the grid (with a thumbnail) long before inference catches up. With two or more
+    # worker threads one scans while the others keep the GPU busy.
+    _schedule(session, JobType.scan, settings.scan_interval_minutes, priority=25, key="scan")
     _schedule(session, JobType.stats, STATS_INTERVAL_MINUTES, priority=95, key="stats")
     if pending_count(session) >= settings.cluster_min_size:
         _schedule(
@@ -152,6 +168,7 @@ class Worker:
         self._stop = threading.Event()
         self._model_keys: tuple[str, ...] | None = None
         self.current: str | None = None
+        self.current_id: int | None = None
 
     def stop(self, *_args) -> None:
         self._stop.set()
@@ -176,6 +193,7 @@ class Worker:
             return False
         finally:
             self.current = None
+            self.current_id = None
             session.close()
 
     def _run_job(self, session, job: Job) -> None:
@@ -183,6 +201,7 @@ class Worker:
         job_id = int(job.id)
         label = f"{job.type.value}#{job_id}"
         self.current = label
+        self.current_id = job_id
         if handler is None:
             queue.fail(session, job, f"no handler for job type {job.type}")
             session.commit()
@@ -258,6 +277,8 @@ def _write_heartbeat(workers: list[Worker]) -> None:
         "pid": os.getpid(),
         "threads": len(workers),
         "current": [w.current for w in workers if w.current],
+        # job ids owned by this process: anything else marked running is an orphan
+        "jobs": [w.current_id for w in workers if w.current_id is not None],
         "providers": settings.onnx_providers,
     }
     try:
@@ -266,12 +287,19 @@ def _write_heartbeat(workers: list[Worker]) -> None:
         path.write_text(json.dumps(payload), encoding="utf-8")
     except OSError as exc:
         log.debug("heartbeat file not writable: %s", exc)
+    key = f"{HEARTBEAT_KEY}:{socket.gethostname()}"[:64]
     with SessionLocal() as session:
-        row = session.get(SettingKV, HEARTBEAT_KEY)
+        row = session.get(SettingKV, key)
         if row is None:
-            session.add(SettingKV(key=HEARTBEAT_KEY, value=json.dumps(payload)))
+            session.add(SettingKV(key=key, value=json.dumps(payload)))
         else:
             row.value = json.dumps(payload)
+        # forget workers that have been gone for a day (old container hostnames)
+        for old in heartbeats(session):
+            if old["age_seconds"] > 86400 and old.get("host"):
+                stale = session.get(SettingKV, f"{HEARTBEAT_KEY}:{old['host']}"[:64])
+                if stale is not None:
+                    session.delete(stale)
         session.commit()
 
 
@@ -301,16 +329,7 @@ def run_worker(*, types: Sequence[JobType] | None = None, concurrency: int | Non
 
     with SessionLocal() as session:
         apply_overrides(session)
-        # A container restart keeps its hostname (and pid 1), so a fresh heartbeat with the
-        # same identity is our previous life; anything else means another worker is alive.
-        status = worker_status(session)
-        other_alive = status.get("online") and (status.get("host"), status.get("pid")) != (
-            socket.gethostname(),
-            os.getpid(),
-        )
-        requeued = (
-            reap_stale_jobs(session) if (other_alive or types) else requeue_own_running(session)
-        )
+        requeued = reap_orphaned_jobs(session)
         if requeued:
             log.info("requeued %d job(s) left running by a previous worker", requeued)
         schedule_periodic(session)
@@ -331,7 +350,7 @@ def run_worker(*, types: Sequence[JobType] | None = None, concurrency: int | Non
                 if now - last_schedule >= SCHEDULE_SECONDS:
                     with SessionLocal() as session:
                         apply_overrides(session)
-                        reap_stale_jobs(session)
+                        reap_orphaned_jobs(session)
                         schedule_periodic(session)
                     last_schedule = now
             except Exception:  # database blip: keep the workers running, retry next tick

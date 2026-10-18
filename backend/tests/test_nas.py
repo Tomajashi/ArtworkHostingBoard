@@ -135,3 +135,35 @@ def test_scheduler_respects_the_scan_interval(session, monkeypatch):
     ).scalar_one()
     run_after = pending.run_after.replace(tzinfo=dt.UTC)
     assert run_after > dt.datetime.now(dt.UTC) + dt.timedelta(minutes=25)
+
+
+def test_orphaned_jobs_are_requeued_but_owned_ones_are_not(session):
+    """A recreated container has a new hostname; its predecessor's jobs must not stay stuck."""
+    import datetime as dt
+    import json
+    import time
+
+    from app.enums import JobStatus, JobType
+    from app.models import Job, SettingKV
+    from app.tasks.worker import reap_orphaned_jobs
+
+    long_ago = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=10)
+    owned = Job(type=JobType.scan, status=JobStatus.running, started_at=long_ago)
+    orphan = Job(type=JobType.scan, status=JobStatus.running, started_at=long_ago)
+    fresh = Job(type=JobType.tag, status=JobStatus.running, started_at=dt.datetime.now(dt.UTC))
+    session.add_all([owned, orphan, fresh])
+    session.flush()
+    beats = {
+        "worker_heartbeat:alive": {"ts": time.time(), "host": "alive", "jobs": [owned.id]},
+        "worker_heartbeat:dead": {"ts": time.time() - 600, "host": "dead", "jobs": [orphan.id]},
+    }
+    for key, value in beats.items():
+        session.add(SettingKV(key=key, value=json.dumps(value)))
+    session.commit()
+
+    assert reap_orphaned_jobs(session) == 1
+    for job in (owned, orphan, fresh):
+        session.refresh(job)
+    assert owned.status == JobStatus.running  # a live worker says it is busy with it
+    assert orphan.status == JobStatus.pending  # its worker is gone
+    assert fresh.status == JobStatus.running  # claimed seconds ago, not in a heartbeat yet

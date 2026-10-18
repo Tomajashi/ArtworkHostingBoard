@@ -15,9 +15,10 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from sqlalchemy import case, delete, func, insert, select, update
+from sqlalchemy import case, delete, event, func, insert, select, update
 from sqlalchemy.orm import Session
 
+from ..db import SessionLocal
 from ..enums import DetectionStatus, TagCategory, TagSource, TagStatus
 from ..models import Detection, Image, ImageScore, ImageTag, Tag, TagAlias, TagCount
 from ..settings import settings
@@ -146,16 +147,24 @@ def get_tag(session: Session, name: str, category: TagCategory, *, canonical: bo
         if tag is not None:
             return tag
 
-    tag = session.execute(
-        select(Tag).where(Tag.name == name, Tag.category == category)
-    ).scalar_one_or_none()
+    lookup = select(Tag).where(Tag.name == name, Tag.category == category)
+    tag = session.execute(lookup).scalar_one_or_none()
     if tag is None:
-        tag = Tag(name=name, category=category)
-        if canonical and raw != name and raw.replace("_", " ") != name.replace("_", " "):
-            tag.display_name = raw  # keep the user's capitalisation for display
-        session.add(tag)
-        session.flush()
-        if category == TagCategory.character:
+        # Several worker threads meet the same new WD14 tag at once: insert-or-ignore on
+        # the (name, category) unique key instead of a racy select-then-insert.
+        display = (
+            raw
+            if canonical and raw != name and raw.replace("_", " ") != name.replace("_", " ")
+            else None  # keep the user's capitalisation for display
+        )
+        created = insert_ignore(
+            session,
+            Tag,
+            [{"name": name, "category": category, "display_name": display}],
+            ["name", "category"],
+        )
+        tag = session.execute(lookup).scalar_one()
+        if created and category == TagCategory.character and tag.series_tag_id is None:
             series = series_from_character(name)
             if series:
                 tag.series_tag_id = get_tag(session, series, TagCategory.series).id
@@ -206,6 +215,25 @@ def add_alias(session: Session, tag: Tag, alias: str) -> bool:
 # --------------------------------------------------------------------------- counts
 
 
+def insert_ignore(session: Session, model, rows: list[dict], conflict_cols: list[str]) -> int:
+    """INSERT ... ON CONFLICT DO NOTHING; returns how many rows were actually inserted."""
+    if not rows:
+        return 0
+    dialect = session.get_bind().dialect.name
+    if dialect == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert as dialect_insert
+    elif dialect == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as dialect_insert
+    else:  # pragma: no cover - other databases are not supported
+        session.execute(insert(model), rows)
+        return len(rows)
+    stmt = dialect_insert(model).values(rows).on_conflict_do_nothing(index_elements=conflict_cols)
+    return int(session.execute(stmt).rowcount or 0)
+
+
+_PENDING_COUNTS = "pending_tag_counts"
+
+
 def bump_counts(
     session: Session,
     tag_ids: Iterable[int],
@@ -213,37 +241,79 @@ def bump_counts(
     *,
     status: TagStatus = TagStatus.confirmed,
 ) -> None:
-    """Incremental count update. ``total`` counts visible (confirmed + suggested) links."""
-    ids = [int(t) for t in tag_ids]
-    if not ids or status == TagStatus.rejected:
+    """Queue a count change. ``total`` counts visible (confirmed + suggested) links.
+
+    Changes are collected per transaction and written once, in tag-id order, right before
+    commit (:func:`flush_counts`). Popular tags such as ``1girl`` are touched by every
+    tagging batch; updating them as they come made concurrent workers lock the same rows
+    in different orders and deadlock on PostgreSQL.
+    """
+    if status == TagStatus.rejected:
         return
-    per_tag: dict[int, int] = {}
-    for tag_id in ids:
-        per_tag[tag_id] = per_tag.get(tag_id, 0) + delta
-    known = set(
-        session.execute(select(TagCount.tag_id).where(TagCount.tag_id.in_(per_tag))).scalars().all()
+    pending: dict[tuple[int, bool], int] = session.info.setdefault(_PENDING_COUNTS, {})
+    confirmed = status == TagStatus.confirmed
+    for tag_id in tag_ids:
+        key = (int(tag_id), confirmed)
+        pending[key] = pending.get(key, 0) + delta
+
+
+def flush_counts(session: Session) -> None:
+    """Apply queued count changes: one locked, sorted pass (called before every commit)."""
+    pending: dict[tuple[int, bool], int] | None = session.info.pop(_PENDING_COUNTS, None)
+    if not pending:
+        return
+    per_tag: dict[int, list[int]] = {}
+    for (tag_id, confirmed), d in pending.items():
+        bucket = per_tag.setdefault(tag_id, [0, 0])
+        bucket[0 if confirmed else 1] += d
+    ids = sorted(t for t, (c, s) in per_tag.items() if c or s)
+    if not ids:
+        return
+    insert_ignore(
+        session,
+        TagCount,
+        [{"tag_id": t, "total": 0, "confirmed": 0, "suggested": 0} for t in ids],
+        ["tag_id"],
     )
-    missing = set(per_tag) - known
-    if missing:
+    if session.get_bind().dialect.name == "postgresql":
         session.execute(
-            insert(TagCount),
-            [{"tag_id": tag_id, "total": 0, "confirmed": 0, "suggested": 0} for tag_id in missing],
-        )
-    column = TagCount.confirmed if status == TagStatus.confirmed else TagCount.suggested
-    by_delta: dict[int, list[int]] = {}
-    for tag_id, d in per_tag.items():
-        by_delta.setdefault(d, []).append(tag_id)
-    for d, group in by_delta.items():
+            select(TagCount.tag_id)
+            .where(TagCount.tag_id.in_(ids))
+            .order_by(TagCount.tag_id)
+            .with_for_update()
+        ).all()
+    by_delta: dict[tuple[int, int], list[int]] = {}
+    for tag_id in ids:
+        c, s = per_tag[tag_id]
+        by_delta.setdefault((c, s), []).append(tag_id)
+    for (c, s), group in by_delta.items():
         session.execute(
             update(TagCount)
             .where(TagCount.tag_id.in_(group))
-            .values({TagCount.total: TagCount.total + d, column: column + d})
+            .values(
+                {
+                    TagCount.total: TagCount.total + c + s,
+                    TagCount.confirmed: TagCount.confirmed + c,
+                    TagCount.suggested: TagCount.suggested + s,
+                }
+            )
         )
+
+
+@event.listens_for(SessionLocal, "before_commit")
+def _counts_before_commit(session: Session) -> None:
+    flush_counts(session)
+
+
+@event.listens_for(SessionLocal, "after_rollback")
+def _counts_after_rollback(session: Session) -> None:
+    session.info.pop(_PENDING_COUNTS, None)
 
 
 def refresh_tag_counts(session: Session, tag_ids: Iterable[int] | None = None) -> int:
     """Recompute counts from image_tags. `tag_ids=None` repairs the whole table."""
     ids = [int(t) for t in tag_ids] if tag_ids is not None else None
+    flush_counts(session)
 
     reset = update(TagCount).values(total=0, confirmed=0, suggested=0)
     if ids is not None:
@@ -371,11 +441,28 @@ def apply_tag_predictions(
                 "confidence": round(float(score), 4),
             }
         )
-    if rows:
-        session.execute(insert(ImageTag), rows)
-        bump_counts(session, [r["tag_id"] for r in rows], 1)
+    added = _insert_links(session, rows)
+    bump_counts(session, added, 1)
     session.flush()
-    return len(rows)
+    return len(added)
+
+
+def _insert_links(session: Session, rows: list[dict]) -> list[int]:
+    """Insert image_tags rows, skipping any another worker added meanwhile; returns tag ids."""
+    if not rows:
+        return []
+    dialect = session.get_bind().dialect.name
+    if dialect == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert as dialect_insert
+    else:
+        from sqlalchemy.dialects.sqlite import insert as dialect_insert
+    stmt = (
+        dialect_insert(ImageTag)
+        .values(rows)
+        .on_conflict_do_nothing(index_elements=["image_id", "tag_id"])
+        .returning(ImageTag.tag_id)
+    )
+    return [int(t) for t in session.execute(stmt).scalars()]
 
 
 def rethreshold_image(session: Session, image: Image, thresholds: Thresholds) -> int:
@@ -527,17 +614,20 @@ def sync_character_tags(session: Session, image_id: int) -> int:
     for tag_id, (status, source) in wanted.items():
         existing = rows.get(tag_id)
         if existing is None:
-            session.execute(
-                insert(ImageTag).values(
-                    image_id=image_id,
-                    tag_id=tag_id,
-                    source=source,
-                    status=status,
-                    confidence=1.0 if status == TagStatus.confirmed else 0.5,
-                )
+            inserted = _insert_links(
+                session,
+                [
+                    {
+                        "image_id": image_id,
+                        "tag_id": tag_id,
+                        "source": source,
+                        "status": status,
+                        "confidence": 1.0 if status == TagStatus.confirmed else 0.5,
+                    }
+                ],
             )
-            bump_counts(session, [tag_id], 1, status=status)
-            added += 1
+            bump_counts(session, inserted, 1, status=status)
+            added += len(inserted)
         elif existing[1] == TagStatus.rejected:
             continue  # the human said "not on this image"
         elif existing[0] in derived and existing[1] != status:

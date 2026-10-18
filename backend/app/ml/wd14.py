@@ -18,7 +18,7 @@ import numpy as np
 from PIL import Image
 
 from app.enums import TagCategory
-from app.ml.store import input_name, model_file, onnx_session
+from app.ml.store import input_name, model_file, onnx_session, run_session
 from app.settings import settings
 
 log = logging.getLogger(__name__)
@@ -127,11 +127,13 @@ class Wd14Tagger:
         if not images:
             return []
         self.load()
-        batch = np.stack([self.preprocess(img) for img in images]).astype(np.float32)
-        outputs: list[Any] = self._session.run(None, {self._input: batch})  # type: ignore[union-attr]
-        scores = outputs[0]
-        if scores.ndim == 1:
-            scores = scores.reshape(1, -1)
+        chunks = []
+        size = max(1, settings.tagger_batch_size)
+        for start in range(0, len(images), size):
+            batch = np.stack([self.preprocess(img) for img in images[start : start + size]])
+            outputs: list[Any] = run_session(self._session, {self._input: batch.astype(np.float32)})
+            chunks.append(np.asarray(outputs[0]).reshape(len(batch), -1))
+        scores = np.concatenate(chunks, axis=0)
 
         vocab = self._vocab
         assert vocab is not None

@@ -29,6 +29,7 @@ NUMERIC_KEYS: dict[str, tuple[str, float | None, float | None]] = {
     "detector_max_crops": ("int", 1, 100),
     "min_crop_pixels": ("int", 8, 1024),
     "embed_batch_size": ("int", 1, 256),
+    "tagger_batch_size": ("int", 1, 128),
     "cluster_min_size": ("int", 1, 50),
     "cluster_min_samples": ("int", 1, 50),
     "inbox_min_size": ("int", 1, 50),

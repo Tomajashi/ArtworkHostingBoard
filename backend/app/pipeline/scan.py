@@ -178,7 +178,9 @@ def _attach_path(
 
 
 def _queue_work(session: Session, image_id: int) -> None:
-    # Tag first: it also writes the preview, and weak labels need its scores.
+    # Same priority, enqueued tag-then-detect: images flow through both stages in scan
+    # order, so the character inbox fills while a big first run is still tagging. Weak
+    # labels are refreshed by whichever of the two stages finishes second.
     queue.enqueue(
         session, JobType.tag, {"image_id": image_id}, dedupe_key=f"tag:{image_id}", priority=30
     )
@@ -187,7 +189,7 @@ def _queue_work(session: Session, image_id: int) -> None:
         JobType.detect,
         {"image_id": image_id},
         dedupe_key=f"detect:{image_id}",
-        priority=40,
+        priority=30,
     )
 
 

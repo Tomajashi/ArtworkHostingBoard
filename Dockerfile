@@ -38,9 +38,11 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/artwork-board
+# Dependencies first, from pyproject.toml alone, so editing app code does not invalidate
+# this layer (the CUDA variant downloads ~3 GB of wheels here).
 COPY backend/pyproject.toml ./pyproject.toml
-COPY backend/app ./app
-RUN pip install --no-cache-dir . "pyvips==2.2.3" \
+RUN mkdir -p app && touch app/__init__.py \
+    && pip install --no-cache-dir . "pyvips==2.2.3" \
     && case "$ACCEL" in \
          cuda) pip uninstall -y onnxruntime \
                && pip install --no-cache-dir "onnxruntime-gpu[cuda,cudnn]==${ONNXRUNTIME_VERSION}" ;; \
@@ -48,7 +50,10 @@ RUN pip install --no-cache-dir . "pyvips==2.2.3" \
                && pip install --no-cache-dir "onnxruntime-openvino==${ONNXRUNTIME_VERSION}" ;; \
          cpu) ;; \
          *) echo "unknown ACCEL=$ACCEL (use cpu, cuda or openvino)" >&2; exit 1 ;; \
-       esac
+       esac \
+    && pip uninstall -y artwork-board && rm -rf app
+COPY backend/app ./app
+RUN pip install --no-cache-dir --no-deps .
 # CUDA/cuDNN come from pip wheels (no 3 GB CUDA base image); make them findable even when
 # onnxruntime.preload_dlls() is unavailable.
 ENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib:/usr/local/lib/python3.12/site-packages/nvidia/cudnn/lib:/usr/local/lib/python3.12/site-packages/nvidia/cufft/lib:/usr/local/lib/python3.12/site-packages/nvidia/curand/lib:/usr/local/lib/python3.12/site-packages/nvidia/cuda_runtime/lib:/usr/local/lib/python3.12/site-packages/nvidia/cuda_nvrtc/lib
