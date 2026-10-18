@@ -41,6 +41,7 @@ from app.models import (
     TagCount,
     TagImplication,
 )
+from app.pipeline.scope import in_scope_clause
 from app.settings import settings
 
 MAX_CLAUSES = 64
@@ -623,6 +624,10 @@ def build_filters(session: Session, parsed: ParsedQuery, *, rating_max: str | No
     # Trashed duplicates disappear from browsing unless asked for explicitly.
     if not any(isinstance(item, Term) and item.field == "trashed" for item in parsed.terms):
         clauses.append(Image.trashed_at.is_(None))
+    # So does art outside the "folders to index" (Settings -> Library).
+    scope = in_scope_clause()
+    if scope is not None:
+        clauses.append(scope)
 
     ceiling = rating_clause(rating_max)
     if ceiling is not None:

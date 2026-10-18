@@ -26,6 +26,7 @@ from ..db import get_session
 from ..enums import JobType, PathFlag, TagStatus
 from ..models import Image, ImagePath, ImageTag
 from ..pipeline import queue
+from ..pipeline.scope import in_scope_clause
 from ..pipeline.trash import (
     TrashError,
     delete_status,
@@ -143,7 +144,10 @@ def list_duplicates(
         return out
 
     column = Image.dup_group if kind == "similar" else Image.variant_group
-    base = select(column).where(column.isnot(None), Image.trashed_at.is_(None))
+    visible = [Image.trashed_at.is_(None)]
+    if (scope := in_scope_clause()) is not None:
+        visible.append(scope)
+    base = select(column).where(column.isnot(None), *visible)
     groups_q = base.group_by(column).having(func.count() > 1).order_by(func.count().desc(), column)
     out["total"] = int(
         session.execute(select(func.count()).select_from(groups_q.subquery())).scalar_one()
@@ -151,9 +155,7 @@ def list_duplicates(
     labels = list(session.execute(groups_q.limit(limit).offset(offset)).scalars().all())
     members = (
         session.execute(
-            select(Image)
-            .where(column.in_(labels), Image.trashed_at.is_(None))
-            .options(selectinload(Image.paths))
+            select(Image).where(column.in_(labels), *visible).options(selectinload(Image.paths))
         )
         .scalars()
         .all()

@@ -70,6 +70,9 @@ CHOICE_KEYS: dict[str, tuple[str, ...]] = {
 
 BOOL_KEYS: tuple[str, ...] = ("safe_mode_default", "use_gpu")
 
+# Free text: key -> maximum length.
+TEXT_KEYS: dict[str, int] = {"scan_folders": 8000, "library_client_path": 1024}
+
 # Free-text model keys: changing any of these means the loaded ONNX sessions are stale.
 MODEL_KEYS: tuple[str, ...] = ("tagger_model", "detector_model", "embed_model")
 # Everything that requires dropping cached models/sessions when it changes.
@@ -83,7 +86,9 @@ RELOAD_KEYS: tuple[str, ...] = MODEL_KEYS + (
 RETHRESHOLD_KEYS: tuple[str, ...] = ("general_threshold", "character_threshold")
 
 RUNTIME_KEYS: tuple[str, ...] = tuple(
-    dict.fromkeys(tuple(NUMERIC_KEYS) + tuple(CHOICE_KEYS) + BOOL_KEYS + MODEL_KEYS)
+    dict.fromkeys(
+        tuple(NUMERIC_KEYS) + tuple(CHOICE_KEYS) + BOOL_KEYS + MODEL_KEYS + tuple(TEXT_KEYS)
+    )
 )
 
 # Env/config defaults, captured before any DB override is applied, so the settings
@@ -112,6 +117,18 @@ def coerce(key: str, raw: Any) -> Any:
             if text.lower() == option.lower():
                 return option
         raise ValueError(f"{key} must be one of {', '.join(allowed)}")
+    if key in TEXT_KEYS:
+        text = "" if raw is None else str(raw)
+        if len(text) > TEXT_KEYS[key] or any(ord(c) < 32 and c not in "\n\r\t" for c in text):
+            raise ValueError(f"{key} is too long or contains control characters")
+        if key == "scan_folders":
+            folders = [f.strip() for f in text.splitlines() if f.strip()]
+            for folder in folders:
+                parts = folder.replace("\\", "/").split("/")
+                if ".." in parts or folder.startswith(("/", "\\")) or ":" in folder:
+                    raise ValueError(f"scan_folders: {folder!r} is not a folder in the library")
+            return "\n".join(folders)
+        return text.strip()
     if key in MODEL_KEYS:
         text = str(raw).strip()
         if not text or len(text) > 128:
@@ -203,6 +220,7 @@ __all__ = [
     "RETHRESHOLD_KEYS",
     "NUMERIC_KEYS",
     "RUNTIME_KEYS",
+    "TEXT_KEYS",
     "apply_overrides",
     "clear_override",
     "coerce",

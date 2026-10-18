@@ -30,6 +30,7 @@ node_modules/
 # Env / secrets
 .env
 .env.local
+.env.bak
 
 # Local tooling
 .claude/launch.json

@@ -7,6 +7,8 @@ const backend = process.env.BACKEND_URL ?? "http://127.0.0.1:8000";
 
 export default defineConfig({
   plugins: [react()],
+  // relative asset URLs: the same build works at / and under a proxy sub-path
+  base: "./",
   server: {
     proxy: {
       "/api": backend,

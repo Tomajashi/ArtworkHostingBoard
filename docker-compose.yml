@@ -23,6 +23,18 @@ x-app-env: &app-env
   POSTGRES_USER: ${POSTGRES_USER:-board}
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
   LIBRARY_PATH: /library
+  # where /library comes from, shown in Settings -> Library (never the SMB password)
+  LIBRARY_SOURCE: bind
+  LIBRARY_HOST_PATH: ${LIBRARY_HOST_PATH:-./library}
+  LIBRARY_MODE: ${LIBRARY_MODE:-ro}
+  NAS_HOST: ${NAS_HOST:-}
+  SMB_SHARE: ${SMB_SHARE:-}
+  SMB_VERSION: ${SMB_VERSION:-3.0}
+  SMB_USERNAME: ${SMB_USERNAME:-}
+  NFS_EXPORT: ${NFS_EXPORT:-}
+  NFS_VERSION: ${NFS_VERSION:-4.1}
+  LIBRARY_CLIENT_PATH: ${LIBRARY_CLIENT_PATH:-}
+  BASE_PATH: ${BASE_PATH:-}
   DATA_PATH: /data
   MODELS_PATH: /models
   EXPORT_PATH: /export

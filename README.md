@@ -20,6 +20,9 @@ browse and search booru-style. Originals are never moved or modified.
 - **Deleting** (off by default; the library stays read-only unless you enable it): remove
   duplicates or any selected artwork from the NAS, either to a restorable trash folder on
   the share or permanently.
+- **Library settings**: change the NAS share from the Settings page (applied by a helper
+  script that test-mounts it first), choose which folders to index, show each file's path
+  as your PC sees it, and serve the board under any URL or reverse-proxy sub-path.
 - **Built for NAS libraries**: NFS/SMB mounts handled by Docker, one read per file while
   scanning, guards against unmounted shares, CPU caps, CPU-only by default with optional
   NVIDIA/Intel acceleration.

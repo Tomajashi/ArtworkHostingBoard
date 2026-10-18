@@ -205,12 +205,15 @@ def scan(
     force: bool = False,
     force_missing: bool = False,
 ) -> ScanStats:
-    """Walk ``root`` (default: the library) and register new, changed and moved files.
+    """Walk ``root`` (default: the folders to index) and register new, changed and moved files.
 
     ``force`` re-hashes every file regardless of size/mtime. ``force_missing`` skips the
     "share looks unmounted" guard when flagging missing files (use after a real cleanup).
     """
+    from .scope import scan_roots
+
     library = settings.library_path
+    targets = [Path(root)] if root else scan_roots()
     root = Path(root) if root else library
     check_library(root)
 
@@ -247,18 +250,27 @@ def scan(
         if settings.scan_io_pause_ms:
             time.sleep(settings.scan_io_pause_ms / 1000.0)
 
+    walked: list[Path] = []
     try:
-        for path, st in iter_files(root, stats):
-            buffer.append((path, st))
-            seen_top[_top_level(path.as_posix(), library)] += 1
-            stats.walked += 1
-            if len(buffer) >= BATCH:
-                flush()
+        for target in targets:
+            if not target.is_dir():
+                # a chosen folder that is gone (renamed?) must not flag its files missing
+                log.warning("scan: folder %s not found; skipped", target)
+                stats.errors.append(f"folder not found: {target}")
+                continue
+            walked.append(target)
+            for path, st in iter_files(target, stats):
+                buffer.append((path, st))
+                seen_top[_top_level(path.as_posix(), library)] += 1
+                stats.walked += 1
+                if len(buffer) >= BATCH:
+                    flush()
         flush()
     finally:
         pool.shutdown(wait=True)
 
-    _flag_missing(session, root, library, now, seen_top, stats, force=force_missing)
+    for target in walked:
+        _flag_missing(session, target, library, now, seen_top, stats, force=force_missing)
     # A trashed file put back by hand on the NAS is seen again: un-trash its image.
     revived = select(ImagePath.image_id).where(ImagePath.flag == PathFlag.ok)
     session.execute(
@@ -281,7 +293,7 @@ def _flag_missing(
     force: bool,
 ) -> None:
     """Soft-flag paths under ``root`` that this scan did not see, with NAS safety rails."""
-    prefix = root.as_posix().rstrip("/")
+    prefix = root.as_posix().rstrip("/") + "/"  # "/library/a/" must not match "/library/ab/"
     unseen = session.execute(
         select(ImagePath.id, ImagePath.path).where(
             ImagePath.last_seen_at < now,

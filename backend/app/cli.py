@@ -52,6 +52,22 @@ def _progress(label: str):
 # --------------------------------------------------------------------------- setup
 
 
+@app.command("library-target")
+def library_target_command(
+    clear: bool = typer.Option(False, "--clear", help="Forget the pending change (applied)."),
+) -> None:
+    """Print the pending library location from Settings as .env lines (for set-library)."""
+    from .pipeline import location
+
+    with session_scope() as session:
+        if clear:
+            location.clear_pending(session)
+            return
+        target = location.get_pending(session)
+    if target:
+        typer.echo("\n".join(location.env_lines(target)))
+
+
 @app.command("init-db")
 def init_db_command(
     no_extensions: bool = typer.Option(False, help="Skip CREATE EXTENSION (needs a superuser)."),
@@ -92,13 +108,21 @@ def config_command() -> None:
 def scan_command(
     root: Path | None = typer.Option(None, "--root", help="Defaults to LIBRARY_PATH."),
     quiet: bool = typer.Option(False, help="Suppress the per-batch progress line."),
+    force_missing: bool = typer.Option(
+        False, help="Flag vanished files missing even if most of the library is gone."
+    ),
 ) -> None:
     """Walk the library and register new/changed files."""
     from .pipeline.scan import scan as run_scan
 
     init_db()
     with session_scope() as session:
-        stats = run_scan(session, root=root, progress_cb=None if quiet else _progress("scan"))
+        stats = run_scan(
+            session,
+            root=root,
+            progress_cb=None if quiet else _progress("scan"),
+            force_missing=force_missing,
+        )
     _echo(dataclasses.asdict(stats))
 
 

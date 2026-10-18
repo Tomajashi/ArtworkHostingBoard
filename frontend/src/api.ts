@@ -55,7 +55,7 @@ export type ImageDetail = ImageItem & {
   similar: number[];
   versions: number[];
   exif: Record<string, string>;
-  paths: Array<{ path: string; flag: string; size_bytes: number; mtime: number; error: string | null }>;
+  paths: Array<{ path: string; client_path: string | null; flag: string; size_bytes: number; mtime: number; error: string | null }>;
   tag_model: string | null;
   detect_model: string | null;
 };
@@ -153,9 +153,15 @@ export class ApiError extends Error {
 // Fired on any 401 so the shell can show the login page instead of broken screens.
 export const authEvents = new EventTarget();
 
+/**
+ * Server paths are written "/api/..." in the code but requested relative to the page, so the
+ * board also works under a sub-path behind a reverse proxy (https://nas/artwork/).
+ */
+export const url = (path: string) => path.replace(/^\//, "");
+
 export async function api<T>(path: string, init?: RequestInit & { json?: unknown }): Promise<T> {
   const { json, ...rest } = init ?? {};
-  const response = await fetch(path, {
+  const response = await fetch(url(path), {
     credentials: "same-origin",
     ...rest,
     headers: { ...(json !== undefined ? { "Content-Type": "application/json" } : {}), ...rest.headers },
@@ -174,12 +180,36 @@ export async function api<T>(path: string, init?: RequestInit & { json?: unknown
 export const post = <T>(path: string, json?: unknown) => api<T>(path, { method: "POST", json: json ?? {} });
 export const del = <T>(path: string) => api<T>(path, { method: "DELETE" });
 
-export const thumbUrl = (id: number, size = 256) => `/thumbs/${id}/${size}`;
+export const thumbUrl = (id: number, size = 256) => url(`/thumbs/${id}/${size}`);
 export const cropUrl = (imageId: number, detectionId: number, size = 224) =>
-  `/thumbs/${imageId}/crop/${detectionId}?size=${size}`;
-export const fileUrl = (id: number, download = false) => `/api/images/${id}/file${download ? "?download=true" : ""}`;
+  url(`/thumbs/${imageId}/crop/${detectionId}?size=${size}`);
+export const fileUrl = (id: number, download = false) => url(`/api/images/${id}/file${download ? "?download=true" : ""}`);
 
 export const pretty = (name: string) => name.replaceAll("_", " ");
+
+/** Copy text; falls back to execCommand because navigator.clipboard needs HTTPS or localhost. */
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fall through to the legacy path
+  }
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.opacity = "0";
+  document.body.appendChild(area);
+  area.select();
+  try {
+    return document.execCommand("copy");
+  } finally {
+    area.remove();
+  }
+}
 
 export function ratingAbove(rating: Rating, ceiling: Rating): boolean {
   return RATINGS.indexOf(rating) > RATINGS.indexOf(ceiling);

@@ -40,6 +40,24 @@ class Settings(BaseSettings):
 
     # --- paths ---
     library_path: Path = Path("/library")
+    # Where /library comes from, as configured in .env / compose (shown on the settings page;
+    # changing the share itself is done by scripts/set-library). Never holds the password.
+    library_source: Literal["bind", "smb", "nfs"] = "bind"
+    library_host_path: str = ""
+    library_mode: str = "ro"
+    nas_host: str = ""
+    smb_share: str = ""
+    smb_version: str = "3.0"
+    smb_username: str = ""
+    nfs_export: str = ""
+    nfs_version: str = "4.1"
+    # Library-relative folders to index, one per line; empty = the whole library.
+    scan_folders: str = ""
+    # How a PC reaches /library (X:\art, \\nas\share\art, /Volumes/art), shown next to
+    # each file so it can be copied. Empty: derived from the SMB share when there is one.
+    library_client_path: str = ""
+    # URL prefix when served behind a reverse proxy that does not strip it, e.g. /artwork.
+    base_path: str = ""
     data_path: Path = Path("/data")
     models_path: Path = Path("/models")
     export_path: Path | None = None
@@ -200,6 +218,43 @@ class Settings(BaseSettings):
     @property
     def crop_dir(self) -> Path:
         return self.data_path / "crops"
+
+    @field_validator("base_path", mode="before")
+    @classmethod
+    def _normalise_base_path(cls, v):
+        text = str(v or "").strip().strip("/")
+        return f"/{text}" if text else ""
+
+    @property
+    def scan_folder_list(self) -> list[str]:
+        """Normalised library-relative folders from ``scan_folders`` ([] = everything)."""
+        out: list[str] = []
+        for raw in self.scan_folders.splitlines():
+            parts = [p for p in raw.strip().replace("\\", "/").split("/") if p not in ("", ".")]
+            if parts and ".." not in parts:
+                folder = "/".join(parts)
+                if folder not in out:
+                    out.append(folder)
+        return out
+
+    @property
+    def library_url(self) -> str:
+        """Human-readable address of the library source."""
+        if self.library_source == "smb" and self.nas_host:
+            return f"smb://{self.nas_host}/{self.smb_share.strip('/')}"
+        if self.library_source == "nfs" and self.nas_host:
+            return f"nfs://{self.nas_host}{self.nfs_export}"
+        return self.library_host_path or str(self.library_path)
+
+    @property
+    def client_root(self) -> str:
+        """``library_client_path``, or the UNC path of the SMB share."""
+        if self.library_client_path.strip():
+            return self.library_client_path.strip()
+        if self.library_source == "smb" and self.nas_host and self.smb_share:
+            share = self.smb_share.strip("/").replace("/", "\\")
+            return f"\\\\{self.nas_host}\\{share}"
+        return ""
 
     @property
     def scan_exclude_patterns(self) -> list[str]:
