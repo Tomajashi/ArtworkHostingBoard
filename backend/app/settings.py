@@ -102,6 +102,8 @@ class Settings(BaseSettings):
     detector_max_crops: int = 12
     min_crop_pixels: int = 48  # crops smaller than this are dropped as noise
     embed_batch_size: int = 32
+    # images per WD14 forward pass; EVA02-large at 448 px needs ~0.5 GB of GPU memory each
+    tagger_batch_size: int = 8
 
     # --- clustering / assignment ---
     # CCIP's own metric is a *difference* (lower = same character); its published

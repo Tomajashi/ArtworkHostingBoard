@@ -21,7 +21,7 @@ from typing import Any, Protocol
 import numpy as np
 from PIL import Image
 
-from app.ml.store import input_name, model_file, onnx_session, optional_json
+from app.ml.store import input_name, model_file, onnx_session, optional_json, run_session
 from app.settings import settings
 
 log = logging.getLogger(__name__)
@@ -120,7 +120,7 @@ class CcipEmbedder:
         for start in range(0, len(images), size):
             chunk = images[start : start + size]
             batch = np.stack([self._preprocess(img) for img in chunk]).astype(np.float32)
-            feats = self._feat.run(None, {self._feat_input: batch})[0]  # type: ignore[union-attr]
+            feats = run_session(self._feat, {self._feat_input: batch})[0]
             out.append(np.asarray(feats, dtype=np.float32).reshape(len(chunk), -1))
         result = np.concatenate(out, axis=0)
         if result.shape[1] != EMBED_DIM:
@@ -139,7 +139,7 @@ class CcipEmbedder:
         if not self.has_metric:
             return cosine_distance(features)
         self.load()
-        out = self._metric.run(None, {self._metric_input: features})[0]  # type: ignore[union-attr]
+        out = run_session(self._metric, {self._metric_input: features})[0]
         return np.asarray(out, dtype=np.float32)
 
 

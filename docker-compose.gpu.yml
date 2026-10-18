@@ -20,7 +20,7 @@ services:
     environment:
       USE_GPU: "true"
       GPU_BACKEND: cuda
-      BATCH_IMAGES: ${BATCH_IMAGES:-32}
+      BATCH_IMAGES: ${BATCH_IMAGES:-16}
     deploy:
       resources:
         reservations:

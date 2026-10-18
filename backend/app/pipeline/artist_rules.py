@@ -85,23 +85,20 @@ def clean_name(value: Any) -> str:
 
 def attach(session: Session, image_id: int, tag: Tag, *, confidence: float = 1.0) -> bool:
     """Attach an imported tag unless the image already has it (any source, any status)."""
-    exists = session.execute(
-        select(ImageTag.id).where(ImageTag.image_id == image_id, ImageTag.tag_id == tag.id)
-    ).first()
-    if exists:
-        return False
-    session.add(
-        ImageTag(
-            image_id=image_id,
-            tag_id=tag.id,
-            source=TagSource.import_,
-            status=TagStatus.confirmed,
-            confidence=round(float(confidence), 4),
-        )
+    added = tag_layer._insert_links(
+        session,
+        [
+            {
+                "image_id": image_id,
+                "tag_id": tag.id,
+                "source": TagSource.import_,
+                "status": TagStatus.confirmed,
+                "confidence": round(float(confidence), 4),
+            }
+        ],
     )
-    session.flush()
-    tag_layer.bump_counts(session, [tag.id], 1)
-    return True
+    tag_layer.bump_counts(session, added, 1)
+    return bool(added)
 
 
 def relative_path(image: Image) -> str | None:

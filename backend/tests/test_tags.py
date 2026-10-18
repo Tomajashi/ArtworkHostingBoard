@@ -52,6 +52,7 @@ def link(session, image: Image, tag: Tag, source: TagSource, status: TagStatus) 
 
 
 def counts_for(session) -> dict[str, int]:
+    tag_ops.flush_counts(session)  # counts are written in one pass before commit
     return {
         tag.name: count.total
         for count, tag in session.query(TagCount, Tag).filter(TagCount.tag_id == Tag.id).all()
@@ -117,7 +118,7 @@ def test_reapplying_replaces_model_tags_but_keeps_manual_ones(session):
     assert names == {"1girl", "favourite"}
 
     counts = counts_for(session)
-    assert counts["smile"] == 0
+    assert counts.get("smile", 0) == 0  # net-zero changes write no row; missing = 0
     assert counts["1girl"] == 1
     assert counts["favourite"] == 1
 
@@ -191,3 +192,31 @@ def test_aliases_are_unique_and_never_self(session):
 
     resolved = tag_ops.get_tag_by_name(session, "miku")
     assert resolved is not None and resolved.id == tag.id
+
+
+def test_counts_are_written_once_at_commit_and_dropped_on_rollback(session):
+    """Concurrent workers deadlocked on tag_counts when every bump hit the rows directly."""
+    tag = tag_ops.get_tag(session, "solo", TagCategory.general)
+    tag_ops.bump_counts(session, [tag.id], 1)
+    tag_ops.bump_counts(session, [tag.id], 1, status=TagStatus.suggested)
+    assert session.get(TagCount, tag.id) is None  # nothing written yet
+    session.commit()
+    row = session.get(TagCount, tag.id)
+    assert (row.total, row.confirmed, row.suggested) == (2, 1, 1)
+
+    tag_ops.bump_counts(session, [tag.id], 5)
+    session.rollback()
+    session.commit()
+    session.refresh(row)
+    assert row.total == 2
+
+
+def test_get_tag_tolerates_a_concurrent_insert(session):
+    """Another worker created the same tag first: insert-or-ignore, then reuse it."""
+    from app.db import SessionLocal
+
+    with SessionLocal() as other:
+        first = tag_ops.get_tag(other, "brand_new_tag", TagCategory.general)
+        other.commit()
+    again = tag_ops.get_tag(session, "brand_new_tag", TagCategory.general)
+    assert again.id == first.id

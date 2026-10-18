@@ -281,8 +281,25 @@ cache pool (`/mnt/cache/appdata/artwork-board/...`), not the array.
 ### Docker Desktop (Windows / macOS)
 
 Mapped drive letters and `\\nas\share` paths are not visible to containers. Use the SMB
-overlay (section 4c) — the Docker VM mounts the share itself. Keep `data`, `models` and
-`postgres` on the local disk (the default `./data` etc. relative to the repo).
+overlay (section 4c) — the Docker VM mounts the share itself. A mapped drive tells you the
+values: `net use` shows e.g. `X: \\TRUENAS\toma1`, so `SMB_SHARE=toma1/sub/folder`; use
+the NAS **IP** for `NAS_HOST` (the Docker VM may not resolve Windows names).
+
+Add `docker-compose.desktop.yml`: it keeps the database, thumbnails and models in
+Docker-managed volumes, because Windows folders bind-mounted into Linux containers are
+slow for hundreds of thousands of small files and unreliable for PostgreSQL. To avoid
+typing every `-f`, put the list in `.env` (`;` separates files on Windows):
+
+```ini
+COMPOSE_FILE=docker-compose.yml;docker-compose.smb.yml;docker-compose.gpu.yml;docker-compose.desktop.yml
+```
+
+NVIDIA GPUs work through WSL 2 with just the Windows driver (no toolkit to install). Keep
+`TAGGER_BATCH_SIZE` at 8 or lower: if GPU memory overflows, the Windows driver silently
+spills into system RAM and inference becomes many times slower instead of failing.
+`WORKER_CONCURRENCY=4` lets one thread scan while the others overlap NAS reads around the
+GPU. Measured on an RTX 3080 over SMB: ~400 files/min scanned and ~335 images/min through
+person detection + CCIP, with the NAS link (not the GPU) as the limit.
 
 ## 6. GPU acceleration
 

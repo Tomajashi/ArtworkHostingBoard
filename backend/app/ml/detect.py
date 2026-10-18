@@ -20,7 +20,7 @@ from typing import Any, Protocol
 import numpy as np
 from PIL import Image
 
-from app.ml.store import input_name, model_file, onnx_session, optional_json
+from app.ml.store import input_name, model_file, onnx_session, optional_json, run_session
 from app.settings import settings
 
 log = logging.getLogger(__name__)
@@ -153,7 +153,7 @@ class OnnxYoloDetector:
     def detect(self, image: Image.Image) -> list[Box]:
         self.load()
         data, scale, pad_x, pad_y = self._letterbox(image)
-        out = self._session.run(None, {self._input: data})[0]  # type: ignore[union-attr]
+        out = run_session(self._session, {self._input: data})[0]
 
         # Ultralytics YOLOv8 ONNX: (1, 4 + n_classes, anchors) - channels first, no
         # objectness column. Some exports are already (anchors, 4 + n_classes).

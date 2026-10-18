@@ -1,0 +1,28 @@
+# Docker Desktop (Windows / macOS) overlay.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.smb.yml -f docker-compose.desktop.yml up -d
+#
+# Windows folders bind-mounted into Linux containers are slow for hundreds of thousands of
+# small files (thumbnails, crops) and PostgreSQL cannot reliably keep its data there
+# (permissions/fsync). This keeps database, app data and models in Docker-managed volumes
+# inside the Docker Desktop VM. Only the optional export stays a normal Windows folder.
+#
+# Back up the database with pg_dump (docs/DOCKER_SETUP.md, section 9); `docker compose
+# down -v` would delete these volumes.
+services:
+  db:
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+  app:
+    volumes:
+      - appdata:/data
+      - models:/models
+  worker:
+    volumes:
+      - appdata:/data
+      - models:/models
+
+volumes:
+  pgdata:
+  appdata:
+  models:
