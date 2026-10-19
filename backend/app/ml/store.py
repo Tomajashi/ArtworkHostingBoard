@@ -337,6 +337,9 @@ def onnx_session(path: Path, *, intra_op_threads: int | None = None):
 
         so = ort.SessionOptions()
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        # The CPU arena grows to the largest batch ever seen and never shrinks; plain
+        # malloc/free (returned to the OS by app.memory) costs a few percent at most.
+        so.enable_cpu_mem_arena = False
         if threads:
             # Caps CPU use per inference so a NAS stays responsive while indexing.
             so.intra_op_num_threads = int(threads)

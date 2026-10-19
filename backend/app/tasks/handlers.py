@@ -574,7 +574,11 @@ def handle_artist_import(session: Session, job: Job) -> None:
 
     payload: dict[str, Any] = job.payload or {}
     result = apply_rules(
-        session, limit=payload.get("limit"), job=job, everything=bool(payload.get("all"))
+        session,
+        limit=payload.get("limit"),
+        job=job,
+        everything=bool(payload.get("all")),
+        new_only=payload.get("reason") == "post-scan",
     )
     queue.complete(session, job)
     session.commit()

@@ -7,17 +7,27 @@
 # (permissions/fsync). This keeps database, app data and models in Docker-managed volumes
 # inside the Docker Desktop VM. Only the optional export stays a normal Windows folder.
 #
+# Memory: Docker Desktop runs the containers in a VM (vmmemWSL on Windows) that keeps the
+# file cache of everything read from the NAS and does not give it back to Windows. Indexing
+# a big library reads every image several times, so without limits the VM grows to half
+# of the machine's RAM. Each container's limit also caps the file cache charged to it, so
+# the VM stays near the sum of these. The worker needs ~3 GB itself with the GPU (more on
+# CPU-only inference); raise WORKER_MEMORY_LIMIT if the log shows it being OOM-killed.
+#
 # Back up the database with pg_dump (docs/DOCKER_SETUP.md, section 9); `docker compose
 # down -v` would delete these volumes.
 services:
   db:
+    mem_limit: ${DB_MEMORY_LIMIT:-4g}
     volumes:
       - pgdata:/var/lib/postgresql/data
   app:
+    mem_limit: ${APP_MEMORY_LIMIT:-2g}
     volumes:
       - appdata:/data
       - models:/models
   worker:
+    mem_limit: ${WORKER_MEMORY_LIMIT:-8g}
     volumes:
       - appdata:/data
       - models:/models
