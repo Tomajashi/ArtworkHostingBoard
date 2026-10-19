@@ -392,9 +392,12 @@ nav { height: 100%; display: flex; gap: 22px; overflow-x: auto; scrollbar-width:
 
 /* Videos */
 .video-badge { position: absolute; top: 6px; left: 6px; background: #000b; color: #fff; font: 600 11px var(--mono); padding: 3px 7px; border-radius: 6px; pointer-events: none; }
-.video-frame { position: relative; width: 100%; height: 100%; display: grid; place-items: center; min-height: 0; }
-.detail-video { max-width: 100%; max-height: 100%; width: 100%; background: #000; border-radius: 8px; }
-.video-people { display: grid; gap: 8px; padding: 10px 14px; font-size: 13px; }
+/* videos: player on top, the people strip below it in the flow (not floating like the
+   picture toolbar), so the player can never cover it */
+.detail-image-wrap.video { grid-template-rows: minmax(0, 1fr) auto; place-items: stretch; gap: 10px; padding: 50px 54px 12px; }
+.video-frame { position: relative; display: grid; place-items: center; min-height: 0; min-width: 0; }
+.detail-video { width: 100%; height: 100%; max-height: calc(96vh - 260px); object-fit: contain; background: #000; border-radius: 8px; }
+.video-people { display: grid; gap: 8px; font-size: 13px; min-width: 0; }
 .video-people-strip { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
 .video-person { flex: 0 0 104px; display: grid; gap: 4px; padding: 4px; border: 1px solid var(--line); border-radius: 8px; background: #141922; color: inherit; cursor: pointer; text-align: left; }
 .video-person img { width: 100%; height: 96px; object-fit: cover; border-radius: 5px; background: #0c0f15; }
@@ -403,3 +406,4 @@ nav { height: 100%; display: flex; gap: 22px; overflow-x: auto; scrollbar-width:
 .video-person.status-confirmed { border-color: #3c7d5a; }
 .video-unplayable { display: grid; gap: 10px; justify-items: center; text-align: center; font-size: 13px; }
 .video-unplayable img { max-height: 70vh; }
+@media (max-width: 860px) { .detail-image-wrap.video { padding: 46px 10px 12px; } .detail-video { max-height: 50vh; } }

@@ -147,7 +147,7 @@ export function DetailModal({
         {detail.isError && <p className="error">{detail.error.message}</p>}
         {data && (
           <>
-            <div className="detail-image-wrap">
+            <div className={`detail-image-wrap${isVideo ? " video" : ""}`}>
               {index > 0 && (
                 <button className="nav-arrow left" onClick={() => onNavigate(ids[index - 1])} aria-label="Previous">
                   ‹
