@@ -82,6 +82,7 @@ FIELDS = {
     "dup",
     "missing",
     "trashed",
+    "type",
     "sort",
     "seed",
 }
@@ -603,6 +604,12 @@ def build_filters(session: Session, parsed: ParsedQuery, *, rating_max: str | No
             return (
                 Image.trashed_at.isnot(None) if _truthy(term.value) else Image.trashed_at.is_(None)
             )
+
+        if term.field == "type":  # type:video / type:image
+            kind = term.value.lower().rstrip("s")
+            if kind not in ("video", "image"):
+                raise QueryError("type: must be video or image")
+            return Image.media_kind == kind
 
         if term.field == "missing":
             ok = _path_exists(ImagePath.flag == PathFlag.ok)

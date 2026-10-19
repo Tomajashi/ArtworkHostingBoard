@@ -23,9 +23,11 @@ from ..models import (
     Tag,
 )
 from ..pipeline import thumbs
+from ..pipeline.hashing import ImageReadError
 from ..pipeline.location import client_path
 from ..pipeline.queue import enqueue
 from ..pipeline.tags import get_tag, reject_tag, set_manual_tag
+from ..pipeline.video import MEDIA_TYPES as VIDEO_MEDIA_TYPES
 from ..search.query import (
     QueryError,
     autocomplete,
@@ -64,6 +66,7 @@ MEDIA_TYPES = {
     ".avif": "image/avif",
     ".heic": "image/heic",
     ".heif": "image/heif",
+    **VIDEO_MEDIA_TYPES,
 }
 CACHE_IMMUTABLE = {"Cache-Control": "private, max-age=86400"}
 
@@ -97,6 +100,8 @@ def image_out(image: Image) -> ImageOut:
         added_at=image.added_at,
         tag_model=image.tag_model,
         detect_model=image.detect_model,
+        media_kind=image.media_kind or "image",
+        duration_ms=image.duration_ms,
     )
 
 
@@ -243,6 +248,7 @@ def detection_out(detection: Detection) -> dict[str, Any]:
         "weak_label": detection.weak_label,
         "cluster_id": detection.cluster_id,
         "has_embedding": detection.embedding is not None,
+        "frame_ms": detection.frame_ms,
     }
 
 
@@ -303,7 +309,7 @@ def image_detail(
         for p in image.paths
     ]
     exif_data: dict[str, str] = {}
-    if exif:
+    if exif and image.media_kind != "video":
         from ..pipeline.hashing import exif_summary, png_text_chunks
 
         try:
@@ -538,9 +544,16 @@ def detection_crop(
     try:
         source = resolve_source(image)
         blob = thumbs.crop_jpeg(
-            source, detection.x, detection.y, detection.w, detection.h, size, detection.id
+            source,
+            detection.x,
+            detection.y,
+            detection.w,
+            detection.h,
+            size,
+            detection.id,
+            frame_ms=detection.frame_ms if image.media_kind == "video" else None,
         )
-    except StageError as exc:
+    except (StageError, ImageReadError) as exc:
         raise HTTPException(status_code=410, detail=str(exc)) from exc
     return Response(content=blob, media_type="image/jpeg", headers=CACHE_IMMUTABLE)
 

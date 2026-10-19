@@ -35,13 +35,17 @@ class LocationError(ValueError):
 
 def client_path(path: str) -> str | None:
     """The same file as a PC sees it (X:\\art\\a.png, \\\\nas\\share\\a.png), if configured."""
-    root = settings.client_root
-    if not root:
-        return None
-    library = settings.library_path.as_posix().rstrip("/")
-    if path != library and not path.startswith(library + "/"):
-        return None
-    rel = path[len(library) :].lstrip("/")
+    for base, root in (
+        (settings.video_path, settings.video_client_root),  # first: it may sit inside /library
+        (settings.library_path, settings.client_root),
+    ):
+        prefix = base.as_posix().rstrip("/")
+        if path == prefix or path.startswith(prefix + "/"):
+            return _map(root, path[len(prefix) :].lstrip("/")) if root else None
+    return None
+
+
+def _map(root: str, rel: str) -> str:
     windows = "\\" in root or re.match(r"^[A-Za-z]:", root) is not None
     sep = "\\" if windows else "/"
     if not rel:

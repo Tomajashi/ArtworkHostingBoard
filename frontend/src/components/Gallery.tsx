@@ -1,7 +1,7 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { useWindowVirtualizer } from "@tanstack/react-virtual";
 import { MouseEvent, useEffect, useMemo, useRef, useState } from "react";
-import { api, ImageItem, ratingAbove, SearchPage, thumbUrl } from "../api";
+import { api, formatDuration, ImageItem, ratingAbove, SearchPage, thumbUrl } from "../api";
 import { useSafeMode } from "../safe";
 import { BulkBar } from "./BulkBar";
 
@@ -135,6 +135,11 @@ export function Gallery({ query, onOpen }: { query: string; onOpen: (id: number,
                       {image.favorite ? "★" : ""}
                     </span>
                   </span>
+                  {image.media_kind === "video" && (
+                    <span className="video-badge" aria-label="video">
+                      ▶ {formatDuration(image.duration_ms)}
+                    </span>
+                  )}
                   {selecting && <span className={`check${isSelected ? " on" : ""}`}>{isSelected ? "✓" : ""}</span>}
                   {blurred && <span className="blur-cover">{image.rating}</span>}
                 </button>

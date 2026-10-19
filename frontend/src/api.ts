@@ -16,6 +16,8 @@ export type ImageItem = {
   trashed?: boolean;
   size_bytes: number | null;
   format: string | null;
+  media_kind?: "image" | "video";
+  duration_ms?: number | null;
 };
 
 export type SearchPage = {
@@ -45,6 +47,7 @@ export type DetectionItem = {
   weak_label: string | null;
   cluster_id: number | null;
   has_embedding: boolean;
+  frame_ms?: number | null;
 };
 
 export type ImageDetail = ImageItem & {
@@ -225,6 +228,15 @@ export function formatBytes(n: number | null | undefined): string {
     i++;
   }
   return `${v.toFixed(v >= 10 || i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+/** 83000 -> "1:23", 3723000 -> "1:02:03" (video lengths and timestamps). */
+export function formatDuration(ms: number | null | undefined): string {
+  const total = Math.max(0, Math.round((ms ?? 0) / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = String(total % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
 }
 
 export function formatEta(hours: number | null | undefined): string {

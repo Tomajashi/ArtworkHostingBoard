@@ -70,7 +70,11 @@ class Image(Base):
     format: Mapped[str] = mapped_column(String(16))
     has_alpha: Mapped[bool] = mapped_column(Boolean, default=False)
     size_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
-    duration_ms: Mapped[int | None] = mapped_column(Integer)  # animated sources
+    duration_ms: Mapped[int | None] = mapped_column(Integer)  # videos and animated sources
+    # "image" or "video" (videos live under VIDEO_PATH and are tagged from sampled frames)
+    media_kind: Mapped[str] = mapped_column(
+        String(16), default="image", server_default="image", index=True
+    )
     # newest mtime across the image's paths, denormalised so sort:newest is an index scan
     file_mtime: Mapped[float] = mapped_column(Float, default=0.0)
 
@@ -314,6 +318,8 @@ class Detection(Base):
     h: Mapped[float] = mapped_column(Float)
     detector: Mapped[str] = mapped_column(String(32), default="person")
     detector_score: Mapped[float] = mapped_column(Float, default=0.0)
+    # videos: presentation time of the frame this box was found in
+    frame_ms: Mapped[int | None] = mapped_column(Integer)
     embedding: Mapped[list[float] | None] = mapped_column(Vector(EMBED_DIM))
     cluster_id: Mapped[int | None] = mapped_column(
         ForeignKey("clusters.id", ondelete="SET NULL"), index=True

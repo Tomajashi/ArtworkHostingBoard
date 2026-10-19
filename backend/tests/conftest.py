@@ -21,6 +21,8 @@ os.environ["LIBRARY_PATH"] = str(TMP / "library")
 os.environ["DATA_PATH"] = str(TMP / "data")
 os.environ["MODELS_PATH"] = str(TMP / "models")
 os.environ["EXPORT_PATH"] = str(TMP / "export")
+# not created here: tests that need a video library make it (see test_videos.py)
+os.environ["VIDEO_PATH"] = str(TMP / "videos")
 os.environ["AUTH_MODE"] = "none"
 os.environ["SCAN_INTERVAL_MINUTES"] = "0"
 

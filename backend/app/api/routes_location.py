@@ -44,6 +44,33 @@ def _page(session: Session) -> dict[str, Any]:
         "client_root": settings.client_root,
         "client_root_is_default": not settings.library_client_path.strip(),
         "base_path": settings.base_path,
+        "videos": _videos(session),
+    }
+
+
+def _videos(session: Session) -> dict[str, Any]:
+    from sqlalchemy import func, select
+
+    from ..models import Image
+    from ..pipeline.video import videos_enabled
+
+    enabled = videos_enabled()
+    root = settings.video_path
+    return {
+        "enabled": enabled,
+        "mounted_at": str(root),
+        "source": f"smb://{settings.nas_host}/{settings.smb_video_share}"
+        if settings.smb_video_share
+        else settings.video_host_path,
+        "readable": enabled and os.access(root, os.R_OK | os.X_OK),
+        "count": int(
+            session.execute(
+                select(func.count()).select_from(Image).where(Image.media_kind == "video")
+            ).scalar_one()
+        ),
+        "sample_frames": settings.video_sample_frames,
+        "client_root": settings.video_client_root,
+        "client_root_is_default": not settings.video_client_path.strip(),
     }
 
 
