@@ -303,11 +303,13 @@ def handle_tag(session: Session, job: Job) -> None:
 
     # each entry: the job, its image, the source path, and one picture (or a video's frames)
     ready: list[tuple[Job, Image, Path, list[Any]]] = []
+    video_frames: dict[int, list] = {}  # image id -> sampled frames, reused for detection
     for item in jobs:
         try:
             image = load_image(session, int(item.payload["image_id"]))
             if image.media_kind == "video":
                 path, frames = open_video_frames(image)
+                video_frames[image.id] = frames
                 ready.append((item, image, path, [f.image for f in frames]))
                 continue
             path, pil = open_source(image)
@@ -361,6 +363,20 @@ def handle_tag(session: Session, job: Job) -> None:
         queue.complete(session, item)
     session.commit()
     log.info("tagged %d images in %.2fs", len(ready), elapsed)
+
+    # Videos: find the people in the frames that are already decoded. The tags are committed
+    # above, so a detection problem only loses the detection (a backfill retries it).
+    for _item, image, _path, _pics in ready:
+        if image.media_kind != "video" or image.detect_model:
+            continue
+        try:
+            _added, embedded = detect_video_frames(session, image, video_frames[image.id])
+            if embedded:
+                schedule_assign(session, "new detections")
+            session.commit()
+        except Exception as exc:  # noqa: BLE001 - never lose the tagging over detection
+            session.rollback()
+            log.warning("video %d: people detection failed: %s", image.id, exc)
 
 
 # --------------------------------------------------------------------- detection + embedding
@@ -479,17 +495,29 @@ def handle_detect(session: Session, job: Job) -> None:
 
 
 def _detect_video(session: Session, job: Job, image: Image, *, force: bool) -> None:
-    """Find people in frames sampled across a video; every box remembers its frame."""
-    existing = (
-        session.execute(select(Detection).where(Detection.image_id == image.id)).scalars().all()
-    )
-    if existing and image.detect_model and not force:
+    """Detect job for a video (re-runs, backfills); new videos are done by the tag stage."""
+    if image.detect_model and not force:
         queue.complete(session, job)
         session.commit()
         return
-
-    detector = get_detector()
     _path, frames = open_video_frames(image)
+    _added, embedded = detect_video_frames(session, image, frames)
+    queue.set_progress(session, job, 1, 1)
+    queue.complete(session, job)
+    if embedded:
+        schedule_assign(session, "new detections")
+    session.commit()
+
+
+def detect_video_frames(session: Session, image: Image, frames) -> tuple[int, int]:
+    """Find people in a video's sampled frames; every box remembers its frame.
+
+    Returns (boxes added, crops embedded). Does not commit.
+    """
+    existing = (
+        session.execute(select(Detection).where(Detection.image_id == image.id)).scalars().all()
+    )
+    detector = get_detector()
     from ..ml.detect import select_crops
 
     keep = [
@@ -552,19 +580,16 @@ def _detect_video(session: Session, job: Job, image: Image, *, force: bool) -> N
     from ..ml.assign import refresh_weak_label
 
     refresh_weak_label(session, image.id)
-    queue.set_progress(session, job, 1, 1)
-    queue.complete(session, job)
-    if embedded:
-        schedule_assign(session, "new detections")
-    session.commit()
+    count = sum(len(ds) for ds in added.values())
     log.info(
         "detect video %d: %d boxes in %d frames via %s, %d embedded",
         image.id,
-        sum(len(ds) for ds in added.values()),
+        count,
         len(frames),
         detector.name,
         embedded,
     )
+    return count, embedded
 
 
 def _embed_video(session: Session, image: Image, pending: list[Detection]) -> int:
@@ -664,16 +689,30 @@ def handle_cluster(session: Session, job: Job) -> None:
     )
 
 
+ASSIGN_REFRESH_PAGES = 20  # reload named characters every 20 pages (10k detections)
+
+
 def handle_assign(session: Session, job: Job) -> None:
-    from ..ml.assign import assign_pending, bulk_accept
+    from ..ml.assign import assign_pending, bulk_accept, named_clusters
 
     payload: dict[str, Any] = job.payload or {}
     embedder = get_embedder()
     totals = {"considered": 0, "confirmed": 0, "suggested": 0, "unmatched": 0}
     after_id = 0
+    targets = None
+    page = 0
     while True:
+        # the named characters (centroids + reference crops) are the expensive part to load;
+        # reuse them, refreshing now and then so this pass's own confirmations count
+        if targets is None or page % ASSIGN_REFRESH_PAGES == 0:
+            targets = named_clusters(session)
+        page += 1
         stats, after_id = assign_pending(
-            session, embedder, limit=payload.get("limit") or 500, after_id=after_id
+            session,
+            embedder,
+            limit=payload.get("limit") or 500,
+            after_id=after_id,
+            targets=targets,
         )
         for key in totals:
             totals[key] += getattr(stats, key)

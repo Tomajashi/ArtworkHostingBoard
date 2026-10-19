@@ -71,6 +71,33 @@ def named_clusters(session: Session, with_samples: bool = True) -> list[NamedClu
         .where(Cluster.centroid.isnot(None))
     ).all()
 
+    samples: dict[int, list] = {}
+    if with_samples and rows:
+        # The newest confirmed crops of every named cluster in ONE query (a per-cluster
+        # query was thousands of round trips, re-run for every page of assignments).
+        ranked = (
+            select(
+                Detection.cluster_id.label("cluster_id"),
+                Detection.embedding.label("embedding"),
+                func.row_number()
+                .over(partition_by=Detection.cluster_id, order_by=Detection.id.desc())
+                .label("rank"),
+            )
+            .join(Cluster, Cluster.id == Detection.cluster_id)
+            .where(
+                Cluster.state == ClusterState.named,
+                Detection.embedding.isnot(None),
+                Detection.status == DetectionStatus.confirmed,
+            )
+            .subquery()
+        )
+        for cluster_id, embedding in session.execute(
+            select(ranked.c.cluster_id, ranked.c.embedding).where(
+                ranked.c.rank <= _MAX_SAMPLES_PER_CHARACTER
+            )
+        ).all():
+            samples.setdefault(int(cluster_id), []).append(embedding)
+
     out: list[NamedCluster] = []
     for cluster_id, tag_id, centroid, name in rows:
         entry = NamedCluster(
@@ -79,23 +106,9 @@ def named_clusters(session: Session, with_samples: bool = True) -> list[NamedClu
             name=name,
             centroid=np.asarray(centroid, dtype=np.float32),
         )
-        if with_samples:
-            feats = (
-                session.execute(
-                    select(Detection.embedding)
-                    .where(
-                        Detection.cluster_id == cluster_id,
-                        Detection.embedding.isnot(None),
-                        Detection.status == DetectionStatus.confirmed,
-                    )
-                    .order_by(Detection.id.desc())
-                    .limit(_MAX_SAMPLES_PER_CHARACTER)
-                )
-                .scalars()
-                .all()
-            )
-            if len(feats) >= 2:
-                entry.samples = np.asarray(feats, dtype=np.float32)
+        feats = samples.get(int(cluster_id), [])
+        if len(feats) >= 2:
+            entry.samples = np.asarray(feats, dtype=np.float32)
         out.append(entry)
     return out
 
@@ -151,18 +164,25 @@ def score_against(
 
 
 def assign_pending(
-    session: Session, embedder: Embedder, *, limit: int | None = None, after_id: int = 0
+    session: Session,
+    embedder: Embedder,
+    *,
+    limit: int | None = None,
+    after_id: int = 0,
+    targets: list[NamedCluster] | None = None,
 ) -> tuple[AssignStats, int]:
     """Incrementally assign unassigned/suggested detections to named characters.
 
     Processes one page of detections with ``id > after_id`` and returns the stats plus the
     last id seen, so callers can page through the whole pool without revisiting rows.
+    Pass ``targets`` (from :func:`named_clusters`) to reuse them across pages.
     """
     from app.ml.cluster import recompute_centroid
     from app.pipeline.tags import rejected_pairs, sync_character_tags
 
     stats = AssignStats()
-    targets = named_clusters(session)
+    if targets is None:
+        targets = named_clusters(session)
     if not targets:
         return stats, after_id
 
