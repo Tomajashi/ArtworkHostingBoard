@@ -6,6 +6,8 @@
 #   COMPOSE_FILE=docker-compose.yml;docker-compose.smb.yml;docker-compose.smb-videos.yml;...
 # (":" instead of ";" on Linux/macOS). Docker caches volume options: after changing the
 # share, `docker compose down && docker volume rm <project>_nas_videos`.
+# Deleting videos needs VIDEO_MODE=rw and the writable SMB_FILE_MODE/SMB_DIR_MODE that
+# docker-compose.smb.yml uses too.
 services:
   app:
     volumes:
@@ -19,5 +21,5 @@ volumes:
     driver: local
     driver_opts:
       type: cifs
-      o: "addr=${NAS_HOST:?set NAS_HOST in .env},username=${SMB_USERNAME:?set SMB_USERNAME},password=${SMB_PASSWORD:?set SMB_PASSWORD},vers=${SMB_VERSION:-3.0},${VIDEO_MODE:-ro},uid=${PUID:-568},gid=${PGID:-568},file_mode=0444,dir_mode=0555,iocharset=utf8,noserverino,actimeo=30"
+      o: "addr=${NAS_HOST:?set NAS_HOST in .env},username=${SMB_USERNAME:?set SMB_USERNAME},password=${SMB_PASSWORD:?set SMB_PASSWORD},vers=${SMB_VERSION:-3.0},${VIDEO_MODE:-ro},uid=${PUID:-568},gid=${PGID:-568},file_mode=${SMB_FILE_MODE:-0444},dir_mode=${SMB_DIR_MODE:-0555},iocharset=utf8,noserverino,actimeo=30"
       device: "//${NAS_HOST}/${SMB_VIDEO_SHARE:?set SMB_VIDEO_SHARE in .env}"
