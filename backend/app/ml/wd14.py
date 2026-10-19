@@ -170,6 +170,33 @@ class Wd14Tagger:
         return TagCategory.general
 
 
+def merge_predictions(preds: list[TagPrediction]) -> TagPrediction:
+    """One prediction for a video from its sampled frames.
+
+    * characters and rating: the highest score of any frame. A character who appears in one
+      scene still belongs to the video, and safe mode must see the most explicit frame.
+    * general tags: the mean of the two best frames, so a tag needs to show up clearly in
+      more than one frame (or overwhelmingly in one) instead of riding on a single
+      misread frame.
+    """
+    if len(preds) == 1:
+        return preds[0]
+    out = TagPrediction(model=preds[0].model if preds else "")
+    top = min(2, len(preds))
+    general: dict[str, list[float]] = {}
+    for pred in preds:
+        for name, score in pred.general.items():
+            general.setdefault(name, []).append(score)
+        for name, score in pred.characters.items():
+            out.characters[name] = max(score, out.characters.get(name, 0.0))
+        for name, score in pred.rating.items():
+            out.rating[name] = max(score, out.rating.get(name, 0.0))
+    for name, scores in general.items():
+        best = sorted(scores, reverse=True)[:top] + [0.0] * max(0, top - len(scores))
+        out.general[name] = sum(best) / top
+    return out
+
+
 def rating_from_scores(scores: dict[str, float]) -> tuple[float, float, float, float]:
     """Map WD14 rating scores to (general, sensitive, questionable, explicit)."""
     return (

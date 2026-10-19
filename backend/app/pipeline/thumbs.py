@@ -79,6 +79,8 @@ def build_thumbs(
     decoded: Image.Image | None = None,
 ) -> list[Path]:
     """Generate every requested size. Idempotent; reuses ``decoded`` to avoid a NAS re-read."""
+    from .video import is_video, poster_frame
+
     ensure_dirs()
     made: list[Path] = []
     for size in sizes:
@@ -86,6 +88,8 @@ def build_thumbs(
         if out.exists():
             made.append(out)
             continue
+        if decoded is None and is_video(src):
+            decoded = poster_frame(src)
         if decoded is not None:
             made.append(write_thumb(decoded, image_id, size))
             continue
@@ -112,15 +116,27 @@ def write_crop(img: Image.Image, detection_id: int, box, size: int = 224) -> Pat
 
 
 def crop_jpeg(
-    src: Path, x: float, y: float, w: float, h: float, size: int = 224, detection_id=None
+    src: Path,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    size: int = 224,
+    detection_id=None,
+    frame_ms: int | None = None,
 ) -> bytes:
     """Crop thumbnail for the character inbox grid (cached under /data/crops)."""
     if detection_id is not None:
         cached = crop_path(int(detection_id), size)
         if cached.is_file():
             return cached.read_bytes()
-    with Image.open(src) as img:
-        rgb = to_rgb(img)
+    if frame_ms is not None:  # a video: the frame the detection was found in
+        from .video import frame_at
+
+        rgb = frame_at(src, frame_ms)
+    else:
+        with Image.open(src) as img:
+            rgb = to_rgb(img)
     piece = read_crop(rgb, x, y, w, h)
     piece.thumbnail((size, size), Image.Resampling.LANCZOS)
     blob = encode_jpeg(piece, quality=85)

@@ -367,7 +367,10 @@ def refresh_weak_label(session: Session, image_id: int) -> None:
         return
     label: str | None = None
     scores = session.get(ImageScore, image_id)
-    if len(detections) == 1 and scores is not None:
+    image = session.get(Image, image_id)
+    # a video's character tags are merged over many frames: they do not name one crop
+    is_video = image is not None and image.media_kind == "video"
+    if len(detections) == 1 and scores is not None and not is_video:
         characters = scores.character or {}
         if characters and _solo_score(scores.general or {}) >= settings.general_threshold:
             name, score = max(characters.items(), key=lambda kv: kv[1])

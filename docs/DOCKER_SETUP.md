@@ -259,6 +259,57 @@ half of it vanished in one pass (`SCAN_MISSING_GUARD`).
   `\\nas\share\art`, `/Volumes/art`). Each artwork's details then show its location with
   a Copy button. With SMB it defaults to `\\NAS_HOST\SMB_SHARE`.
 
+### 4f. Video library
+
+Videos have a library of their own, mounted at `/videos` next to the art library and
+scanned whenever that folder has files (`.mp4 .m4v .mkv .webm .mov .avi .wmv .flv .mpg
+.mpeg .ts .m2ts`). They share everything the art library has: tags, characters, search,
+favourites, collections, deleting.
+
+**A folder** (Docker on the NAS, or a disk on the Docker host):
+
+```ini
+VIDEO_HOST_PATH=/mnt/tank/anime-videos      # Docker Desktop: D:\Anime
+```
+
+**A share on the NAS**, same address and account as the art share. Add the overlay after
+`docker-compose.smb.yml` and name the share (and folder):
+
+```ini
+COMPOSE_FILE=docker-compose.yml;docker-compose.smb.yml;docker-compose.smb-videos.yml;docker-compose.desktop.yml
+SMB_VIDEO_SHARE=media/anime-videos
+```
+
+Then `docker compose up -d`. Settings → Library → *Video library* shows where it is
+mounted and how many videos are indexed.
+
+How videos are handled:
+
+- **Scanning reads a few MiB, not the whole file.** A video's identity is its size plus
+  three 1 MiB slices (start, middle, end), so a 2 GB episode does not cross the network on
+  every scan, and renaming or moving it keeps its tags.
+- **Tags and characters come from frames.** The worker samples `VIDEO_SAMPLE_FRAMES`
+  keyframes (default 8; Settings → Tuning → Videos) spread across the whole video. A
+  character seen in any of them tags the video; a general tag has to show up clearly in
+  more than one frame; the rating is the most explicit frame's, so safe mode catches it.
+  People found in the frames go to the character inbox next to picture crops, and naming a
+  character there tags the videos they appear in. Cost: about as much as 8 pictures per
+  video.
+- **Playing.** The details view plays the video, with seeking. Below it, a strip lists
+  the people found, in time order; a click jumps to that scene. H.264, VP9 and AV1 play
+  in every browser, HEVC where the computer supports it. If the browser cannot play a file
+  (old codecs such as MPEG-4 Part 2), the view offers the download instead.
+- **Search:** `type:video` (or `type:image`), combined with anything else, e.g.
+  `type:video character:frieren`.
+- **On my PC:** Settings → Library → Video library maps `/videos` to your computer
+  (default `\\NAS_HOST\SMB_VIDEO_SHARE`), like the art library (section 4e).
+- **Deleting** works as for pictures (section 9b) with `VIDEO_MODE=rw` (and, for the SMB
+  overlay, the writable `SMB_FILE_MODE`/`SMB_DIR_MODE`). A deleted video goes to
+  `.artwork-board-trash/` on the video share, together with its subtitles (`ep01.ass`,
+  `ep01.en.srt`) and `.nfo`.
+- "Folders to index" only narrows the art library; the video library is always scanned
+  whole.
+
 ### Things that live on the NAS that you do *not* want indexed
 
 Synology `@eaDir` thumbnail folders, `#recycle`, `#snapshot`, `.zfs`, `.snapshot`,

@@ -58,6 +58,14 @@ class Settings(BaseSettings):
     library_client_path: str = ""
     # URL prefix when served behind a reverse proxy that does not strip it, e.g. /artwork.
     base_path: str = ""
+    # Second library root for videos (compose mounts VIDEO_HOST_PATH or a share here). It is
+    # scanned when the folder exists; videos are tagged from frames sampled across them.
+    video_path: Path = Path("/videos")
+    video_host_path: str = ""
+    smb_video_share: str = ""
+    video_sample_frames: int = 8
+    # like library_client_path, for the video library (default: \\NAS_HOST\SMB_VIDEO_SHARE)
+    video_client_path: str = ""
     data_path: Path = Path("/data")
     models_path: Path = Path("/models")
     export_path: Path | None = None
@@ -187,7 +195,7 @@ class Settings(BaseSettings):
     page_size_default: int = 60
     page_size_max: int = 200
 
-    @field_validator("library_path", "data_path", "models_path")
+    @field_validator("library_path", "data_path", "models_path", "video_path")
     @classmethod
     def _expand(cls, v: Path) -> Path:
         return Path(str(v)).expanduser()
@@ -253,6 +261,16 @@ class Settings(BaseSettings):
             return self.library_client_path.strip()
         if self.library_source == "smb" and self.nas_host and self.smb_share:
             share = self.smb_share.strip("/").replace("/", "\\")
+            return f"\\\\{self.nas_host}\\{share}"
+        return ""
+
+    @property
+    def video_client_root(self) -> str:
+        """``video_client_path``, or the UNC path of the SMB video share."""
+        if self.video_client_path.strip():
+            return self.video_client_path.strip()
+        if self.nas_host and self.smb_video_share:
+            share = self.smb_video_share.strip("/").replace("/", "\\")
             return f"\\\\{self.nas_host}\\{share}"
         return ""
 

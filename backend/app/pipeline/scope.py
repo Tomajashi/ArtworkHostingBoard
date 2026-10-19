@@ -38,6 +38,8 @@ def in_scope_clause() -> ColumnElement[bool] | None:
     prefixes = folder_prefixes()
     if not prefixes:
         return None
+    # the video library is its own root: "folders to index" only narrows the art library
+    prefixes.append(settings.video_path.as_posix().rstrip("/") + "/")
     return exists(
         select(ImagePath.id).where(
             ImagePath.image_id == Image.id,

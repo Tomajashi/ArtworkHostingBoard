@@ -65,7 +65,9 @@ def _excluded(name: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
 
 
-def iter_files(root: Path, stats: ScanStats | None = None) -> Iterator[tuple[Path, os.stat_result]]:
+def iter_files(
+    root: Path, stats: ScanStats | None = None, accept=is_supported
+) -> Iterator[tuple[Path, os.stat_result]]:
     """Depth-first walk that never materialises the whole tree in memory."""
     patterns = settings.scan_exclude_patterns
     follow = settings.scan_follow_symlinks
@@ -92,9 +94,7 @@ def iter_files(root: Path, stats: ScanStats | None = None) -> Iterator[tuple[Pat
                             continue
                         if entry.is_dir(follow_symlinks=follow):
                             stack.append(Path(entry.path))
-                        elif entry.is_file(follow_symlinks=follow) and is_supported(
-                            Path(entry.name)
-                        ):
+                        elif entry.is_file(follow_symlinks=follow) and accept(Path(entry.name)):
                             st = entry.stat(follow_symlinks=follow)
                             if st.st_size > 0:
                                 yield Path(entry.path), st
@@ -211,10 +211,21 @@ def scan(
     "share looks unmounted" guard when flagging missing files (use after a real cleanup).
     """
     from .scope import scan_roots
+    from .video import is_video, video_root
 
     library = settings.library_path
-    targets = [Path(root)] if root else scan_roots()
-    root = Path(root) if root else library
+    videos = video_root()
+    # (folder to walk, library root it belongs to, which files count)
+    targets: list[tuple[Path, Path, object]] = []
+    full_scan = not root
+    if root:
+        root = Path(root)
+        in_videos = root == videos or videos in root.parents
+        base = videos if in_videos else library
+        targets.append((root, base, is_video if in_videos else is_supported))
+    else:
+        root = library
+        targets += [(t, library, is_supported) for t in scan_roots()]
     check_library(root)
 
     known_ok = session.execute(
@@ -232,7 +243,9 @@ def scan(
 
     now = dt.datetime.now(dt.UTC)
     stats = ScanStats()
-    seen_top: Counter[str] = Counter()
+    if full_scan and _videos_mounted(session, stats):
+        targets.append((videos, videos, is_video))
+    seen_top: dict[Path, Counter[str]] = {base: Counter() for _t, base, _a in targets}
     buffer: list[tuple[Path, os.stat_result]] = []
     pool = ThreadPoolExecutor(max_workers=max(1, settings.scan_threads))
 
@@ -250,18 +263,18 @@ def scan(
         if settings.scan_io_pause_ms:
             time.sleep(settings.scan_io_pause_ms / 1000.0)
 
-    walked: list[Path] = []
+    walked: list[tuple[Path, Path]] = []
     try:
-        for target in targets:
+        for target, base, accept in targets:
             if not target.is_dir():
                 # a chosen folder that is gone (renamed?) must not flag its files missing
                 log.warning("scan: folder %s not found; skipped", target)
                 stats.errors.append(f"folder not found: {target}")
                 continue
-            walked.append(target)
-            for path, st in iter_files(target, stats):
+            walked.append((target, base))
+            for path, st in iter_files(target, stats, accept):
                 buffer.append((path, st))
-                seen_top[_top_level(path.as_posix(), library)] += 1
+                seen_top[base][_top_level(path.as_posix(), base)] += 1
                 stats.walked += 1
                 if len(buffer) >= BATCH:
                     flush()
@@ -269,8 +282,8 @@ def scan(
     finally:
         pool.shutdown(wait=True)
 
-    for target in walked:
-        _flag_missing(session, target, library, now, seen_top, stats, force=force_missing)
+    for target, base in walked:
+        _flag_missing(session, target, base, now, seen_top[base], stats, force=force_missing)
     # A trashed file put back by hand on the NAS is seen again: un-trash its image.
     revived = select(ImagePath.image_id).where(ImagePath.flag == PathFlag.ok)
     session.execute(
@@ -280,6 +293,36 @@ def scan(
     )
     session.commit()
     return stats
+
+
+def _videos_mounted(session: Session, stats: ScanStats) -> bool:
+    """Scan the video root only when it looks mounted (same rails as the library)."""
+    from .video import videos_enabled
+
+    videos = settings.video_path
+    if not videos_enabled():
+        return False
+    try:
+        empty = not any(True for _ in os.scandir(videos))
+    except OSError as exc:
+        stats.errors.append(f"cannot list {videos}: {exc}")
+        return False
+    if empty:
+        known = session.execute(
+            select(func.count())
+            .select_from(ImagePath)
+            .where(
+                ImagePath.flag == PathFlag.ok,
+                ImagePath.path.like(
+                    _like_prefix(videos.as_posix().rstrip("/") + "/") + "%", escape="\\"
+                ),
+            )
+        ).scalar_one()
+        if known:
+            log.warning("scan: %s is empty but %d videos were indexed; skipped", videos, known)
+            stats.errors.append(f"{videos} is empty (video share not mounted?); skipped")
+        return False
+    return True
 
 
 def _flag_missing(
@@ -355,7 +398,11 @@ def _like_prefix(value: str) -> str:
 
 
 def _safe_probe(path: Path) -> Probe | ImageReadError:
+    from .video import is_video, probe_video
+
     try:
+        if is_video(path):
+            return probe_video(path, want_thumb=settings.thumb_size)
         return probe(path, want_thumb=settings.thumb_size)
     except ImageReadError as exc:
         return exc
@@ -433,6 +480,8 @@ def _process_batch(
                 has_alpha=p.has_alpha,
                 size_bytes=p.size_bytes,
                 file_mtime=st.st_mtime,
+                media_kind=p.kind,
+                duration_ms=p.duration_ms,
             )
             session.add(image)
             session.flush()

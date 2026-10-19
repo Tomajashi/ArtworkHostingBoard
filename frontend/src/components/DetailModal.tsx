@@ -3,10 +3,12 @@ import { MouseEvent as ReactMouseEvent, useEffect, useRef, useState } from "reac
 import {
   api,
   copyText,
+  cropUrl,
   del,
   DetectionItem,
   fileUrl,
   formatBytes,
+  formatDuration,
   ImageDetail,
   post,
   pretty,
@@ -48,7 +50,9 @@ export function DetailModal({
   const [newCategory, setNewCategory] = useState("general");
   const [reveal, setReveal] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [unplayable, setUnplayable] = useState(false);
   const frame = useRef<HTMLDivElement>(null);
+  const player = useRef<HTMLVideoElement>(null);
   const start = useRef<{ x: number; y: number } | null>(null);
 
   const detail = useQuery({
@@ -70,7 +74,7 @@ export function DetailModal({
   const index = ids.indexOf(id);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if ((event.target as HTMLElement)?.tagName === "INPUT") return;
+      if (["INPUT", "VIDEO"].includes((event.target as HTMLElement)?.tagName)) return;  // arrows seek a video
       if (event.key === "Escape") onClose();
       if (event.key === "Delete") setDeleting(true);
       if (event.key === "ArrowRight" && index >= 0 && index < ids.length - 1) onNavigate(ids[index + 1]);
@@ -84,6 +88,7 @@ export function DetailModal({
     setDraft(null);
     setReveal(false);
     setDeleting(false);
+    setUnplayable(false);
   }, [id]);
 
   const point = (event: ReactMouseEvent) => {
@@ -119,6 +124,13 @@ export function DetailModal({
     !reveal && data && safe.enabled && safe.style === "blur" && ratingAbove(data.rating, safe.ceiling);
   const artists = data?.tags.artist ?? [];
   const activeDetection = data?.detections.find((d) => d.id === activeBox) ?? null;
+  const isVideo = data?.media_kind === "video";
+  const seek = (ms: number | null | undefined) => {
+    const v = player.current;
+    if (!v) return;
+    v.currentTime = (ms ?? 0) / 1000;
+    v.pause();
+  };
 
   return (
     <div
@@ -135,12 +147,40 @@ export function DetailModal({
         {detail.isError && <p className="error">{detail.error.message}</p>}
         {data && (
           <>
-            <div className="detail-image-wrap">
+            <div className={`detail-image-wrap${isVideo ? " video" : ""}`}>
               {index > 0 && (
                 <button className="nav-arrow left" onClick={() => onNavigate(ids[index - 1])} aria-label="Previous">
                   ‹
                 </button>
               )}
+              {isVideo ? (
+                <div className="video-frame">
+                  {blurred ? (
+                    <span className="blur-cover big" onClick={() => setReveal(true)}>
+                      {data.rating} · click to reveal
+                    </span>
+                  ) : unplayable ? (
+                    <div className="video-unplayable">
+                      <img className="detail-image" src={thumbUrl(id, 1280)} alt={`Video ${id}`} />
+                      <p>
+                        This browser cannot play this video&apos;s format ({data.format}).{" "}
+                        <a href={fileUrl(id, true)}>Download it</a> or open it on your PC.
+                      </p>
+                    </div>
+                  ) : (
+                    <video
+                      ref={player}
+                      className="detail-video"
+                      src={fileUrl(id)}
+                      poster={thumbUrl(id, 1280)}
+                      controls
+                      preload="metadata"
+                      aria-label={`Video ${id}`}
+                      onError={() => setUnplayable(true)}
+                    />
+                  )}
+                </div>
+              ) : (
               <div
                 className={`img-frame${drawMode ? " drawing" : ""}`}
                 ref={frame}
@@ -188,11 +228,24 @@ export function DetailModal({
                   </span>
                 )}
               </div>
+              )}
               {index >= 0 && index < ids.length - 1 && (
                 <button className="nav-arrow right" onClick={() => onNavigate(ids[index + 1])} aria-label="Next">
                   ›
                 </button>
               )}
+              {isVideo ? (
+                <VideoPeople
+                  imageId={id}
+                  detections={data.detections}
+                  active={activeBox}
+                  hidden={Boolean(blurred)}
+                  onPick={(d) => {
+                    seek(d.frame_ms);
+                    setActiveBox(activeBox === d.id ? null : d.id);
+                  }}
+                />
+              ) : (
               <div className="image-toolbar">
                 <button className={`secondary${drawMode ? " on" : ""}`} onClick={() => { setDrawMode(!drawMode); setDraft(null); setActiveBox(null); }}>
                   {drawMode ? "Cancel drawing" : "＋ Add missing character"}
@@ -201,6 +254,7 @@ export function DetailModal({
                   {data.detections.filter((d) => d.status !== "rejected").length} people · click a box to fix it
                 </span>
               </div>
+              )}
               {draft && !start.current && draft.w > 0.02 && (
                 <NewBoxPopover
                   onSave={(name) =>
@@ -226,7 +280,8 @@ export function DetailModal({
               <p className="eyebrow">IMAGE #{id}</p>
               <h2>{data.path?.split(/[\\/]/).pop() || `Artwork ${id}`}</h2>
               <p>
-                {data.width} × {data.height} · {formatBytes(data.size_bytes)} · {data.format} ·{" "}
+                {data.width} × {data.height} · {isVideo ? `${formatDuration(data.duration_ms)} · ` : ""}
+                {formatBytes(data.size_bytes)} · {data.format} ·{" "}
                 <span className={`rating r-${data.rating}`}>{data.rating}</span>
                 {data.missing && <span className="error"> · file missing</span>}
               </p>
@@ -363,6 +418,51 @@ export function DetailModal({
         )}
       </section>
       {deleting && <DeleteDialog ids={[id]} onCancel={() => setDeleting(false)} onDone={() => onDeleted(id)} />}
+    </div>
+  );
+}
+
+/** People found in a video's sampled frames, in order; a click jumps the player there. */
+function VideoPeople({
+  imageId,
+  detections,
+  active,
+  hidden,
+  onPick,
+}: {
+  imageId: number;
+  detections: DetectionItem[];
+  active: number | null;
+  hidden: boolean;
+  onPick: (d: DetectionItem) => void;
+}) {
+  const people = detections
+    .filter((d) => d.status !== "rejected")
+    .sort((a, b) => (a.frame_ms ?? 0) - (b.frame_ms ?? 0));
+  return (
+    <div className="video-people" data-testid="video-people">
+      <span className="muted">
+        {people.length
+          ? `${people.length} people found in ${new Set(people.map((d) => d.frame_ms)).size} scenes · click one to jump there`
+          : "No people found in the sampled frames."}
+      </span>
+      {!hidden && (
+        <div className="video-people-strip">
+          {people.map((d) => (
+            <button
+              key={d.id}
+              className={`video-person status-${d.status}${active === d.id ? " active" : ""}`}
+              onClick={() => onPick(d)}
+              title={d.character ? pretty(d.character) : `Unassigned (${d.status})`}
+            >
+              <img src={cropUrl(imageId, d.id, 160)} alt="" loading="lazy" />
+              <span>
+                {formatDuration(d.frame_ms)} · {d.character ? pretty(d.character) : "?"}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

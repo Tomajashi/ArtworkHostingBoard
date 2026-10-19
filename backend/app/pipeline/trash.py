@@ -52,8 +52,19 @@ def library_root() -> Path:
     return settings.library_path.resolve()
 
 
-def trash_root() -> Path:
-    return library_root() / settings.trash_dir
+def library_roots() -> list[Path]:
+    """The art library and, when mounted, the video library; deepest first."""
+    from .video import videos_enabled
+
+    roots = [library_root()]
+    if videos_enabled():
+        roots.append(settings.video_path.resolve())
+    return sorted(set(roots), key=lambda r: len(r.parts), reverse=True)
+
+
+def trash_root(root: Path | None = None) -> Path:
+    """Each library keeps its own trash folder, so a move never leaves its share."""
+    return (root or library_root()) / settings.trash_dir
 
 
 def delete_status() -> dict:
@@ -83,17 +94,22 @@ def ensure_enabled() -> None:
         raise TrashError(status["reason"])
 
 
-def _relative(path: Path) -> Path:
-    """Library-relative path, refusing anything outside the library or inside the trash."""
-    root = library_root()
+def _root_of(path: Path) -> tuple[Path, Path]:
+    """(library root, relative path), refusing anything outside the libraries or in a trash."""
     resolved = path.resolve(strict=False)
-    try:
-        rel = resolved.relative_to(root)
-    except ValueError as exc:
-        raise TrashError(f"{path} is outside the library") from exc
-    if rel.parts and rel.parts[0] == settings.trash_dir:
-        raise TrashError(f"{path} is already in the trash")
-    return rel
+    for root in library_roots():
+        try:
+            rel = resolved.relative_to(root)
+        except ValueError:
+            continue
+        if rel.parts and rel.parts[0] == settings.trash_dir:
+            raise TrashError(f"{path} is already in the trash")
+        return root, rel
+    raise TrashError(f"{path} is outside the library")
+
+
+def _relative(path: Path) -> Path:
+    return _root_of(path)[1]
 
 
 def _move(src: Path, dst: Path) -> None:
@@ -109,42 +125,61 @@ def sidecar_of(path: Path | str) -> Path:
     return Path(str(path) + ".json")
 
 
-def _own_sidecars(path: Path) -> list[tuple[Path, bool]]:
-    """Metadata files that belong to this artwork alone: ``(sidecar, full_name_style)``.
+# files that travel with a video: subtitles (ep01.ass, ep01.en.srt) and media-center info
+COMPANION_EXTENSIONS = frozenset({".ass", ".ssa", ".srt", ".vtt", ".sub", ".idx", ".sup", ".nfo"})
 
-    Matches :func:`artist_rules.sidecar_path`: ``art.png.json`` always, ``art.json`` only
-    when no other image called ``art.*`` sits in the same folder (it would be theirs too).
+
+def _own_sidecars(path: Path) -> list[tuple[Path, str]]:
+    """Files that belong to this artwork alone: ``(file, its name after the artwork's stem)``.
+
+    Matches :func:`artist_rules.sidecar_path`: ``art.png.json`` always; ``art.json``, and
+    for videos subtitles and ``.nfo`` (``ep01.en.ass``), only when no other picture or video
+    called ``art.*`` / ``ep01.*`` sits in the same folder (they would be its files too).
     """
     from .hashing import SUPPORTED_EXTENSIONS
+    from .video import VIDEO_EXTENSIONS, is_video
 
-    out: list[tuple[Path, bool]] = []
+    stem = path.stem
+    out: list[tuple[Path, str]] = []
     if sidecar_of(path).is_file():
-        out.append((sidecar_of(path), True))
-    stem = path.with_suffix(".json")
-    if stem.is_file():
-        others = {e for ext in SUPPORTED_EXTENSIONS for e in (ext, ext.upper())}
-        others -= {path.suffix.lower(), path.suffix.upper(), path.suffix}
-        if not any(path.with_suffix(ext).is_file() for ext in others):
-            out.append((stem, False))
+        out.append((sidecar_of(path), path.suffix + ".json"))
+    others = {e for ext in SUPPORTED_EXTENSIONS | VIDEO_EXTENSIONS for e in (ext, ext.upper())}
+    others -= {path.suffix.lower(), path.suffix.upper(), path.suffix}
+    if any(path.with_suffix(ext).is_file() for ext in others):
+        return out  # shared name: the rest belongs to both
+    if path.with_suffix(".json").is_file():
+        out.append((path.with_suffix(".json"), ".json"))
+    if is_video(path):
+        with suppress(OSError):
+            for entry in path.parent.iterdir():
+                if (
+                    entry.name.startswith(stem + ".")
+                    and entry.suffix.lower() in COMPANION_EXTENSIONS
+                    and entry.is_file()
+                ):
+                    out.append((entry, entry.name[len(stem) :]))
     return out
 
 
-def _move_sidecars(sidecars: list[tuple[Path, bool]], artwork: Path) -> None:
+def _move_sidecars(sidecars: list[tuple[Path, str]], artwork: Path) -> None:
     """Follow the artwork to its new path; a sidecar left behind never undoes the move."""
-    for sidecar, full_name_style in sidecars:
-        target = sidecar_of(artwork) if full_name_style else artwork.with_suffix(".json")
+    for sidecar, tail in sidecars:
+        target = artwork.parent / (artwork.stem + tail)
         if not target.exists():
             with suppress(OSError):
                 _move(sidecar, target)
 
 
 def trash_path_row(session: Session, row: ImagePath, now: dt.datetime) -> None:
-    """Move one file (and its ``.json`` sidecar) into the trash; remember where it went."""
+    """Move one file (and its sidecars) into its library's trash; remember where it went."""
     src = Path(row.path)
-    rel = _relative(src)
+    root, rel = _root_of(src)
     if not src.is_file():
         raise TrashError(f"{row.path} no longer exists")
-    dst = trash_root() / rel
+    if not os.access(root, os.W_OK):
+        hint = "VIDEO_MODE=rw" if root == settings.video_path.resolve() else "LIBRARY_MODE=rw"
+        raise TrashError(f"{root} is mounted read-only; set {hint} and recreate the containers")
+    dst = trash_root(root) / rel
     if dst.exists():  # the same name was trashed before
         dst = dst.with_name(f"{dst.stem}.{row.id}{dst.suffix}")
     sidecars = _own_sidecars(src)
@@ -301,17 +336,18 @@ def empty_trash(
     if image_ids:
         stmt = stmt.where(ImagePath.image_id.in_(image_ids))
     rows = session.execute(stmt).scalars().all()
+    trash_roots = [trash_root(root) for root in library_roots()]
     deleted_files = 0
     errors: list[str] = []
     for row in rows:
         if row.trash_path:
             target = Path(row.trash_path)
-            try:
-                rel = target.resolve(strict=False).relative_to(trash_root())
-            except ValueError:
-                errors.append(f"{row.trash_path} is not inside the trash folder; skipped")
+            resolved = target.resolve(strict=False)
+            inside = [t for t in trash_roots if resolved.is_relative_to(t) and resolved != t]
+            if not inside:
+                errors.append(f"{row.trash_path} is not inside a trash folder; skipped")
                 continue
-            if rel.parts and target.is_file():
+            if target.is_file():
                 sidecars = _own_sidecars(target)
                 try:
                     target.unlink()
@@ -359,7 +395,8 @@ def empty_trash(
     # the deleted images' crops have left their clusters: refresh size and centroid
     for cluster_id in sorted(cluster_ids):
         recompute_centroid(session, cluster_id, commit=False)
-    _prune_empty_dirs(trash_root())
+    for folder in trash_roots:
+        _prune_empty_dirs(folder)
     return {"deleted_files": deleted_files, "removed_images": len(removed), "errors": errors}
 
 

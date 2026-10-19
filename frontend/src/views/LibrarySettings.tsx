@@ -29,6 +29,16 @@ type LocationPage = {
   client_root: string;
   client_root_is_default: boolean;
   base_path: string;
+  videos?: {
+    enabled: boolean;
+    mounted_at: string;
+    source: string;
+    readable: boolean;
+    count: number;
+    sample_frames: number;
+    client_root: string;
+    client_root_is_default: boolean;
+  };
 };
 type Folders = { under: string; parent: string | null; folders: Array<{ name: string; path: string; included: boolean }>; truncated: boolean };
 
@@ -53,6 +63,7 @@ export function LibraryPanel() {
     <div className="panel library-panel" data-testid="library-panel">
       <h2>Library</h2>
       <LocationSection page={p} />
+      {p.videos && <VideoSection videos={p.videos} />}
       <FoldersSection chosen={p.scan_folders} />
       <ClientPathSection page={p} />
       <WebAddressSection basePath={p.base_path} />
@@ -192,6 +203,44 @@ function LocationSection({ page }: { page: LocationPage }) {
   );
 }
 
+function VideoSection({ videos }: { videos: NonNullable<LocationPage["videos"]> }) {
+  return (
+    <section className="library-section" data-testid="video-library">
+      <h3>Video library</h3>
+      {videos.enabled ? (
+        <dl className="kv">
+          <dt>Videos</dt>
+          <dd>
+            <code>{videos.source || videos.mounted_at}</code> → {videos.mounted_at} · {videos.readable ? "✓ readable" : "✗ not readable"}
+          </dd>
+          <dt>Indexed</dt>
+          <dd>
+            {videos.count.toLocaleString()} video(s) · tagged and searched for characters from {videos.sample_frames} frames each (Tuning →
+            Videos)
+          </dd>
+        </dl>
+      ) : (
+        <p className="muted">
+          No video library is mounted. Point <code>VIDEO_HOST_PATH</code> at a folder, or add <code>docker-compose.smb-videos.yml</code>{" "}
+          with <code>SMB_VIDEO_SHARE</code> for a share on the NAS (docs/DOCKER_SETUP.md, “Video library”).
+        </p>
+      )}
+      <p className="muted">
+        Find videos with <code>type:video</code>; characters found in them appear in the inbox next to picture crops.
+      </p>
+      {videos.enabled && (
+        <ClientPathForm
+          settingKey="video_client_path"
+          root={videos.client_root}
+          isDefault={videos.client_root_is_default}
+          label="Video library path on my PC"
+          sample="episode.mkv"
+        />
+      )}
+    </section>
+  );
+}
+
 function Command({ label, text }: { label: string; text: string }) {
   const notice = useNotice();
   return (
@@ -293,25 +342,6 @@ function FoldersSection({ chosen }: { chosen: string[] }) {
 }
 
 function ClientPathSection({ page }: { page: LocationPage }) {
-  const qc = useQueryClient();
-  const notice = useNotice();
-  const [value, setValue] = useState(page.client_root_is_default ? "" : page.client_root);
-  const refresh = () => {
-    void qc.invalidateQueries({ queryKey: ["library-location"] });
-    void qc.invalidateQueries({ queryKey: ["image"] });
-  };
-  const save = useMutation({
-    mutationFn: () => api("/api/settings", { method: "PUT", json: { values: { library_client_path: value } } }),
-    onSuccess: () => {
-      notice("Saved. Each artwork's details now show where it is on your PC.");
-      refresh();
-    },
-    onError: (e) => notice(e.message),
-  });
-  const reset = useMutation({ mutationFn: () => del("/api/settings/library_client_path"), onSuccess: refresh });
-  const windows = /\\|^[A-Za-z]:/.test(value || page.client_root);
-  const example = (value || page.client_root).replace(/[\\/]+$/, "") + (windows ? "\\folder\\art.png" : "/folder/art.png");
-
   return (
     <section className="library-section">
       <h3>On my PC</h3>
@@ -319,6 +349,52 @@ function ClientPathSection({ page }: { page: LocationPage }) {
         How your computer reaches the library: a drive letter (<code>X:\art</code>), a network path (<code>\\nas\share\art</code>) or a
         mount (<code>/Volumes/art</code>). Each artwork then shows its file location with a Copy button.
       </p>
+      <ClientPathForm
+        settingKey="library_client_path"
+        root={page.client_root}
+        isDefault={page.client_root_is_default}
+        label="Library path on my PC"
+        sample="art.png"
+      />
+    </section>
+  );
+}
+
+/** One "where is this on my PC" root (art library or video library). */
+function ClientPathForm({
+  settingKey,
+  root,
+  isDefault,
+  label,
+  sample,
+}: {
+  settingKey: string;
+  root: string;
+  isDefault: boolean;
+  label: string;
+  sample: string;
+}) {
+  root = root ?? "";
+  const qc = useQueryClient();
+  const notice = useNotice();
+  const [value, setValue] = useState(isDefault ? "" : root);
+  const refresh = () => {
+    void qc.invalidateQueries({ queryKey: ["library-location"] });
+    void qc.invalidateQueries({ queryKey: ["image"] });
+  };
+  const save = useMutation({
+    mutationFn: () => api("/api/settings", { method: "PUT", json: { values: { [settingKey]: value } } }),
+    onSuccess: () => {
+      notice("Saved. Details now show where each file is on your PC.");
+      refresh();
+    },
+    onError: (e) => notice(e.message),
+  });
+  const reset = useMutation({ mutationFn: () => del(`/api/settings/${settingKey}`), onSuccess: refresh });
+  const windows = /\\|^[A-Za-z]:/.test(value || root);
+  const example = (value || root).replace(/[\\/]+$/, "") + (windows ? `\\folder\\${sample}` : `/folder/${sample}`);
+  return (
+    <>
       <form
         className="inline-form"
         onSubmit={(e) => {
@@ -327,16 +403,16 @@ function ClientPathSection({ page }: { page: LocationPage }) {
         }}
       >
         <input
-          aria-label="Library path on my PC"
+          aria-label={label}
           className="wide"
           value={value}
-          placeholder={page.client_root_is_default && page.client_root ? `${page.client_root} (from the share)` : "X:\\art"}
+          placeholder={isDefault && root ? `${root} (from the share)` : "X:\\art"}
           onChange={(e) => setValue(e.target.value)}
         />
         <button className="primary" disabled={save.isPending}>
           Save
         </button>
-        {!page.client_root_is_default && (
+        {!isDefault && (
           <button
             type="button"
             className="secondary"
@@ -349,12 +425,12 @@ function ClientPathSection({ page }: { page: LocationPage }) {
           </button>
         )}
       </form>
-      {(value || page.client_root) && (
+      {(value || root) && (
         <p className="muted">
           Example: <code>{example}</code>
         </p>
       )}
-    </section>
+    </>
   );
 }
 

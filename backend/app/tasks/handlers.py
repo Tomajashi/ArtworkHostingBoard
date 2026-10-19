@@ -102,13 +102,13 @@ def library_root() -> Path:
 
 
 def resolve_source(image: Image) -> Path:
-    """Absolute path for an image, validated to stay inside the library mount."""
+    """Absolute path for an image, validated to stay inside its library mount."""
     candidates = [p.path for p in image.paths if p.flag == PathFlag.ok] or [
         p.path for p in image.paths
     ]
     if not candidates:
         raise StageError("image has no known path")
-    root = library_root()
+    root = settings.video_path.resolve() if image.media_kind == "video" else library_root()
     last_error = "missing file"
     for raw in candidates:
         try:
@@ -142,6 +142,17 @@ def open_source(image: Image):
         # EXIF orientation, transparency composited on white, CMYK/palette -> RGB:
         # every model sees the image the way a person does (spec section 4).
         return path, to_rgb(open_image(path))
+    except ImageReadError as exc:
+        raise StageError(str(exc)) from exc
+
+
+def open_video_frames(image: Image):
+    """The frames the models look at for a video (sampled across its whole length)."""
+    from ..pipeline.video import sample_frames
+
+    path = resolve_source(image)
+    try:
+        return path, sample_frames(path, settings.video_sample_frames)
     except ImageReadError as exc:
         raise StageError(str(exc)) from exc
 
@@ -290,22 +301,33 @@ def handle_tag(session: Session, job: Job) -> None:
         raise
     thr = tags.effective_thresholds(session)
 
-    ready: list[tuple[Job, Image, Path, Any]] = []
+    # each entry: the job, its image, the source path, and one picture (or a video's frames)
+    ready: list[tuple[Job, Image, Path, list[Any]]] = []
     for item in jobs:
         try:
             image = load_image(session, int(item.payload["image_id"]))
+            if image.media_kind == "video":
+                path, frames = open_video_frames(image)
+                ready.append((item, image, path, [f.image for f in frames]))
+                continue
             path, pil = open_source(image)
         except (StageError, KeyError, TypeError, ValueError) as exc:
             queue.fail(session, item, str(exc))  # per-image retry; siblings carry on
             continue
-        ready.append((item, image, path, pil))
+        ready.append((item, image, path, [pil]))
     if not ready:
         session.commit()
         return
 
+    from ..ml.wd14 import merge_predictions
+
     started = time.monotonic()
     try:
-        preds = tagger.run([item[3] for item in ready])
+        flat = tagger.run([pic for item in ready for pic in item[3]])  # one batched pass
+        preds, at = [], 0
+        for item in ready:
+            preds.append(merge_predictions(flat[at : at + len(item[3])]))
+            at += len(item[3])
     except Exception:
         # Do not strand the siblings in "running" until the stale reaper finds them.
         for item, *_rest in ready:
@@ -315,7 +337,7 @@ def handle_tag(session: Session, job: Job) -> None:
         raise
     elapsed = time.monotonic() - started
 
-    for (_job, image, path, pil), pred in zip(ready, preds, strict=True):
+    for (_job, image, path, pics), pred in zip(ready, preds, strict=True):
         tags.store_scores(session, image, pred, tagger.key)
         tags.apply_tag_predictions(session, image, pred, thresholds=thr)
         apply_rating(image, pred.rating)
@@ -323,7 +345,10 @@ def handle_tag(session: Session, job: Job) -> None:
         image.tagged_at = dt.datetime.now(dt.UTC)
         try:
             thumbs.build_thumbs(
-                path, image.id, (settings.thumb_size, settings.preview_size), decoded=pil
+                path,
+                image.id,
+                (settings.thumb_size, settings.preview_size),
+                decoded=pics[0] if image.media_kind != "video" else None,  # videos: poster
             )
         except Exception as exc:  # non-fatal: the API builds missing thumbnails lazily
             log.warning("thumbnail build failed for image %d: %s", image.id, exc)
@@ -378,6 +403,9 @@ def embed_detections(session: Session, image: Image, pil, detections: list[Detec
 def handle_detect(session: Session, job: Job) -> None:
     payload: dict[str, Any] = job.payload or {}
     image = load_image(session, int(payload.get("image_id", 0)))
+    if image.media_kind == "video":
+        _detect_video(session, job, image, force=bool(payload.get("force")))
+        return
 
     existing = (
         session.execute(select(Detection).where(Detection.image_id == image.id)).scalars().all()
@@ -450,6 +478,114 @@ def handle_detect(session: Session, job: Job) -> None:
     )
 
 
+def _detect_video(session: Session, job: Job, image: Image, *, force: bool) -> None:
+    """Find people in frames sampled across a video; every box remembers its frame."""
+    existing = (
+        session.execute(select(Detection).where(Detection.image_id == image.id)).scalars().all()
+    )
+    if existing and image.detect_model and not force:
+        queue.complete(session, job)
+        session.commit()
+        return
+
+    detector = get_detector()
+    _path, frames = open_video_frames(image)
+    from ..ml.detect import select_crops
+
+    keep = [
+        d
+        for d in existing
+        if d.status != DetectionStatus.unassigned or d.detector == "manual" or d.cluster_id
+    ]
+    for d in existing:
+        if d not in keep:
+            thumbs.drop_crop_cache(int(d.id))
+            session.delete(d)
+    session.flush()
+
+    # (score, frame, box) for every person in every sampled frame; the best few per video
+    found = []
+    for frame in frames:
+        pic = frame.image
+        for box in select_crops(detector.detect(pic), pic.width, pic.height):
+            found.append((box.score, frame, box))
+    found.sort(key=lambda item: item[0], reverse=True)
+    found = found[: max(1, settings.detector_max_crops) * 2]
+
+    added: dict[int, list[Detection]] = {}
+    for _score, frame, box in found:
+        nx, ny, nw, nh = box.normalized(frame.image.width, frame.image.height)
+        provisional = Detection(
+            image_id=image.id,
+            x=nx,
+            y=ny,
+            w=nw,
+            h=nh,
+            frame_ms=frame.ms,
+            detector=detector.name,
+            detector_score=box.score,
+        )
+        if any(d.frame_ms == frame.ms and _iou(provisional, d) > 0.5 for d in keep):
+            continue  # already represented by a detection a human touched
+        session.add(provisional)
+        added.setdefault(frame.ms, []).append(provisional)
+    session.flush()
+
+    # embed each frame's crops from that frame, while it is still decoded
+    embedded = 0
+    for frame in frames:
+        todo = added.get(frame.ms, []) + [
+            d for d in keep if d.frame_ms == frame.ms and d.embedding is None
+        ]
+        embedded += embed_detections(session, image, frame.image, todo)
+
+    live = keep + [d for ds in added.values() for d in ds]
+    per_frame: dict[int | None, int] = {}
+    for d in live:
+        per_frame[d.frame_ms] = per_frame.get(d.frame_ms, 0) + 1
+    image.person_count = max(per_frame.values(), default=0)  # people on screen at once
+    image.detect_model = detector.name
+    image.detected_at = dt.datetime.now(dt.UTC)
+    image.has_embedding = all(d.embedding is not None for d in live)
+    image.embed_model = get_embedder().name if live else image.embed_model
+
+    from ..ml.assign import refresh_weak_label
+
+    refresh_weak_label(session, image.id)
+    queue.set_progress(session, job, 1, 1)
+    queue.complete(session, job)
+    if embedded:
+        schedule_assign(session, "new detections")
+    session.commit()
+    log.info(
+        "detect video %d: %d boxes in %d frames via %s, %d embedded",
+        image.id,
+        sum(len(ds) for ds in added.values()),
+        len(frames),
+        detector.name,
+        embedded,
+    )
+
+
+def _embed_video(session: Session, image: Image, pending: list[Detection]) -> int:
+    """(Re-)embed a video's detections, decoding each detection's own frame once."""
+    from ..pipeline.video import frame_at
+
+    path = resolve_source(image)
+    by_frame: dict[int, list[Detection]] = {}
+    for d in pending:
+        by_frame.setdefault(int(d.frame_ms or 0), []).append(d)
+    count = 0
+    for ms, detections in sorted(by_frame.items()):
+        try:
+            pic = frame_at(path, ms)
+        except ImageReadError as exc:
+            log.warning("video %d: no frame at %d ms: %s", image.id, ms, exc)
+            continue
+        count += embed_detections(session, image, pic, detections)
+    return count
+
+
 def handle_embed(session: Session, job: Job) -> None:
     """(Re-)embed detections of one image: manual boxes, or after an embedder change."""
     payload: dict[str, Any] = job.payload or {}
@@ -466,8 +602,11 @@ def handle_embed(session: Session, job: Job) -> None:
         session.commit()
         return
 
-    _path, pil = open_source(image)
-    count = embed_detections(session, image, pil, list(pending))
+    if image.media_kind == "video":
+        count = _embed_video(session, image, list(pending))
+    else:
+        _path, pil = open_source(image)
+        count = embed_detections(session, image, pil, list(pending))
     if count == 0:
         raise StageError("no readable crops")
     image.has_embedding = (

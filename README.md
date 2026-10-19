@@ -20,6 +20,9 @@ browse and search booru-style. Originals are never moved or modified.
 - **Deleting** (off by default; the library stays read-only unless you enable it): remove
   duplicates or any selected artwork from the NAS, either to a restorable trash folder on
   the share or permanently.
+- **Videos**: a second library for anime videos, tagged and searched for characters
+  from frames sampled across each one, playable in the browser with a jump-to-scene strip
+  of the people found.
 - **Library settings**: change the NAS share from the Settings page (applied by a helper
   script that test-mounts it first), choose which folders to index, show each file's path
   as your PC sees it, and serve the board under any URL or reverse-proxy sub-path.

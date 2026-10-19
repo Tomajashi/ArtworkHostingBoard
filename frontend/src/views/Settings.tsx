@@ -20,6 +20,7 @@ const GROUPS: Array<[string, string[]]> = [
     ],
   ],
   ["Detection", ["detector_model", "detector_backend", "detector_score_threshold", "detector_max_crops", "min_crop_pixels", "embed_model", "embed_backend", "embed_batch_size"]],
+  ["Videos", ["video_sample_frames"]],
   ["NAS & performance", ["scan_interval_minutes", "scan_threads", "scan_io_pause_ms", "scan_missing_guard", "worker_throttle_ms", "batch_images", "onnx_threads", "use_gpu"]],
   ["Display", ["safe_rating_ceiling", "safe_mode_default", "safe_mode_style", "thumb_size", "preview_size", "page_size_default", "page_size_max", "dedup_max_distance"]],
 ];
