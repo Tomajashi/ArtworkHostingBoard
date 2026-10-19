@@ -38,6 +38,7 @@ x-app-env: &app-env
   VIDEO_PATH: /videos
   VIDEO_HOST_PATH: ${VIDEO_HOST_PATH:-./videos}
   SMB_VIDEO_SHARE: ${SMB_VIDEO_SHARE:-}
+  VIDEO_CLIENT_PATH: ${VIDEO_CLIENT_PATH:-}
   BASE_PATH: ${BASE_PATH:-}
   DATA_PATH: /data
   MODELS_PATH: /models

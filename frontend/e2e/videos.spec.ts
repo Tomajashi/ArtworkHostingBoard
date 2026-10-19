@@ -92,7 +92,10 @@ test("settings show the video library, or how to add one", async ({ page }) => {
       nas_host: "", smb_share: "", smb_version: "3.0", smb_username: "", nfs_export: "", nfs_version: "4.1", library_host_path: "./library" },
     pending: null, changes: {}, apply: { windows: "w", linux: "l" }, smb_versions: [], nfs_versions: [], scan_folders: [],
     client_root: "", client_root_is_default: true, base_path: "",
-    videos: { enabled: true, mounted_at: "/videos", source: "smb://nas/media/anime", readable: true, count: 1234, sample_frames: 8 },
+    videos: {
+      enabled: true, mounted_at: "/videos", source: "smb://nas/media/anime", readable: true, count: 1234, sample_frames: 8,
+      client_root: "\\\\nas\\media\\anime", client_root_is_default: true,
+    },
   };
   let videos = location.videos;
   await page.route(/\/api\/library\/location/, (route) =>
@@ -109,6 +112,7 @@ test("settings show the video library, or how to add one", async ({ page }) => {
   await expect(section).toContainText("smb://nas/media/anime");
   await expect(section).toContainText("1,234 video(s)");
   await expect(section).toContainText("from 8 frames each");
+  await expect(section.getByLabel("Video library path on my PC")).toHaveAttribute("placeholder", "\\\\nas\\media\\anime (from the share)");
 
   videos = { ...videos, enabled: false, count: 0 };
   await page.reload();

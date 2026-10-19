@@ -366,3 +366,83 @@ def test_reembedding_a_video_decodes_each_detection_frame(session, clip, monkeyp
         .all()
     )
     assert len(embedded) == 4 and all(e is not None for e in embedded)
+
+
+# ------------------------------------------------------------------- deleting videos
+
+
+@pytest.fixture
+def deletable(monkeypatch):
+    monkeypatch.setattr(settings, "allow_delete", True)
+
+
+def test_deleting_a_video_takes_its_subtitles_into_the_video_trash(
+    client, session, clip, videos, deletable
+):
+    path, image_id = clip
+    folder = path.parent
+    (folder / "ep01.en.ass").write_text("[Script Info]")
+    (folder / "ep01.nfo").write_text("<episodedetails/>")
+    (folder / "ep02.en.ass").write_text("another episode's subtitles")
+
+    r = client.post("/api/images/delete", json={"image_ids": [image_id]})
+    assert r.status_code == 200 and r.json()["trashed_files"] == 1, r.text
+    trash = videos / settings.trash_dir / "season 1"
+    assert sorted(p.name for p in trash.iterdir()) == ["ep01.en.ass", "ep01.mp4", "ep01.nfo"]
+    assert sorted(p.name for p in folder.iterdir()) == ["ep02.en.ass"]  # not ep01's
+    assert not (settings.library_path / settings.trash_dir).exists()  # stays on its own share
+
+    stats = scan_mod.scan(session)  # the trash folder is never indexed
+    session.commit()
+    assert stats.new_images == 0
+
+    assert client.post(f"/api/trash/{image_id}/restore").status_code == 200
+    assert sorted(p.name for p in folder.iterdir()) == [
+        "ep01.en.ass",
+        "ep01.mp4",
+        "ep01.nfo",
+        "ep02.en.ass",
+    ]
+
+
+def test_deleting_a_video_permanently(client, session, clip, videos, deletable):
+    path, image_id = clip
+    (path.parent / "ep01.srt").write_text("1")
+    r = client.post(
+        "/api/images/delete", json={"image_ids": [image_id], "permanent": True, "confirm": True}
+    )
+    assert r.json()["deleted_files"] == 1 and r.json()["removed_images"] == 1, r.text
+    assert not path.exists() and not (path.parent / "ep01.srt").exists()
+    assert not (videos / settings.trash_dir / "season 1").exists()  # emptied folders pruned
+    assert session.get(Image, image_id) is None
+
+
+def test_a_read_only_video_share_explains_itself(client, clip, deletable, monkeypatch):
+    import os
+
+    from app.pipeline import trash
+
+    path, image_id = clip
+    real = os.access
+    video_root = settings.video_path.resolve()
+    monkeypatch.setattr(
+        trash.os, "access", lambda p, mode: False if Path(p) == video_root else real(p, mode)
+    )
+    r = client.post("/api/images/delete", json={"image_ids": [image_id]})
+    assert r.status_code == 200
+    assert "VIDEO_MODE=rw" in r.json()["errors"][0]
+    assert path.is_file()
+
+
+def test_videos_show_their_path_on_my_pc(client, clip, monkeypatch):
+    _path, image_id = clip
+    monkeypatch.setattr(settings, "nas_host", "192.168.1.20")
+    monkeypatch.setattr(settings, "smb_video_share", "media/anime")
+    detail = client.get(f"/api/images/{image_id}").json()
+    assert detail["paths"][0]["client_path"] == r"\\192.168.1.20\media\anime\season 1\ep01.mp4"
+    client.put("/api/settings", json={"values": {"video_client_path": r"V:\anime"}})
+    detail = client.get(f"/api/images/{image_id}").json()
+    assert detail["paths"][0]["client_path"] == r"V:\anime\season 1\ep01.mp4"
+    videos = client.get("/api/library/location").json()["videos"]
+    assert videos["client_root"] == r"V:\anime" and videos["client_root_is_default"] is False
+    assert videos["enabled"] and videos["count"] == 1

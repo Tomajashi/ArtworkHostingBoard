@@ -69,6 +69,8 @@ def _videos(session: Session) -> dict[str, Any]:
             ).scalar_one()
         ),
         "sample_frames": settings.video_sample_frames,
+        "client_root": settings.video_client_root,
+        "client_root_is_default": not settings.video_client_path.strip(),
     }
 
 

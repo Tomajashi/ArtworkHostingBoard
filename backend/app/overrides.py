@@ -72,7 +72,11 @@ CHOICE_KEYS: dict[str, tuple[str, ...]] = {
 BOOL_KEYS: tuple[str, ...] = ("safe_mode_default", "use_gpu")
 
 # Free text: key -> maximum length.
-TEXT_KEYS: dict[str, int] = {"scan_folders": 8000, "library_client_path": 1024}
+TEXT_KEYS: dict[str, int] = {
+    "scan_folders": 8000,
+    "library_client_path": 1024,
+    "video_client_path": 1024,
+}
 
 # Free-text model keys: changing any of these means the loaded ONNX sessions are stale.
 MODEL_KEYS: tuple[str, ...] = ("tagger_model", "detector_model", "embed_model")
