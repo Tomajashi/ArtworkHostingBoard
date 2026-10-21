@@ -1,5 +1,5 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { api, formatBytes, post, thumbUrl } from "../api";
 import { useNotice } from "../notice";
 import { href } from "../router";
@@ -94,13 +94,19 @@ function Groups({ kind, onOpen }: { kind: string; onOpen: (id: number, ids: numb
     getNextPageParam: (last, all) => (all.length * PAGE < last.total ? all.length * PAGE : undefined),
   });
   const first = pages.data?.pages[0];
-  const groups = pages.data?.pages.flatMap((p) => p.groups) ?? [];
+  const groups = useMemo(() => pages.data?.pages.flatMap((p) => p.groups) ?? [], [pages.data]);
+  // Defaults are computed once per loaded page, so a click re-renders only its own group
+  // (React.memo below), not every card on the page.
+  const defaults = useMemo(() => new Map(groups.map((g) => [g.group, defaultChoice(g, kind)])), [groups, kind]);
   const [choices, setChoices] = useState<Record<string, Choice>>({});
   const [merge, setMerge] = useState(true);
   const [allDialog, setAllDialog] = useState(false);
   const [progress, setProgress] = useState<string | null>(null);
-  const choiceOf = (g: Group) => choices[g.group] ?? defaultChoice(g, kind);
-  const setChoice = (g: Group, c: Choice) => setChoices((prev) => ({ ...prev, [g.group]: c }));
+  const choiceOf = (g: Group) => choices[g.group] ?? defaults.get(g.group) ?? defaultChoice(g, kind);
+  const setChoice = useCallback((key: string, c: Choice) => setChoices((prev) => ({ ...prev, [key]: c })), []);
+  const openRef = useRef(onOpen);
+  openRef.current = onOpen;
+  const open = useCallback((id: number, ids: number[]) => openRef.current(id, ids), []);
   const selectAll = (on: boolean) =>
     setChoices((prev) => {
       const next = { ...prev };
@@ -198,9 +204,9 @@ function Groups({ kind, onOpen }: { kind: string; onOpen: (id: number, ids: numb
               key={g.group}
               group={g}
               status={first!.delete}
-              onOpen={onOpen}
+              onOpen={open}
               choice={choiceOf(g)}
-              onChange={(c) => setChoice(g, c)}
+              onChoose={setChoice}
               merge={merge}
             />
           ),
@@ -308,21 +314,22 @@ function MemberCard({ m, best, children, onOpen, diffAgainst }: { m: Member; bes
   );
 }
 
-function SimilarGroup({
+const SimilarGroup = memo(function SimilarGroup({
   group,
   status,
   onOpen,
   choice,
-  onChange,
+  onChoose,
   merge,
 }: {
   group: Group;
   status: DeleteStatus;
   onOpen: (id: number, ids: number[]) => void;
   choice: Choice;
-  onChange: (choice: Choice) => void;
+  onChoose: (group: string, choice: Choice) => void;
   merge: boolean;
 }) {
+  const onChange = (c: Choice) => onChoose(group.group, c);
   const notice = useNotice();
   const refresh = useRefresh();
   const { keep, remove } = choice;
@@ -406,7 +413,7 @@ function SimilarGroup({
       </div>
     </article>
   );
-}
+});
 
 function ExactGroup({ group, status, onOpen }: { group: Group; status: DeleteStatus; onOpen: (id: number, ids: number[]) => void }) {
   const notice = useNotice();

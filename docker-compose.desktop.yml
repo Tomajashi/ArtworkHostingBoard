@@ -28,6 +28,11 @@ services:
       - models:/models
   worker:
     mem_limit: ${WORKER_MEMORY_LIMIT:-8g}
+    # CPU: the worker yields to the web app and database (1024 each) when they compete, so
+    # pages stay quick during indexing. WORKER_CPUS caps it outright (e.g. half the cores,
+    # so the PC itself stays responsive); 0 = no cap.
+    cpu_shares: ${WORKER_CPU_SHARES:-256}
+    cpus: ${WORKER_CPUS:-0}
     volumes:
       - appdata:/data
       - models:/models

@@ -12,7 +12,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy import func, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from ..db import get_session
 from ..enums import ClusterState, DetectionStatus, JobType, TagCategory, TagSource, TagStatus
@@ -162,39 +162,74 @@ def inbox(
         rows = review_queue(session, limit=limit, offset=offset)
         total_status = DetectionStatus.suggested
 
+    # Everything the page needs, in a handful of queries instead of 4+ per row: the images
+    # with their paths, the top character hints of every image, and each distinct cluster
+    # once (rows of one character usually share a cluster).
+    image_ids = list({d.image_id for d in rows})
+    images = {
+        i.id: i
+        for i in session.execute(
+            select(Image).where(Image.id.in_(image_ids)).options(selectinload(Image.paths))
+        ).scalars()
+    }
+    hints = _character_hints(session, image_ids)
+    clusters: dict[int, dict[str, Any]] = {}
     items = []
     for detection in rows:
-        image = detection.image
+        image = images.get(detection.image_id)
         if image is None:
             continue
-        hints = [
-            {"id": tag.id, "name": tag.name, "confidence": it.confidence}
-            for tag, it in session.execute(
-                select(Tag, ImageTag)
-                .join(ImageTag, ImageTag.tag_id == Tag.id)
-                .where(
-                    ImageTag.image_id == detection.image_id,
-                    Tag.category == TagCategory.character,
-                    ImageTag.status != TagStatus.rejected,
-                )
-                .order_by(ImageTag.confidence.desc())
-                .limit(5)
-            ).all()
-        ]
+        cluster = None
+        if detection.cluster is not None:
+            if detection.cluster.id not in clusters:
+                clusters[detection.cluster.id] = cluster_out(session, detection.cluster, samples=6)
+            cluster = clusters[detection.cluster.id]
         items.append(
             {
                 "detection": detection_out(detection),
                 "image": image_out(image),
-                "cluster": cluster_out(session, detection.cluster, samples=6)
-                if detection.cluster
-                else None,
-                "candidates": hints,
+                "cluster": cluster,
+                "candidates": hints.get(detection.image_id, []),
             }
         )
     total = session.execute(
         select(func.count()).select_from(Detection).where(Detection.status == total_status)
     ).scalar_one()
     return {"total": int(total), "offset": offset, "items": items}
+
+
+def _character_hints(session: Session, image_ids: list[int], per_image: int = 5):
+    """The top WD14 character tags of each image (one query for all of them)."""
+    if not image_ids:
+        return {}
+    ranked = (
+        select(
+            ImageTag.image_id.label("image_id"),
+            Tag.id.label("tag_id"),
+            Tag.name.label("name"),
+            ImageTag.confidence.label("confidence"),
+            func.row_number()
+            .over(partition_by=ImageTag.image_id, order_by=ImageTag.confidence.desc())
+            .label("rank"),
+        )
+        .join(Tag, Tag.id == ImageTag.tag_id)
+        .where(
+            ImageTag.image_id.in_(image_ids),
+            Tag.category == TagCategory.character,
+            ImageTag.status != TagStatus.rejected,
+        )
+        .subquery()
+    )
+    out: dict[int, list[dict[str, Any]]] = {}
+    for image_id, tag_id, name, confidence in session.execute(
+        select(ranked.c.image_id, ranked.c.tag_id, ranked.c.name, ranked.c.confidence)
+        .where(ranked.c.rank <= per_image)
+        .order_by(ranked.c.image_id, ranked.c.rank)
+    ).all():
+        out.setdefault(int(image_id), []).append(
+            {"id": tag_id, "name": name, "confidence": confidence}
+        )
+    return out
 
 
 @router.get("/api/inbox/stats")

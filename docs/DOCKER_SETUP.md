@@ -401,6 +401,11 @@ DB_MEMORY_LIMIT=4g       # about the database size keeps it cached; see Settings
 APP_MEMORY_LIMIT=2g
 ```
 
+**CPU.** Indexing (and decoding videos) can use every core. In this overlay the worker has
+a low CPU priority, so the web pages and the database win whenever they compete, and
+`WORKER_CPUS` caps it outright, for example `WORKER_CPUS=8` on a 16-thread CPU, so the
+PC itself stays responsive too (indexing then takes a little longer).
+
 To also cap the VM itself and let it return idle cache to Windows, create
 `%UserProfile%\.wslconfig` (applies to every WSL distribution; `wsl --shutdown` and a
 Docker Desktop restart make it take effect):
