@@ -270,12 +270,22 @@ class ColourEmbedder:
 
 
 def _run_detect(session, monkeypatch, image_id, *, force=False):
+    from app.enums import JobType
     from app.models import Job
+    from app.pipeline import queue
     from app.tasks import handlers
 
     monkeypatch.setattr(handlers, "get_detector", lambda: ColourDetector())
     monkeypatch.setattr(handlers, "get_embedder", lambda: ColourEmbedder())
-    job = session.execute(select(Job).where(Job.dedupe_key == f"detect:{image_id}")).scalar_one()
+    # scans queue no detect job for videos (the tag stage detects); a re-run or backfill does
+    job = session.execute(
+        select(Job).where(Job.dedupe_key == f"detect:{image_id}")
+    ).scalar_one_or_none()
+    if job is None or job.status.value != "pending":
+        job = queue.enqueue(
+            session, JobType.detect, {"image_id": image_id}, dedupe_key=f"detect-test:{image_id}"
+        )
+        session.commit()
     if force:
         job.payload = {"image_id": image_id, "force": True}
     handlers.handle_detect(session, job)
@@ -446,3 +456,37 @@ def test_videos_show_their_path_on_my_pc(client, clip, monkeypatch):
     videos = client.get("/api/library/location").json()["videos"]
     assert videos["client_root"] == r"V:\anime" and videos["client_root_is_default"] is False
     assert videos["enabled"] and videos["count"] == 1
+
+
+def test_the_tag_stage_also_finds_people_in_videos(client, session, clip, monkeypatch):
+    """One decode of the sampled frames serves tagging and people detection."""
+    from app.models import Detection, Job
+    from app.tasks import handlers
+
+    _path, image_id = clip
+    assert (
+        session.execute(
+            select(Job).where(Job.dedupe_key == f"detect:{image_id}")
+        ).scalar_one_or_none()
+        is None
+    )  # no separate detect job for a new video
+    monkeypatch.setattr(settings, "video_sample_frames", 4)
+    monkeypatch.setattr(handlers, "get_detector", lambda: ColourDetector())
+    monkeypatch.setattr(handlers, "get_embedder", lambda: ColourEmbedder())
+    decoded = []
+    real = handlers.open_video_frames
+    monkeypatch.setattr(
+        handlers, "open_video_frames", lambda image: decoded.append(image.id) or real(image)
+    )
+    _run_tag_jobs(session, monkeypatch, ColourTagger())
+
+    found = session.execute(select(Detection).where(Detection.image_id == image_id)).scalars().all()
+    assert sorted(d.frame_ms // 1000 for d in found) == [0, 2, 2, 3]
+    video = session.get(Image, image_id)
+    session.refresh(video)
+    assert video.detect_model == "fake-detector" and video.tag_model == "fake-tagger"
+    assert decoded == [image_id]  # the frames were decoded once
+
+    _run_detect(session, monkeypatch, image_id)  # a later detect job has nothing to do
+    assert decoded == [image_id]
+    assert len(session.execute(select(Detection).where(Detection.image_id == image_id)).all()) == 4

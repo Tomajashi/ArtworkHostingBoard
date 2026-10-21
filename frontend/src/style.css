@@ -407,3 +407,7 @@ nav { height: 100%; display: flex; gap: 22px; overflow-x: auto; scrollbar-width:
 .video-unplayable { display: grid; gap: 10px; justify-items: center; text-align: center; font-size: 13px; }
 .video-unplayable img { max-height: 70vh; }
 @media (max-width: 860px) { .detail-image-wrap.video { padding: 46px 10px 12px; } .detail-video { max-height: 50vh; } }
+
+/* Duplicates: select all / delete across groups */
+.bulk-dup-bar { position: sticky; top: 0; z-index: 3; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 12px; margin: 0 0 12px; background: #171c26; border: 1px solid var(--line); border-radius: 10px; font-size: 12px; }
+.bulk-dup-bar label { display: flex; gap: 6px; align-items: center; }

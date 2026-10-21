@@ -316,3 +316,51 @@ def test_manual_box_and_reassign_from_the_overlay(client, session):
     assert r.json()["detection"]["character"] == "yan"
     assert client.get("/api/search?q=character:zed").json()["total"] == 0
     assert client.get("/api/search?q=character:yan").json()["total"] == 1
+
+
+def test_review_queue_lists_hints_and_cluster_per_suggestion(client, session):
+    """The "needs review" list: top 5 character hints per image, best first, one cluster."""
+    cluster = Cluster(size=2, state=ClusterState.new)
+    session.add(cluster)
+    session.flush()
+    images = [make_image(session, 900 + n) for n in range(2)]
+    for n, image in enumerate(images):
+        detection(
+            session,
+            image,
+            "alice",
+            status=DetectionStatus.suggested,
+            confidence=0.5 + n / 10,
+            cluster_id=cluster.id,
+        )
+    for rank in range(6):  # six character tags on the first image, only five come back
+        tag = get_tag(session, f"char_{rank}", TagCategory.character)
+        session.add(
+            ImageTag(
+                image_id=images[0].id,
+                tag_id=tag.id,
+                source=TagSource.wd14,
+                status=TagStatus.confirmed,
+                confidence=0.9 - rank / 10,
+            )
+        )
+    rejected = get_tag(session, "char_rejected", TagCategory.character)
+    session.add(
+        ImageTag(
+            image_id=images[1].id,
+            tag_id=rejected.id,
+            source=TagSource.wd14,
+            status=TagStatus.rejected,
+            confidence=0.99,
+        )
+    )
+    session.commit()
+
+    body = client.get("/api/inbox?status=review&limit=60").json()
+    assert body["total"] == 2
+    first, second = body["items"]  # least confident first
+    assert first["image"]["id"] == images[0].id and first["image"]["path"].endswith("900.png")
+    assert [c["name"] for c in first["candidates"]] == [f"char_{r}" for r in range(5)]
+    assert second["candidates"] == []  # rejected tags are no hint
+    assert first["cluster"]["id"] == second["cluster"]["id"] == cluster.id
+    assert first["cluster"]["image_count"] == 2

@@ -26,7 +26,7 @@ from ..db import get_session
 from ..enums import JobType, PathFlag, TagStatus
 from ..models import Image, ImagePath, ImageTag
 from ..pipeline import queue
-from ..pipeline.scope import in_scope_clause
+from ..pipeline.dup_bulk import KINDS, group_column, groups_query, summary, visible_filters
 from ..pipeline.trash import (
     TrashError,
     delete_status,
@@ -46,6 +46,12 @@ class ResolveInput(BaseModel):
     trash_images: list[int] = Field(default_factory=list, max_length=500)
     trash_paths: list[int] = Field(default_factory=list, max_length=500)
     merge_metadata: bool = True
+
+
+class ResolveAllInput(BaseModel):
+    kind: str = "similar"  # similar | variants
+    merge_metadata: bool = True
+    confirm: bool = False
 
 
 class KeepAllInput(BaseModel):
@@ -143,12 +149,9 @@ def list_duplicates(
         ]
         return out
 
-    column = Image.dup_group if kind == "similar" else Image.variant_group
-    visible = [Image.trashed_at.is_(None)]
-    if (scope := in_scope_clause()) is not None:
-        visible.append(scope)
-    base = select(column).where(column.isnot(None), *visible)
-    groups_q = base.group_by(column).having(func.count() > 1).order_by(func.count().desc(), column)
+    column = group_column(kind)
+    visible = visible_filters()
+    groups_q = groups_query(kind)
     out["total"] = int(
         session.execute(select(func.count()).select_from(groups_q.subquery())).scalar_one()
     )
@@ -216,6 +219,38 @@ def resolve(session: Db, body: ResolveInput):
             keeper.dup_group = None  # nothing left to compare it with
     session.commit()
     return result.as_dict()
+
+
+@router.get("/api/duplicates/summary")
+def duplicates_summary(
+    session: Db, kind: Annotated[str, Query(description="similar | variants")] = "similar"
+):
+    """Groups and versions a "delete in all groups" would touch (for its confirmation)."""
+    if kind not in KINDS:
+        raise HTTPException(status_code=422, detail="kind must be similar or variants")
+    return {"kind": kind, **summary(session, kind), "delete": delete_status()}
+
+
+@router.post("/api/duplicates/resolve-all")
+def resolve_all_groups(session: Db, body: ResolveAllInput):
+    """Queue: in every group of a tab keep the recommended version, trash the others."""
+    if body.kind not in KINDS:
+        raise HTTPException(status_code=422, detail="kind must be similar or variants")
+    if not body.confirm:
+        raise HTTPException(status_code=422, detail="confirm=true is required")
+    status = delete_status()
+    if not status["enabled"]:
+        raise HTTPException(status_code=409, detail=status["reason"])
+    counts = summary(session, body.kind)
+    job = queue.enqueue(
+        session,
+        JobType.resolve_duplicates,
+        {"kind": body.kind, "merge": body.merge_metadata},
+        dedupe_key=f"resolve-all:{body.kind}",
+        priority=22,
+    )
+    session.commit()
+    return {"queued": job is not None, "job": job.id if job else None, **counts}
 
 
 @router.get("/api/duplicates/diff")

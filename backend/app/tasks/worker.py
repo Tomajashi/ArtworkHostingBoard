@@ -18,6 +18,7 @@ from collections.abc import Sequence
 
 from sqlalchemy import select, update
 
+from .. import memory
 from ..db import SessionLocal, wait_for_database
 from ..enums import JobStatus, JobType
 from ..models import Job, SettingKV
@@ -217,7 +218,7 @@ class Worker:
 
         log.debug("%s %s starting (attempt %d)", self.name, label, job.attempts)
         try:
-            handler(session, job)
+            self._handle(handler, session, job)
         except StageError as exc:
             session.rollback()
             self._fail(session, job_id, label, str(exc))
@@ -232,6 +233,14 @@ class Worker:
         else:
             session.commit()
             log.debug("%s finished", label)
+
+    @staticmethod
+    def _handle(handler, session, job: Job) -> None:
+        try:
+            handler(session, job)
+        finally:
+            # decoded images and model buffers are freed by now: hand the pages back
+            memory.release()
 
     def _fail(self, session, job_id: int, label: str, message: str) -> None:
         job = session.get(Job, job_id)

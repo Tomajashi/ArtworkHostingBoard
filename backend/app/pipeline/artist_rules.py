@@ -17,11 +17,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Select, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.orm import Session
 
 from ..enums import TagCategory, TagSource, TagStatus
-from ..models import ArtistRule, Image, ImagePath, ImageTag, Tag
+from ..models import ArtistRule, Image, ImagePath, ImageTag, SettingKV, Tag
 from ..settings import settings
 from . import tags as tag_layer
 from .hashing import exif_summary, png_text_chunks
@@ -289,14 +289,37 @@ def import_image(
 # --------------------------------------------------------------------------- driver
 
 
-def images_without_artists(session: Session, *, limit: int | None = None) -> list[int]:
+# Highest image id the import has looked at. After a scan only newer images are opened,
+# instead of every image that still has no artist (often most of the library).
+WATERMARK_KEY = "artist_import_last_image_id"
+
+
+def _watermark(session: Session) -> int:
+    row = session.get(SettingKV, WATERMARK_KEY)
+    try:
+        return int(row.value) if row is not None else 0
+    except ValueError:
+        return 0
+
+
+def _set_watermark(session: Session, value: int) -> None:
+    row = session.get(SettingKV, WATERMARK_KEY)
+    if row is None:
+        session.add(SettingKV(key=WATERMARK_KEY, value=str(value)))
+    elif value > _watermark(session):
+        row.value = str(value)
+
+
+def images_without_artists(
+    session: Session, *, limit: int | None = None, after_id: int = 0
+) -> list[int]:
     has_artist = (
         select(ImageTag.id)
         .join(Tag, Tag.id == ImageTag.tag_id)
         .where(ImageTag.image_id == Image.id, Tag.category == TagCategory.artist)
         .exists()
     )
-    stmt: Select = select(Image.id).where(~has_artist).order_by(Image.id)
+    stmt: Select = select(Image.id).where(~has_artist, Image.id > after_id).order_by(Image.id)
     if limit:
         stmt = stmt.limit(limit)
     return [int(row[0]) for row in session.execute(stmt).all()]
@@ -309,8 +332,13 @@ def apply_rules(
     job=None,
     commit_every: int = 200,
     everything: bool = False,
+    new_only: bool = False,
 ) -> dict[str, Any]:
-    """Import metadata for images with no artist tag yet (``everything`` re-imports all)."""
+    """Import metadata for images with no artist tag yet (``everything`` re-imports all).
+
+    ``new_only`` (after a scan) only looks at images added since the previous run; a manual
+    run or a rule change still goes over every image without an artist.
+    """
     from . import queue
 
     rules = (
@@ -322,13 +350,15 @@ def apply_rules(
         .scalars()
         .all()
     )
+    newest = int(session.execute(select(func.max(Image.id))).scalar() or 0)
     if everything:
         stmt = select(Image.id).order_by(Image.id)
         if limit:
             stmt = stmt.limit(limit)
         ids = [int(i) for i in session.execute(stmt).scalars()]
     else:
-        ids = images_without_artists(session, limit=limit)
+        after = _watermark(session) if new_only else 0
+        ids = images_without_artists(session, limit=limit, after_id=after)
     result = ImportResult()
 
     for index, image_id in enumerate(ids, start=1):
@@ -344,10 +374,14 @@ def apply_rules(
             if job is not None:
                 queue.set_progress(session, job, index, len(ids))
                 session.commit()
+    if not limit:  # a capped run did not see everything up to ``newest``
+        _set_watermark(session, newest)
     session.commit()
     if result.errors:
         log.warning("artist import hit %d problems: %s", len(result.errors), result.errors[:5])
-    return result.as_dict()
+    out = result.as_dict()
+    out["images"] = len(ids)
+    return out
 
 
 def bulk_assign_folder(

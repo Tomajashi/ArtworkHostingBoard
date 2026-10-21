@@ -57,6 +57,10 @@ RUN pip install --no-cache-dir --no-deps .
 # CUDA/cuDNN come from pip wheels (no 3 GB CUDA base image); make them findable even when
 # onnxruntime.preload_dlls() is unavailable.
 ENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib:/usr/local/lib/python3.12/site-packages/nvidia/cudnn/lib:/usr/local/lib/python3.12/site-packages/nvidia/cufft/lib:/usr/local/lib/python3.12/site-packages/nvidia/curand/lib:/usr/local/lib/python3.12/site-packages/nvidia/cuda_runtime/lib:/usr/local/lib/python3.12/site-packages/nvidia/cuda_nvrtc/lib
+# glibc: two malloc arenas instead of 8 per core, so memory freed by one decoding thread
+# can be reused by the others and handed back to the OS (see app/memory.py). Set after
+# the dependency layer so changing it never re-downloads the CUDA wheels.
+ENV MALLOC_ARENA_MAX=2
 
 COPY backend/migrations ./migrations
 COPY backend/alembic.ini ./alembic.ini

@@ -388,6 +388,47 @@ spills into system RAM and inference becomes many times slower instead of failin
 GPU. Measured on an RTX 3080 over SMB: ~400 files/min scanned and ~335 images/min through
 person detection + CCIP, with the NAS link (not the GPU) as the limit.
 
+**Memory.** Docker Desktop runs the containers in a VM (`vmmemWSL` in Task Manager). Linux
+keeps everything read from the NAS in its file cache, and that VM does not hand cache back
+to Windows, so indexing a large library used to grow it to half of the PC's RAM (it may
+use up to 50 % by default). `docker-compose.desktop.yml` therefore gives each container a
+limit, which also caps the file cache charged to it: database 4 GB, web app 2 GB, worker
+8 GB, so the VM stays around 10 GB. Change them in `.env` if needed:
+
+```ini
+WORKER_MEMORY_LIMIT=8g   # raise if the worker log ends in "Killed" (CPU-only inference needs more)
+DB_MEMORY_LIMIT=4g       # about the database size keeps it cached; see Settings -> System
+APP_MEMORY_LIMIT=2g
+```
+
+**CPU.** Indexing (and decoding videos) can use every core. In this overlay the worker has
+a low CPU priority, so the web pages and the database win whenever they compete, and
+`WORKER_CPUS` caps it outright, for example `WORKER_CPUS=8` on a 16-thread CPU, so the
+PC itself stays responsive too (indexing then takes a little longer).
+
+To also cap the VM itself and let it return idle cache to Windows, create
+`%UserProfile%\.wslconfig` (applies to every WSL distribution; `wsl --shutdown` and a
+Docker Desktop restart make it take effect):
+
+```ini
+[wsl2]
+memory=24GB
+
+[experimental]
+autoMemoryReclaim=gradual
+```
+
+**Starting after Windows restarts.** If Windows comes up before the NAS, Docker's SMB mount
+fails ("operation now in progress") and Docker does not retry, so the board stays down.
+`scripts\start-board.ps1` waits for Docker and the NAS, then starts the stack; register it
+to run at every log-on with
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1          # -Remove to undo
+```
+
+(it logs to `%TEMP%\artwork-board-start.log`).
+
 ## 6. GPU acceleration
 
 Optional; everything works on CPU. Only the worker uses the GPU.
@@ -558,6 +599,8 @@ those are a second safety net for anything removed with Empty trash.
 | Worker hangs on NFS when the NAS reboots | You are using a host `hard` mount; use the overlay or add `soft,timeo=150` to fstab. |
 | GPU not used | `board doctor` → `onnx_providers.available`. Needs the `:cuda` image (gpu overlay) and the NVIDIA Container Toolkit. |
 | Model download fails | No internet from the container or Hugging Face rate limit: set `HF_TOKEN`, or pre-seed `models/` (section 9). |
+| Board down after Windows restarts; `docker compose ps` shows app/worker `Exited (128)` with "operation now in progress" | The NAS was not reachable when Docker started. `docker compose up -d` once it is, or install the log-on helper (Docker Desktop section, `scripts\install-autostart.ps1`). |
+| `vmmemWSL` uses tens of GB of RAM | File cache in Docker Desktop's VM. Use `docker-compose.desktop.yml` (it sets per-container limits) and optionally `.wslconfig` (Docker Desktop section). |
 | `set-library` says the new location cannot be mounted | Check the address, share path and user in Settings → Library, and the password (`-AskPassword`). The test mount uses the same options as `docker-compose.smb.yml`; nothing was changed. |
 | Duplicates page: *Deleting is off* although `ALLOW_DELETE=true` | The library is still mounted read-only: set `LIBRARY_MODE=rw` (and the SMB modes), remove the `nas_library` volume and recreate (section 9b). |
 | Thumbnails 410 *Gone* | The original file moved/vanished; the next scan finds it again by content hash. |

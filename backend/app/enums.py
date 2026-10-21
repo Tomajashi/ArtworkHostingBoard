@@ -60,6 +60,7 @@ class JobType(str, enum.Enum):
     export = "export"
     dedup = "dedup"
     calibrate = "calibrate"
+    resolve_duplicates = "resolve_duplicates"  # keep the best version in every group
 
 
 class JobStatus(str, enum.Enum):

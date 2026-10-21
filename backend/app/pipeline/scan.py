@@ -177,13 +177,17 @@ def _attach_path(
         image.file_mtime = mtime
 
 
-def _queue_work(session: Session, image_id: int) -> None:
+def _queue_work(session: Session, image_id: int, *, detect: bool = True) -> None:
     # Same priority, enqueued tag-then-detect: images flow through both stages in scan
     # order, so the character inbox fills while a big first run is still tagging. Weak
-    # labels are refreshed by whichever of the two stages finishes second.
+    # labels are refreshed by whichever of the two stages finishes second. Videos only get
+    # a tag job: it also finds the people in the frames it decoded (decoding them twice
+    # over the network was half the work).
     queue.enqueue(
         session, JobType.tag, {"image_id": image_id}, dedupe_key=f"tag:{image_id}", priority=30
     )
+    if not detect:
+        return
     queue.enqueue(
         session,
         JobType.detect,
@@ -488,7 +492,7 @@ def _process_batch(
             image_id = image.id
             by_hash[p.sha256] = image_id
             stats.new_images += 1
-            _queue_work(session, image_id)
+            _queue_work(session, image_id, detect=p.kind != "video")
             if p.thumb is not None:
                 thumbs_to_write.append((image_id, p.thumb))
         else:
