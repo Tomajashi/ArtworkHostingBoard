@@ -1,5 +1,5 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api, formatBytes, post, thumbUrl } from "../api";
 import { useNotice } from "../notice";
 import { href } from "../router";
@@ -59,7 +59,7 @@ export function Duplicates({ tab, onOpen }: { tab: string; onOpen: (id: number, 
         <a className={current === "exact" ? "active" : ""} href={href("duplicates", "exact")}>Identical files</a>
         <a className={current === "trash" ? "active" : ""} href={href("duplicates", "trash")}>Trash</a>
       </div>
-      {current === "trash" ? <Trash onOpen={onOpen} /> : <Groups kind={current} onOpen={onOpen} />}
+      {current === "trash" ? <Trash onOpen={onOpen} /> : <Groups key={current} kind={current} onOpen={onOpen} />}
     </section>
   );
 }
@@ -74,7 +74,19 @@ function DisabledBanner({ status }: { status: DeleteStatus }) {
   );
 }
 
+type Choice = { keep: number; remove: Set<number> };
+
+/** Same image: everything but the best version is preselected. Variants: nothing is. */
+function defaultChoice(group: Group, kind: string): Choice {
+  const keep = group.items.find((m) => m.recommended)?.id ?? group.items[0].id;
+  return { keep, remove: kind === "similar" ? new Set(group.items.filter((m) => m.id !== keep).map((m) => m.id)) : new Set() };
+}
+
+const allButKeep = (group: Group, keep: number) => new Set(group.items.filter((m) => m.id !== keep).map((m) => m.id));
+
 function Groups({ kind, onOpen }: { kind: string; onOpen: (id: number, ids: number[]) => void }) {
+  const notice = useNotice();
+  const refresh = useRefresh();
   const pages = useInfiniteQuery({
     queryKey: ["duplicates", kind],
     queryFn: ({ pageParam }) => api<Page>(`/api/duplicates?kind=${kind}&limit=${PAGE}&offset=${pageParam}`),
@@ -83,6 +95,52 @@ function Groups({ kind, onOpen }: { kind: string; onOpen: (id: number, ids: numb
   });
   const first = pages.data?.pages[0];
   const groups = pages.data?.pages.flatMap((p) => p.groups) ?? [];
+  const [choices, setChoices] = useState<Record<string, Choice>>({});
+  const [merge, setMerge] = useState(true);
+  const [allDialog, setAllDialog] = useState(false);
+  const [progress, setProgress] = useState<string | null>(null);
+  const choiceOf = (g: Group) => choices[g.group] ?? defaultChoice(g, kind);
+  const setChoice = (g: Group, c: Choice) => setChoices((prev) => ({ ...prev, [g.group]: c }));
+  const selectAll = (on: boolean) =>
+    setChoices((prev) => {
+      const next = { ...prev };
+      for (const g of groups) {
+        const keep = (prev[g.group] ?? defaultChoice(g, kind)).keep;
+        next[g.group] = { keep, remove: on ? allButKeep(g, keep) : new Set() };
+      }
+      return next;
+    });
+  const selected = groups.filter((g) => choiceOf(g).remove.size > 0);
+  const versions = selected.reduce((n, g) => n + choiceOf(g).remove.size, 0);
+  const enabled = Boolean(first?.delete.enabled);
+
+  const deleteSelected = async () => {
+    if (!window.confirm(`Move ${versions} version(s) in ${selected.length} group(s) to the trash on the NAS? They can be restored from the Trash tab.`))
+      return;
+    let moved = 0;
+    const problems: string[] = [];
+    for (const [i, g] of selected.entries()) {
+      setProgress(`Deleting… ${i + 1}/${selected.length}`);
+      const c = choiceOf(g);
+      try {
+        const r = await post<{ trashed_images: number; errors: string[] }>("/api/duplicates/resolve", {
+          keep: c.keep,
+          trash_images: [...c.remove],
+          merge_metadata: merge,
+        });
+        moved += r.trashed_images;
+        problems.push(...r.errors);
+      } catch (e) {
+        problems.push((e as Error).message);
+      }
+    }
+    setProgress(null);
+    setChoices({});
+    notice(`Moved ${moved} version(s) to the trash.${problems.length ? ` Problems: ${problems.slice(0, 3).join("; ")}` : ""}`);
+    refresh();
+  };
+
+  const bulk = kind !== "exact" && groups.length > 0;
   return (
     <>
       {first && <DisabledBanner status={first.delete} />}
@@ -97,6 +155,32 @@ function Groups({ kind, onOpen }: { kind: string; onOpen: (id: number, ids: numb
         <span className="spacer" />
         <span className="count-pill">{first ? first.total.toLocaleString() : "…"} groups</span>
       </div>
+      {bulk && (
+        <div className="bulk-dup-bar" data-testid="dup-bulk">
+          <button className="secondary" onClick={() => selectAll(true)}>
+            Select all
+          </button>
+          <button className="secondary" disabled={!selected.length} onClick={() => selectAll(false)}>
+            Select none
+          </button>
+          <label className="muted">
+            <input type="checkbox" checked={merge} onChange={(e) => setMerge(e.target.checked)} /> copy my tags, favourite and collections
+            to the kept versions
+          </label>
+          <span className="spacer" />
+          <button
+            className="primary danger-fill"
+            disabled={!enabled || !versions || progress !== null}
+            title={enabled ? "Moves the files to the trash folder on the NAS" : first?.delete.reason ?? ""}
+            onClick={() => void deleteSelected()}
+          >
+            {progress ?? `Delete selected (${versions} in ${selected.length} group${selected.length === 1 ? "" : "s"})`}
+          </button>
+          <button className="secondary danger" disabled={!enabled} onClick={() => setAllDialog(true)}>
+            Delete in all {first?.total.toLocaleString()} group{first?.total === 1 ? "" : "s"}…
+          </button>
+        </div>
+      )}
       {pages.isError && <p className="error">{pages.error.message}</p>}
       {!pages.isLoading && !groups.length && (
         <div className="empty">
@@ -110,7 +194,15 @@ function Groups({ kind, onOpen }: { kind: string; onOpen: (id: number, ids: numb
           kind === "exact" ? (
             <ExactGroup key={g.group} group={g} status={first!.delete} onOpen={onOpen} />
           ) : (
-            <SimilarGroup key={g.group} group={g} status={first!.delete} onOpen={onOpen} variants={kind === "variants"} />
+            <SimilarGroup
+              key={g.group}
+              group={g}
+              status={first!.delete}
+              onOpen={onOpen}
+              choice={choiceOf(g)}
+              onChange={(c) => setChoice(g, c)}
+              merge={merge}
+            />
           ),
         )}
       </div>
@@ -119,7 +211,58 @@ function Groups({ kind, onOpen }: { kind: string; onOpen: (id: number, ids: numb
           Load more groups
         </button>
       )}
+      {allDialog && <DeleteAllDialog kind={kind} merge={merge} onClose={() => setAllDialog(false)} />}
     </>
+  );
+}
+
+/** "Delete in all groups": a background job keeps the recommended version of every group. */
+function DeleteAllDialog({ kind, merge, onClose }: { kind: string; merge: boolean; onClose: () => void }) {
+  const notice = useNotice();
+  const summary = useQuery({
+    queryKey: ["duplicates-summary", kind],
+    queryFn: () => api<{ groups: number; versions: number }>(`/api/duplicates/summary?kind=${kind}`),
+  });
+  const run = useMutation({
+    mutationFn: () => post<{ queued: boolean; groups: number; versions: number }>("/api/duplicates/resolve-all", { kind, merge_metadata: merge, confirm: true }),
+    onSuccess: (r) => {
+      notice(
+        r.queued
+          ? `Working through ${r.groups.toLocaleString()} groups in the background; progress is on the Processing page.`
+          : "That job is already queued.",
+      );
+      onClose();
+    },
+    onError: (e) => notice(e.message),
+  });
+  const s = summary.data;
+  return (
+    <div className="modal-backdrop delete-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      <section className="delete-dialog" role="dialog" aria-modal="true" aria-label="Delete in all groups">
+        <h2>Delete in all {s ? s.groups.toLocaleString() : "…"} groups?</h2>
+        <p>
+          In every {kind === "similar" ? "same-image" : "variant"} group the <b>recommended version is kept</b> (most pixels, then a lossless
+          format, then the bigger file) and the other <b>{s ? s.versions.toLocaleString() : "…"} versions</b> move to the trash folder on the
+          NAS. That includes groups you have not loaded or looked at.
+        </p>
+        {kind === "variants" && (
+          <p className="warning-box">
+            Variants are <b>different pictures</b> (edits, censored/uncensored, text versions): only one of each set is kept.
+          </p>
+        )}
+        <p className="muted">
+          Everything can be restored from Duplicates → Trash until you empty it.{merge ? " Your tags, favourite and collections are copied to the kept versions." : ""}
+        </p>
+        <div className="button-row">
+          <button className="primary danger-fill" disabled={!s || !s.versions || run.isPending} onClick={() => run.mutate()}>
+            Move {s ? s.versions.toLocaleString() : "…"} versions to trash
+          </button>
+          <button className="secondary" onClick={onClose} autoFocus>
+            Cancel
+          </button>
+        </div>
+      </section>
+    </div>
   );
 }
 
@@ -165,27 +308,40 @@ function MemberCard({ m, best, children, onOpen, diffAgainst }: { m: Member; bes
   );
 }
 
-function SimilarGroup({ group, status, onOpen, variants = false }: { group: Group; status: DeleteStatus; onOpen: (id: number, ids: number[]) => void; variants?: boolean }) {
+function SimilarGroup({
+  group,
+  status,
+  onOpen,
+  choice,
+  onChange,
+  merge,
+}: {
+  group: Group;
+  status: DeleteStatus;
+  onOpen: (id: number, ids: number[]) => void;
+  choice: Choice;
+  onChange: (choice: Choice) => void;
+  merge: boolean;
+}) {
   const notice = useNotice();
   const refresh = useRefresh();
-  const initialKeep = group.items.find((m) => m.recommended)?.id ?? group.items[0].id;
-  const [keep, setKeep] = useState(initialKeep);
-  // variants are different pictures: never preselect them for deletion
-  const [remove, setRemove] = useState<Set<number>>(() =>
-    variants ? new Set() : new Set(group.items.filter((m) => m.id !== initialKeep).map((m) => m.id)),
-  );
+  const { keep, remove } = choice;
   const [expanded, setExpanded] = useState(false);
   const shown = expanded ? group.items : group.items.slice(0, 12);
-  const [merge, setMerge] = useState(true);
-  useEffect(() => {
-    setRemove((prev) => {
-      const next = new Set(prev);
-      next.delete(keep);
-      return next;
-    });
-  }, [keep]);
   const ids = group.items.map((m) => m.id);
   const best = group.items.find((m) => m.id === keep);
+  const everything = remove.size === group.items.length - 1;
+  const setKeep = (id: number) => {
+    const next = new Set(remove);
+    next.delete(id);
+    onChange({ keep: id, remove: next });
+  };
+  const toggle = (id: number, on: boolean) => {
+    const next = new Set(remove);
+    if (on) next.add(id);
+    else next.delete(id);
+    onChange({ keep, remove: next });
+  };
   const resolve = useMutation({
     mutationFn: () => post<{ trashed_images: number; merged_tags: number; errors: string[] }>("/api/duplicates/resolve", { keep, trash_images: [...remove], merge_metadata: merge }),
     onSuccess: (r) => {
@@ -216,19 +372,7 @@ function SimilarGroup({ group, status, onOpen, variants = false }: { group: Grou
               </label>
               {keep !== m.id && (
                 <label className={remove.has(m.id) ? "danger" : ""}>
-                  <input
-                    type="checkbox"
-                    checked={remove.has(m.id)}
-                    onChange={(e) =>
-                      setRemove((prev) => {
-                        const next = new Set(prev);
-                        if (e.target.checked) next.add(m.id);
-                        else next.delete(m.id);
-                        return next;
-                      })
-                    }
-                  />{" "}
-                  delete
+                  <input type="checkbox" checked={remove.has(m.id)} onChange={(e) => toggle(m.id, e.target.checked)} /> delete
                 </label>
               )}
             </div>
@@ -241,9 +385,12 @@ function SimilarGroup({ group, status, onOpen, variants = false }: { group: Grou
         </button>
       )}
       <div className="dup-actions">
-        <label className="muted">
-          <input type="checkbox" checked={merge} onChange={(e) => setMerge(e.target.checked)} /> copy my tags, favourite and collections to the kept version
-        </label>
+        <button
+          className="link"
+          onClick={() => onChange({ keep, remove: everything ? new Set() : allButKeep(group, keep) })}
+        >
+          {everything ? "select none" : "select all but the kept one"}
+        </button>
         <span className="spacer" />
         <button className="secondary" disabled={keepAll.isPending} onClick={() => keepAll.mutate()}>
           Not duplicates

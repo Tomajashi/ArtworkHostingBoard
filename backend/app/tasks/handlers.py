@@ -854,6 +854,26 @@ def handle_stats(session: Session, job: Job) -> None:
 # --------------------------------------------------------------------- registry
 
 
+def handle_resolve_duplicates(session: Session, job: Job) -> None:
+    """ "Delete in all groups" from the Duplicates page (keeps the recommended versions)."""
+    from ..pipeline.dup_bulk import resolve_all
+
+    payload: dict[str, Any] = job.payload or {}
+    result = resolve_all(
+        session,
+        str(payload.get("kind", "similar")),
+        merge=bool(payload.get("merge", True)),
+        job=job,
+    )
+    queue.complete(session, job)
+    session.commit()
+    log.info(
+        "resolve_duplicates %s: %s",
+        payload.get("kind"),
+        {k: v for k, v in result.items() if k != "errors"},
+    )
+
+
 HANDLERS: dict[str, Callable[[Session, Job], None]] = {
     JobType.scan.value: handle_scan,
     JobType.rescan.value: handle_scan,
@@ -868,6 +888,7 @@ HANDLERS: dict[str, Callable[[Session, Job], None]] = {
     JobType.export.value: handle_export,
     JobType.dedup.value: handle_dedup,
     JobType.stats.value: handle_stats,
+    JobType.resolve_duplicates.value: handle_resolve_duplicates,
 }
 
 
