@@ -119,3 +119,22 @@ test("ticked pictures can be deleted from the NAS in one go", async ({ page }) =
   await expect(page.getByRole("heading", { name: "Pictures (3)" })).toBeVisible();
   expect(moves(state)).toEqual([]); // deleting is not a move
 });
+
+test("the move box's suggestions open upwards, fully on screen, and picking one moves", async ({ page }) => {
+  const state = await mockApi(page);
+  await alice(page, state);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/#/character/7");
+  await page.getByRole("checkbox", { name: "Select picture 15" }).click();
+  const box = page.getByRole("toolbar", { name: "Picture actions" }).getByRole("textbox", { name: "Move to character" });
+  await box.fill("r");
+  const list = page.getByRole("listbox");
+  await expect(list.getByRole("option")).toHaveCount(2);
+
+  const [listBox, inputBox] = [await list.boundingBox(), await box.boundingBox()];
+  expect(listBox!.y).toBeGreaterThanOrEqual(0);
+  expect(listBox!.y + listBox!.height).toBeLessThanOrEqual(inputBox!.y); // above the input, inside the window
+  await list.getByRole("option", { name: /rem \(re:zero\)|rem_\(re:zero\)/ }).click();
+  await expect(page.getByRole("status")).toContainText("Moved 1 picture to rem (re:zero).");
+  expect(moves(state)).toEqual([{ image_ids: [15], name: "rem_(re:zero)" }]);
+});
