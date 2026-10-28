@@ -405,15 +405,20 @@ def _queue_unfinished(session: Session, image: Image) -> None:
     from ..enums import JobType
     from . import queue
 
-    for job_type, done in ((JobType.tag, image.tagged_at), (JobType.detect, image.detected_at)):
-        if done is None:
-            queue.enqueue(
-                session,
-                job_type,
-                {"image_id": image.id},
-                dedupe_key=f"{job_type.value}:{image.id}",
-                priority=30,
-            )
+    # the tag stage also finds people; a separate detect job only when tagging is done
+    if image.tagged_at is None:
+        job_type = JobType.tag
+    elif image.detected_at is None:
+        job_type = JobType.detect
+    else:
+        return
+    queue.enqueue(
+        session,
+        job_type,
+        {"image_id": image.id},
+        dedupe_key=f"{job_type.value}:{image.id}",
+        priority=30,
+    )
 
 
 def _drop_queued_jobs(session: Session, image_ids: list[int]) -> None:

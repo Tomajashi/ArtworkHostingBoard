@@ -189,6 +189,26 @@ def exif_summary(path: Path) -> dict[str, str]:
     return out
 
 
+def embedded_text(path: Path) -> dict[str, str]:
+    """EXIF summary and PNG text chunks with ONE open of the file (a NAS round trip each)."""
+    out: dict[str, str] = {}
+    try:
+        with Image.open(path) as img:
+            raw = img.getexif()
+            info = img.info or {}
+    except Exception:
+        return out
+    if raw:
+        tags = {v: k for k, v in ExifTags.TAGS.items()}
+        for key in ("Make", "Model", "Software", "DateTime", "Artist", "Copyright"):
+            tag_id = tags.get(key)
+            if tag_id and tag_id in raw:
+                out[key] = str(raw[tag_id])[:256]
+    if path.suffix.lower() == ".png":
+        out.update({str(k): str(v)[:2000] for k, v in info.items() if isinstance(v, str)})
+    return out
+
+
 def png_text_chunks(path: Path) -> dict[str, str]:
     """PNG tEXt chunks (PixivUtil2/gallery-dl often write artist info here)."""
     try:

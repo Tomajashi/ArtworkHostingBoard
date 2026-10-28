@@ -7,6 +7,8 @@ fallback (cosine) embedder is used, which is what runs when no CCIP model is ins
 
 from __future__ import annotations
 
+import datetime as dt
+
 import numpy as np
 import pytest
 from sqlalchemy import select
@@ -364,3 +366,20 @@ def test_review_queue_lists_hints_and_cluster_per_suggestion(client, session):
     assert second["candidates"] == []  # rejected tags are no hint
     assert first["cluster"]["id"] == second["cluster"]["id"] == cluster.id
     assert first["cluster"]["image_count"] == 2
+
+
+def test_review_queue_skips_pictures_in_the_trash(client, session):
+    """Deleting a picture from "needs review" takes its cards away until it is restored."""
+    kept, trashed = (make_image(session, 950 + n) for n in range(2))
+    for image in (kept, trashed):
+        detection(session, image, "alice", status=DetectionStatus.suggested, confidence=0.6)
+    trashed.trashed_at = dt.datetime.now(dt.UTC)
+    session.commit()
+
+    body = client.get("/api/inbox?status=review&limit=60").json()
+    assert body["total"] == 1
+    assert [i["image"]["id"] for i in body["items"]] == [kept.id]
+
+    trashed.trashed_at = None  # restored from the trash
+    session.commit()
+    assert client.get("/api/inbox?status=review&limit=60").json()["total"] == 2

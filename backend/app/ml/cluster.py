@@ -15,12 +15,13 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 import numpy as np
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from app.enums import ClusterState, DetectionStatus, TagCategory, TagSource, TagStatus
 from app.ml.embed import Embedder, cosine_distance
-from app.models import Cluster, Detection, ImageTag, Tag
+from app.models import EMBED_DIM, Cluster, Detection, ImageTag, Tag
 from app.settings import settings
 
 log = logging.getLogger(__name__)
@@ -46,13 +47,26 @@ def merge_features(feats: np.ndarray) -> np.ndarray:
     return mean / max(float(np.linalg.norm(mean)), 1e-9) * float(lengths.mean())
 
 
+def cohesion_from_sum(unit_sum, n: int) -> float:
+    """Mean pairwise cosine similarity from the sum of the unit vectors, in O(n).
+
+    For unit vectors, sum_{i != j} u_i . u_j = |sum u|^2 - n, so 1 - mean pairwise cosine
+    distance needs no N x N matrix (18k crops of one character made that 1.3 GB per click).
+    """
+    if n < 2:
+        return 1.0
+    total = np.asarray(unit_sum, dtype=np.float64)
+    sim = (float(total @ total) - n) / (n * (n - 1))
+    return float(min(1.0, max(0.0, sim)))
+
+
 def cohesion_of(feats: np.ndarray) -> float:
     """1 - mean pairwise cosine distance; one scale for the inbox regardless of backend."""
+    feats = np.asarray(feats, dtype=np.float64)
     if len(feats) < 2:
         return 1.0
-    dist = cosine_distance(feats)
-    intra = float((dist.sum() - np.trace(dist)) / (len(feats) * (len(feats) - 1)))
-    return float(max(0.0, 1.0 - intra))
+    unit = feats / np.maximum(np.linalg.norm(feats, axis=-1), 1e-9).reshape(-1, 1)
+    return cohesion_from_sum(unit.sum(axis=0), len(feats))
 
 
 def _cluster_labels(dist: np.ndarray, embedder: Embedder) -> np.ndarray:
@@ -284,7 +298,16 @@ def recompute_centroid(
 
     The centroid is built from confirmed members when there are any, so a single
     mis-assigned crop in a large cluster cannot drag the character's reference point.
+    On Postgres the sums are taken in the database: one vector comes back instead of every
+    member's (a review click on a big character used to ship thousands of embeddings).
     """
+    if session.get_bind().dialect.name == "postgresql":
+        _recompute_in_database(session, cluster_id)
+        if commit:
+            session.commit()
+        else:
+            session.flush()
+        return
     rows = session.execute(
         select(Detection.embedding, Detection.status).where(
             Detection.cluster_id == cluster_id,
@@ -309,3 +332,37 @@ def recompute_centroid(
         session.commit()
     else:
         session.flush()
+
+
+def _recompute_in_database(session: Session, cluster_id: int) -> None:
+    """recompute_centroid with pgvector aggregates: same maths as merge_features/cohesion_of."""
+    cluster = session.get(Cluster, cluster_id)
+    if cluster is None:
+        return
+    live = (
+        Detection.cluster_id == cluster_id,
+        Detection.status.notin_([DetectionStatus.rejected, DetectionStatus.ignored]),
+    )
+    confirmed = Detection.status == DetectionStatus.confirmed
+    unit = func.l2_normalize(Detection.embedding)
+    size, n, unit_sum, mean_len, n_conf, conf_sum, conf_len = session.execute(
+        select(
+            func.count(),
+            func.count(Detection.embedding),
+            func.sum(unit, type_=Vector(EMBED_DIM)),
+            func.avg(func.vector_norm(Detection.embedding)),
+            func.count(Detection.embedding).filter(confirmed),
+            func.sum(unit, type_=Vector(EMBED_DIM)).filter(confirmed),
+            func.avg(func.vector_norm(Detection.embedding)).filter(confirmed),
+        ).where(*live)
+    ).one()
+    cluster.size = int(size)
+    if not n:
+        cluster.centroid = None
+        cluster.cohesion = 0.0
+        return
+    basis_sum, basis_len = (conf_sum, conf_len) if n_conf else (unit_sum, mean_len)
+    direction = np.asarray(basis_sum, dtype=np.float64)
+    direction /= max(float(np.linalg.norm(direction)), 1e-9)
+    cluster.centroid = [float(v) for v in direction * float(basis_len)]
+    cluster.cohesion = cohesion_from_sum(unit_sum, int(n))

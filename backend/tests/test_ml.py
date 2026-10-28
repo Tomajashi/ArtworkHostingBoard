@@ -10,9 +10,9 @@ from __future__ import annotations
 import numpy as np
 from PIL import Image
 
-from app.ml.cluster import merge_features
+from app.ml.cluster import cohesion_of, merge_features
 from app.ml.detect import OnnxYoloDetector
-from app.ml.embed import CCIP_MEAN, CCIP_STD, CcipEmbedder
+from app.ml.embed import CCIP_MEAN, CCIP_STD, CcipEmbedder, cosine_distance
 from app.ml.wd14 import Wd14Tagger
 from app.tasks.handlers import near_duplicate_groups
 
@@ -78,6 +78,21 @@ def test_merge_features_matches_imgutils_ccip_merge():
     unit = np.asarray([[1.0, 0.0], [0.0, 1.0]])
     expect = unit.mean(axis=0) / np.linalg.norm(unit.mean(axis=0)) * 2.0
     assert np.allclose(merged, expect)
+
+
+def test_cohesion_needs_no_pairwise_matrix():
+    """The O(n) formula gives what averaging the full N x N distance matrix gave."""
+    rng = np.random.default_rng(3)
+    centre = rng.normal(size=64)
+    for n, spread in ((2, 0.1), (40, 0.5), (300, 2.0)):
+        feats = centre + rng.normal(scale=spread, size=(n, 64))
+        feats *= rng.uniform(0.5, 3.0, size=(n, 1))  # lengths do not matter, only directions
+        dist = cosine_distance(feats)
+        expected = max(0.0, 1.0 - float((dist.sum() - np.trace(dist)) / (n * (n - 1))))
+        assert abs(cohesion_of(feats) - expected) < 1e-5
+    assert cohesion_of(np.ones((1, 64))) == 1.0
+    opposite = np.stack([centre, -centre])
+    assert cohesion_of(opposite) == 0.0  # clamped like before
 
 
 def test_near_duplicate_groups_use_hamming_distance():

@@ -192,9 +192,12 @@ def inbox(
                 "candidates": hints.get(detection.image_id, []),
             }
         )
-    total = session.execute(
-        select(func.count()).select_from(Detection).where(Detection.status == total_status)
-    ).scalar_one()
+    counted = select(func.count()).select_from(Detection).where(Detection.status == total_status)
+    if total_status == DetectionStatus.suggested:  # like review_queue: trashed pictures wait
+        counted = counted.join(Image, Image.id == Detection.image_id).where(
+            Image.trashed_at.is_(None)
+        )
+    total = session.execute(counted).scalar_one()
     return {"total": int(total), "offset": offset, "items": items}
 
 

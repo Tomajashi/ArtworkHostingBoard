@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -24,7 +25,7 @@ from ..enums import TagCategory, TagSource, TagStatus
 from ..models import ArtistRule, Image, ImagePath, ImageTag, SettingKV, Tag
 from ..settings import settings
 from . import tags as tag_layer
-from .hashing import exif_summary, png_text_chunks
+from .hashing import embedded_text
 
 log = logging.getLogger(__name__)
 
@@ -129,10 +130,41 @@ def _regex_group(rule: ArtistRule, text: str, errors: list[str]) -> str | None:
     return clean_name(value) or None
 
 
-def sidecar_path(path: str) -> Path | None:
+class FolderListings:
+    """Names in recently seen folders, so sidecar checks need no lookup per file.
+
+    Asking an SMB server whether ``foo.png.json`` exists costs a round trip, and when it
+    does not exist (almost always) Samba scans the whole folder to rule out a different
+    case. Over a 100k-image library that was two folder scans per image. One listing per
+    folder answers every check in it.
+    """
+
+    def __init__(self, size: int = 256) -> None:
+        self.size = size
+        self._names: dict[str, frozenset[str]] = {}
+
+    def names(self, folder: Path) -> frozenset[str]:
+        key = str(folder)
+        found = self._names.pop(key, None)
+        if found is None:
+            try:
+                found = frozenset(os.listdir(folder))
+            except OSError:
+                found = frozenset()
+        self._names[key] = found  # most recently used last
+        while len(self._names) > self.size:
+            self._names.pop(next(iter(self._names)))
+        return found
+
+
+def sidecar_path(path: str, listings: FolderListings | None = None) -> Path | None:
     """``foo.png`` -> ``foo.png.json`` (gallery-dl) or ``foo.json`` next to it."""
     p = Path(path)
-    for candidate in (Path(str(p) + ".json"), p.with_suffix(".json")):
+    candidates = (Path(str(p) + ".json"), p.with_suffix(".json"))
+    if listings is not None:
+        names = listings.names(p.parent)
+        return next((c for c in candidates if c.name in names), None)
+    for candidate in candidates:
         if candidate.is_file():
             return candidate
     return None
@@ -200,7 +232,11 @@ def _list_values(data: dict[str, Any], paths: Iterable[str]) -> list[str]:
 
 
 def import_image(
-    session: Session, image: Image, rules: list[ArtistRule], result: ImportResult
+    session: Session,
+    image: Image,
+    rules: list[ArtistRule],
+    result: ImportResult,
+    listings: FolderListings | None = None,
 ) -> None:
     """Apply every enabled source to one image. Idempotent: prior import tags are cleared."""
     raw = image.best_path
@@ -228,7 +264,7 @@ def import_image(
             if found:
                 characters.append(found)
 
-    sidecar = sidecar_path(str(abs_path))
+    sidecar = sidecar_path(str(abs_path), listings)
     if sidecar is not None:
         data = read_sidecar(sidecar)
         if data is not None:
@@ -240,8 +276,7 @@ def import_image(
             sidecar_tags = _list_values(data, TAG_PATHS)
 
     if artist is None:
-        embedded = png_text_chunks(abs_path) if abs_path.suffix.lower() == ".png" else {}
-        embedded = {**exif_summary(abs_path), **embedded}
+        embedded = embedded_text(abs_path)  # one open for EXIF and PNG text
         if embedded:
             lowered = {_norm_key(k): v for k, v in embedded.items()}
             for key in EMBEDDED_ARTIST_KEYS:
@@ -360,16 +395,19 @@ def apply_rules(
         after = _watermark(session) if new_only else 0
         ids = images_without_artists(session, limit=limit, after_id=after)
     result = ImportResult()
+    listings = FolderListings()
 
     for index, image_id in enumerate(ids, start=1):
         image = session.get(Image, image_id)
         if image is None:
             continue
         try:
-            import_image(session, image, rules, result)
+            import_image(session, image, rules, result, listings)
         except OSError as exc:  # unreadable file: record and move on
             result.errors.append(f"image {image_id}: {exc}")
         if index % commit_every == 0:
+            if not limit:  # ids ascend: everything up to here has been looked at
+                _set_watermark(session, image_id)
             session.commit()
             if job is not None:
                 queue.set_progress(session, job, index, len(ids))

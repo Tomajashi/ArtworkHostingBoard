@@ -86,8 +86,9 @@ def test_scan_indexes_new_files_and_queues_work(make_image, session, library):
     assert session.query(Image).count() == 3
     assert session.query(ImagePath).count() == 3
 
-    assert {job.type for job in session.query(Job).all()} == {JobType.tag, JobType.detect}
-    assert session.query(Job).count() == 6
+    # one job per new file: the tag stage also finds the people (one read of the file)
+    assert {job.type for job in session.query(Job).all()} == {JobType.tag}
+    assert session.query(Job).count() == 3
 
 
 def test_rescan_without_changes_is_a_no_op(make_image, session, library):

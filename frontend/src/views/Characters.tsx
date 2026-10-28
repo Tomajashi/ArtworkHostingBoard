@@ -1,19 +1,46 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api, Character, ClusterDetail, ClusterItem, cropUrl, InboxItem, post, pretty, thumbUrl } from "../api";
+import { DeleteDialog } from "../components/DeleteDialog";
 import { TagInput } from "../components/TagInput";
 import { useNotice } from "../notice";
 import { href, navigate, searchFor } from "../router";
 
 type Tab = "inbox" | "review" | "named" | "ignored";
 
+const CHARACTER_KEYS = ["clusters", "cluster", "inbox", "inbox-stats", "characters", "search", "image", "character"];
+
+function invalidateAll(qc: QueryClient) {
+  for (const key of CHARACTER_KEYS) void qc.invalidateQueries({ queryKey: [key] });
+}
+
 function useInvalidate() {
   const qc = useQueryClient();
-  return () => {
-    for (const key of ["clusters", "cluster", "inbox", "inbox-stats", "characters", "search", "image", "character"]) {
-      void qc.invalidateQueries({ queryKey: [key] });
-    }
-  };
+  return () => invalidateAll(qc);
+}
+
+type ReviewPage = { total: number; items: InboxItem[] };
+const REVIEW_KEY = ["inbox", "review"];
+const DECISION_KEY = ["review-decision"];
+let refreshTimer: number | undefined;
+
+/** Refresh the character lists once the reviewer pauses, not after every click. */
+function refreshWhenIdle(qc: QueryClient) {
+  window.clearTimeout(refreshTimer);
+  refreshTimer = window.setTimeout(() => {
+    if (qc.isMutating({ mutationKey: DECISION_KEY })) return refreshWhenIdle(qc);
+    invalidateAll(qc);
+  }, 1200);
+}
+
+/** Take cards off the review list straight away; the server catches up behind them. */
+async function dropCards(qc: QueryClient, keep: (item: InboxItem) => boolean) {
+  await qc.cancelQueries({ queryKey: REVIEW_KEY }); // an older list must not put them back
+  qc.setQueryData<ReviewPage>(REVIEW_KEY, (page) => {
+    if (!page) return page;
+    const items = page.items.filter(keep);
+    return { ...page, items, total: Math.max(0, page.total - (page.items.length - items.length)) };
+  });
 }
 
 export function Characters({ tab, onOpen }: { tab: string; onOpen: (id: number) => void }) {
@@ -308,17 +335,25 @@ function ClusterModal({ id, onClose, onOpenImage }: { id: number; onClose: () =>
 // --------------------------------------------------------------------------- review queue
 
 function ReviewQueue({ onOpen }: { onOpen: (id: number) => void }) {
+  const qc = useQueryClient();
   const notice = useNotice();
   const invalidate = useInvalidate();
   const [threshold, setThreshold] = useState(0.9);
+  const [deleting, setDeleting] = useState<number | null>(null);
   const inbox = useQuery({
-    queryKey: ["inbox", "review"],
-    queryFn: () => api<{ total: number; items: InboxItem[] }>("/api/inbox?status=review&limit=60"),
+    queryKey: REVIEW_KEY,
+    queryFn: () => api<ReviewPage>("/api/inbox?status=review&limit=60"),
   });
   const decide = useMutation({
+    mutationKey: DECISION_KEY,
+    scope: { id: "review-decision" }, // one at a time, in click order: they share clusters
     mutationFn: ({ id, body }: { id: number; body: Record<string, unknown> }) => post(`/api/detections/${id}/decision`, body),
-    onSuccess: invalidate,
-    onError: (e) => notice(e.message),
+    onMutate: ({ id }) => dropCards(qc, (item) => item.detection.id !== id),
+    onError: (e) => {
+      notice(e.message);
+      invalidate(); // bring the card back
+    },
+    onSettled: () => refreshWhenIdle(qc),
   });
   const bulk = useMutation({
     mutationFn: () => post<{ accepted: number }>("/api/inbox/accept", { min_confidence: threshold }),
@@ -354,14 +389,35 @@ function ReviewQueue({ onOpen }: { onOpen: (id: number) => void }) {
             item={item}
             onOpen={onOpen}
             onDecide={(body) => decide.mutate({ id: item.detection.id, body })}
+            onDelete={() => setDeleting(item.detection.image_id)}
           />
         ))}
       </div>
+      {deleting !== null && (
+        <DeleteDialog
+          ids={[deleting]}
+          onCancel={() => setDeleting(null)}
+          onDone={() => {
+            void dropCards(qc, (item) => item.detection.image_id !== deleting);
+            setDeleting(null);
+          }}
+        />
+      )}
     </>
   );
 }
 
-function ReviewCard({ item, onOpen, onDecide }: { item: InboxItem; onOpen: (id: number) => void; onDecide: (body: Record<string, unknown>) => void }) {
+function ReviewCard({
+  item,
+  onOpen,
+  onDecide,
+  onDelete,
+}: {
+  item: InboxItem;
+  onOpen: (id: number) => void;
+  onDecide: (body: Record<string, unknown>) => void;
+  onDelete: () => void;
+}) {
   const [name, setName] = useState("");
   const d = item.detection;
   return (
@@ -388,6 +444,9 @@ function ReviewCard({ item, onOpen, onDecide }: { item: InboxItem; onOpen: (id: 
           </button>
           <button className="secondary" onClick={() => onDecide({ action: "reject" })} title="Not a character">
             ✕
+          </button>
+          <button className="secondary danger" onClick={onDelete} title="Delete this picture from the NAS">
+            Delete
           </button>
         </div>
         <TagInput
