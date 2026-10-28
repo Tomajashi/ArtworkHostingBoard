@@ -213,13 +213,13 @@ def test_queued_work_follows_the_artwork(client, session, artworks, deletable):
             ).scalars()
         )
 
-    assert queued(ids[0]) == {f"tag:{ids[0]}", f"detect:{ids[0]}"}  # from the scan
+    assert queued(ids[0]) == {f"tag:{ids[0]}"}  # from the scan (the tag stage detects)
     client.post("/api/images/delete", json={"image_ids": [ids[0]]})
     session.expire_all()
     assert queued(ids[0]) == set()
     client.post(f"/api/trash/{ids[0]}/restore")
     session.expire_all()
-    assert queued(ids[0]) == {f"tag:{ids[0]}", f"detect:{ids[0]}"}
+    assert queued(ids[0]) == {f"tag:{ids[0]}"}
 
     client.post(
         "/api/images/delete", json={"image_ids": [ids[1]], "permanent": True, "confirm": True}

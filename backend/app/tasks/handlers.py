@@ -18,6 +18,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -144,6 +145,21 @@ def open_source(image: Image):
         return path, to_rgb(open_image(path))
     except ImageReadError as exc:
         raise StageError(str(exc)) from exc
+
+
+def _read_pictures(images: list[Image]) -> list:
+    """open_source() for several pictures at once: (path, pil) or the StageError per image."""
+    if not images:
+        return []
+
+    def read(image: Image):
+        try:
+            return open_source(image)
+        except StageError as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=min(4, len(images))) as pool:
+        return list(pool.map(read, images))
 
 
 def open_video_frames(image: Image):
@@ -304,6 +320,7 @@ def handle_tag(session: Session, job: Job) -> None:
     # each entry: the job, its image, the source path, and one picture (or a video's frames)
     ready: list[tuple[Job, Image, Path, list[Any]]] = []
     video_frames: dict[int, list] = {}  # image id -> sampled frames, reused for detection
+    pictures: list[tuple[Job, Image]] = []
     for item in jobs:
         try:
             image = load_image(session, int(item.payload["image_id"]))
@@ -312,10 +329,19 @@ def handle_tag(session: Session, job: Job) -> None:
                 video_frames[image.id] = frames
                 ready.append((item, image, path, [f.image for f in frames]))
                 continue
-            path, pil = open_source(image)
+            list(image.paths)  # loaded here: the reader threads must not touch the session
         except (StageError, KeyError, TypeError, ValueError) as exc:
             queue.fail(session, item, str(exc))  # per-image retry; siblings carry on
             continue
+        pictures.append((item, image))
+    # Reading from a NAS is mostly waiting: overlap the batch's reads and decodes.
+    for (item, image), loaded in zip(
+        pictures, _read_pictures([i for _j, i in pictures]), strict=True
+    ):
+        if isinstance(loaded, Exception):
+            queue.fail(session, item, str(loaded))
+            continue
+        path, pil = loaded
         ready.append((item, image, path, [pil]))
     if not ready:
         session.commit()
@@ -364,13 +390,17 @@ def handle_tag(session: Session, job: Job) -> None:
     session.commit()
     log.info("tagged %d images in %.2fs", len(ready), elapsed)
 
-    # Videos: find the people in the frames that are already decoded. The tags are committed
-    # above, so a detection problem only loses the detection (a backfill retries it).
-    for _item, image, _path, _pics in ready:
-        if image.media_kind != "video" or image.detect_model:
+    # Find the people in the pictures and frames that are already decoded (one NAS read per
+    # file instead of two). The tags are committed above, so a detection problem only loses
+    # the detection; the detect job or a backfill retries it.
+    for _item, image, _path, pics in ready:
+        if image.detect_model:
             continue
         try:
-            _added, embedded = detect_video_frames(session, image, video_frames[image.id])
+            if image.media_kind == "video":
+                _added, embedded = detect_video_frames(session, image, video_frames[image.id])
+            else:
+                _added, embedded = detect_image(session, image, pics[0])
             if embedded:
                 schedule_assign(session, "new detections")
             session.commit()
@@ -423,16 +453,28 @@ def handle_detect(session: Session, job: Job) -> None:
         _detect_video(session, job, image, force=bool(payload.get("force")))
         return
 
-    existing = (
-        session.execute(select(Detection).where(Detection.image_id == image.id)).scalars().all()
-    )
-    if existing and image.detect_model and not payload.get("force"):
+    if image.detect_model and not payload.get("force"):  # new pictures: done by the tag stage
         queue.complete(session, job)
         session.commit()
         return
-
-    detector = get_detector()
     _path, pil = open_source(image)
+    _added, embedded = detect_image(session, image, pil)
+    queue.set_progress(session, job, 1, 1)
+    queue.complete(session, job)
+    if embedded:
+        schedule_assign(session, "new detections")
+    session.commit()
+
+
+def detect_image(session: Session, image: Image, pil) -> tuple[int, int]:
+    """Find people in an already decoded picture and embed them. Does not commit.
+
+    Returns (boxes added, crops embedded).
+    """
+    existing = (
+        session.execute(select(Detection).where(Detection.image_id == image.id)).scalars().all()
+    )
+    detector = get_detector()
     from ..ml.detect import select_crops
 
     boxes = select_crops(detector.detect(pil), pil.width, pil.height)
@@ -480,11 +522,6 @@ def handle_detect(session: Session, job: Job) -> None:
     from ..ml.assign import refresh_weak_label
 
     refresh_weak_label(session, image.id)
-    queue.set_progress(session, job, 1, 1)
-    queue.complete(session, job)
-    if embedded:
-        schedule_assign(session, "new detections")
-    session.commit()
     log.info(
         "detect image %d: %d new boxes via %s, %d embedded",
         image.id,
@@ -492,6 +529,7 @@ def handle_detect(session: Session, job: Job) -> None:
         detector.name,
         embedded,
     )
+    return len(added), embedded
 
 
 def _detect_video(session: Session, job: Job, image: Image, *, force: bool) -> None:

@@ -431,11 +431,15 @@ def apply_weak_labels(session: Session, *, batch: int = 2000) -> int:
 
 
 def review_queue(session: Session, *, limit: int = 100, offset: int = 0):
-    """Suggested detections, most ambiguous first (the spec's "needs review" queue)."""
+    """Suggested detections, most ambiguous first (the spec's "needs review" queue).
+
+    Pictures in the NAS trash are left out until they are restored.
+    """
     return (
         session.execute(
             select(Detection)
-            .where(Detection.status == DetectionStatus.suggested)
+            .join(Image, Image.id == Detection.image_id)
+            .where(Detection.status == DetectionStatus.suggested, Image.trashed_at.is_(None))
             .order_by(Detection.confidence.asc(), Detection.id.desc())
             .limit(limit)
             .offset(offset)
