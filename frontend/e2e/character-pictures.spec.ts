@@ -27,6 +27,18 @@ async function alice(page: Page, state: MockState) {
     const offset = Number(new URL(route.request().url()).searchParams.get("offset") ?? 0);
     return route.fulfill(json({ total: ids.length, offset, items: ids.slice(offset, offset + 60).map((id) => picture(id, id === 11 ? "wd14" : "cluster")) }));
   });
+  await page.route("**/api/delete/status", (route) =>
+    route.fulfill(json({ enabled: true, allow_delete: true, library_writable: true, trash_dir: ".artwork-board-trash", reason: null })),
+  );
+  await page.route("**/api/images/delete", (route) => {
+    const body = route.request().postDataJSON() as { image_ids: number[]; permanent: boolean };
+    state.calls.push({ method: "POST", path: "/api/images/delete", body });
+    ids = ids.filter((id) => !body.image_ids.includes(id));
+    const n = body.image_ids.length;
+    return route.fulfill(
+      json({ requested: n, trashed_files: n, trashed_images: n, deleted_files: 0, removed_images: 0, errors: [] }),
+    );
+  });
   await page.route(/\/api\/characters\/7\/images\/move$/, (route) => {
     const body = route.request().postDataJSON() as { image_ids: number[]; name?: string };
     state.calls.push({ method: "POST", path: "/api/characters/7/images/move", body });
@@ -84,4 +96,26 @@ test("Move… on one picture selects just it and puts the cursor in the move box
   await page.keyboard.press("Enter");
   await expect(page.getByRole("status")).toContainText("Moved 1 picture to carol.");
   expect(moves(state)).toEqual([{ image_ids: [14], name: "Carol" }]);
+});
+
+test("ticked pictures can be deleted from the NAS in one go", async ({ page }) => {
+  const state = await mockApi(page);
+  await alice(page, state);
+  await page.goto("/#/character/7");
+  const pictures = page.getByTestId("character-picture");
+  await expect(pictures).toHaveCount(5);
+
+  await page.getByRole("checkbox", { name: "Select picture 14" }).click();
+  await page.getByRole("checkbox", { name: "Select picture 12" }).click();
+  await page.getByRole("toolbar", { name: "Picture actions" }).getByRole("button", { name: "🗑 Delete 2…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Delete artwork" });
+  await expect(dialog).toContainText("Delete 2 artworks?");
+  await dialog.getByRole("button", { name: "Move 2 to trash" }).click();
+
+  await expect(page.getByRole("status")).toContainText("Moved 2 artwork(s) to the NAS trash");
+  expect(state.calls.find((c) => c.path === "/api/images/delete")?.body).toEqual({ image_ids: [14, 12], permanent: false, confirm: false });
+  await expect(dialog).toBeHidden();
+  await expect(pictures).toHaveCount(3);
+  await expect(page.getByRole("heading", { name: "Pictures (3)" })).toBeVisible();
+  expect(moves(state)).toEqual([]); // deleting is not a move
 });

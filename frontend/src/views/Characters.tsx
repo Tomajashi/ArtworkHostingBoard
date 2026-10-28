@@ -648,6 +648,7 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
   const safe = useSafeMode();
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [target, setTarget] = useState("");
+  const [deleting, setDeleting] = useState<number[] | null>(null);
   const [focusMove, setFocusMove] = useState(0); // bumping it re-mounts and focuses the input
   const key = ["character", id, "pictures"];
   const pictures = useInfiniteQuery({
@@ -667,22 +668,28 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
         ...(to ? { name: to } : {}),
       }),
     onSuccess: (r, { ids }) => {
-      const gone = new Set(ids);
-      qc.setQueryData<InfiniteData<PicturePage>>(key, (data) =>
-        data && {
-          ...data,
-          pages: data.pages.map((p) => ({ ...p, items: p.items.filter((i) => !gone.has(i.image.id)), total: p.total - r.moved })),
-        },
-      );
-      setSelected(new Set());
+      dropPictures(ids);
       setTarget("");
       const what = r.moved === 1 ? "1 picture" : `${r.moved} pictures`;
       notice(r.to ? `Moved ${what} to ${pretty(r.to.name)}.` : `Removed ${what} from ${name}.`);
-      for (const k of ["character", "characters", "search", "image", "clusters", "cluster", "inbox-stats"])
-        void qc.invalidateQueries({ queryKey: [k] });
     },
     onError: (e) => notice(e.message),
   });
+
+  /** Take pictures off the grid at once (moved, removed or deleted), then refresh around them. */
+  const dropPictures = (ids: number[]) => {
+    const gone = new Set(ids);
+    qc.setQueryData<InfiniteData<PicturePage>>(key, (data) => {
+      if (!data) return data;
+      const before = data.pages.reduce((n, p) => n + p.items.length, 0);
+      const pages = data.pages.map((p) => ({ ...p, items: p.items.filter((i) => !gone.has(i.image.id)) }));
+      const dropped = before - pages.reduce((n, p) => n + p.items.length, 0);
+      return { ...data, pages: pages.map((p) => ({ ...p, total: Math.max(0, p.total - dropped) })) };
+    });
+    setSelected(new Set());
+    for (const k of ["character", "characters", "search", "image", "clusters", "cluster", "inbox-stats"])
+      void qc.invalidateQueries({ queryKey: [k] });
+  };
 
   const toggle = (imageId: number) =>
     setSelected((now) => {
@@ -790,7 +797,20 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
           <button className="secondary danger" disabled={move.isPending} onClick={() => move.mutate({ ids, to: null })}>
             Remove {selected.size} from {name}
           </button>
+          <button className="secondary danger" onClick={() => setDeleting(ids)} title="Delete the files from the NAS">
+            🗑 Delete {selected.size}…
+          </button>
         </div>
+      )}
+      {deleting && (
+        <DeleteDialog
+          ids={deleting}
+          onCancel={() => setDeleting(null)}
+          onDone={() => {
+            dropPictures(deleting);
+            setDeleting(null);
+          }}
+        />
       )}
     </>
   );
