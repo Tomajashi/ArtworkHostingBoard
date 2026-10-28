@@ -27,13 +27,14 @@ from ..ml.cluster import FROZEN_STATES, pending_count, recompute_centroid
 from ..models import Cluster, Detection, Image, ImageTag, SettingKV, Tag, TagAlias, TagCount
 from ..pipeline import thumbs
 from ..pipeline.queue import enqueue
-from ..pipeline.tags import add_alias, get_tag, sync_character_tags
+from ..pipeline.tags import add_alias, get_tag, reject_tag, set_manual_tag, sync_character_tags
 from ..settings import settings
 from .routes_library import detection_out, image_out
 from .schemas import (
     AssignInput,
     BulkAcceptInput,
     DetectionBox,
+    MoveImagesInput,
     NameClusterInput,
     ReviewDecision,
     SplitInput,
@@ -49,6 +50,13 @@ def get_cluster_or_404(session: Session, cluster_id: int) -> Cluster:
     if cluster is None:
         raise HTTPException(status_code=404, detail=f"cluster {cluster_id} not found")
     return cluster
+
+
+def get_character_or_404(session: Session, tag_id: int) -> Tag:
+    tag = session.get(Tag, tag_id)
+    if tag is None or tag.category != TagCategory.character:
+        raise HTTPException(status_code=404, detail="character not found")
+    return tag
 
 
 def get_detection_or_404(session: Session, detection_id: int) -> Detection:
@@ -800,6 +808,125 @@ def character_detections(
         .all()
     )
     return [detection_out(d) for d in rows]
+
+
+@router.get("/api/characters/{tag_id}/images")
+def character_images(
+    session: Db,
+    tag_id: int,
+    limit: Annotated[int, Query(ge=1, le=500)] = 120,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    """Every picture tagged as this character (what search shows), newest first."""
+    get_character_or_404(session, tag_id)
+    linked = (
+        select(ImageTag.image_id, ImageTag.source)
+        .join(Image, Image.id == ImageTag.image_id)
+        .where(
+            ImageTag.tag_id == tag_id,
+            ImageTag.status == TagStatus.confirmed,
+            Image.trashed_at.is_(None),
+        )
+    )
+    total = session.execute(select(func.count()).select_from(linked.subquery())).scalar_one()
+    rows = session.execute(
+        linked.order_by(ImageTag.image_id.desc()).limit(limit).offset(offset)
+    ).all()
+    ids = [int(r.image_id) for r in rows]
+    images = {
+        i.id: i
+        for i in session.execute(
+            select(Image).where(Image.id.in_(ids)).options(selectinload(Image.paths))
+        ).scalars()
+    }
+    people: dict[int, int] = dict(
+        session.execute(
+            select(Detection.image_id, func.count())
+            .where(Detection.image_id.in_(ids), Detection.character_tag_id == tag_id)
+            .group_by(Detection.image_id)
+        ).all()
+    )
+    items = [
+        {
+            "image": image_out(images[image_id]),
+            "source": source.value if hasattr(source, "value") else str(source),
+            "people": int(people.get(image_id, 0)),
+        }
+        for image_id, source in ((int(r.image_id), r.source) for r in rows)
+        if image_id in images
+    ]
+    return {"total": int(total), "offset": offset, "items": items}
+
+
+@router.post("/api/characters/{tag_id}/images/move")
+def move_character_images(session: Db, tag_id: int, payload: MoveImagesInput):
+    """Take pictures off this character, and give them to another one if it is named.
+
+    The removal is remembered (like removing the tag by hand), so neither WD14 nor the
+    character matcher puts the picture back. The people found in it that carried this
+    character go to the new one as confirmed crops, or back to the pool when there is none.
+    """
+    source = get_character_or_404(session, tag_id)
+    target: Tag | None = None
+    if payload.tag is not None:
+        target = get_character_or_404(session, payload.tag)
+    elif payload.name and payload.name.strip():
+        target = character_tag(session, payload.name.strip())
+    if target is not None and target.id == source.id:
+        raise HTTPException(status_code=400, detail="that is already this character")
+    cluster: Cluster | None = None
+    touched: set[int] = set()
+    moved = 0
+    linked = set(
+        session.execute(
+            select(ImageTag.image_id).where(
+                ImageTag.image_id.in_(payload.image_ids),
+                ImageTag.tag_id == source.id,
+                ImageTag.status != TagStatus.rejected,
+            )
+        ).scalars()
+    ) | set(
+        session.execute(
+            select(Detection.image_id).where(
+                Detection.image_id.in_(payload.image_ids),
+                Detection.character_tag_id == source.id,
+            )
+        ).scalars()
+    )
+    for image_id in sorted(linked):
+        carried = (
+            session.execute(
+                select(Detection).where(
+                    Detection.image_id == image_id, Detection.character_tag_id == source.id
+                )
+            )
+            .scalars()
+            .all()
+        )
+        touched.update(d.cluster_id for d in carried if d.cluster_id is not None)
+        reject_tag(session, image_id, source.id)  # also sends its crops back to the pool
+        if target is not None:
+            set_manual_tag(session, image_id, target)
+            if carried and cluster is None:
+                cluster = named_cluster_for(session, target)
+            for detection in carried:
+                detection.character_tag_id = target.id
+                detection.status = DetectionStatus.confirmed
+                detection.source = TagSource.manual
+                detection.confidence = 1.0
+                detection.cluster_id = cluster.id
+            if cluster is not None and carried:
+                touched.add(cluster.id)
+        session.flush()
+        sync_character_tags(session, image_id)
+        moved += 1
+    for cluster_id in sorted(touched):
+        recompute_centroid(session, cluster_id, commit=False)
+    session.commit()
+    return {
+        "moved": moved,
+        "to": {"id": target.id, "name": target.name} if target is not None else None,
+    }
 
 
 @router.get("/api/characters/{tag_id}/spot-check")
