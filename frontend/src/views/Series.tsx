@@ -1,5 +1,5 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, del, ImageItem, patch, post, put, ratingAbove, SeriesDetail, SeriesListPage, thumbUrl } from "../api";
 import { DeleteDialog } from "../components/DeleteDialog";
 import { useNotice } from "../notice";
@@ -23,13 +23,171 @@ function toggled(set: Set<number>, id: number): Set<number> {
 
 const fileName = (image: ImageItem) => image.path?.split(/[\\/]/).pop() ?? `#${image.id}`;
 
-/** One series, read top to bottom; "Arrange pages" reorders (drag or ↑ ↓) and takes pictures out. */
+/** `set` with every id in `ids` added (`on`) or taken out. */
+function setAll(set: Set<number>, ids: number[], on: boolean): Set<number> {
+  const next = new Set(set);
+  for (const id of ids) {
+    if (on) next.add(id);
+    else next.delete(id);
+  }
+  return next;
+}
+
+type Drag = { from: number; at: number; on: boolean; base: Set<number>; x: number; y: number };
+
+/**
+ * Page thumbnails to tick, for taking out or deleting many at once. A click ticks one page;
+ * dragging the mouse across pages ticks the whole run (starting on a ticked page unticks it)
+ * and scrolls at the window's edges; Shift-click ticks or unticks everything between.
+ */
+function PagePicker({
+  images,
+  picked,
+  onPick,
+  blurred,
+}: {
+  images: ImageItem[];
+  picked: Set<number>;
+  onPick: (next: Set<number>) => void;
+  blurred: (image: ImageItem) => boolean;
+}) {
+  const ids = images.map((image) => image.id);
+  const anchor = useRef<number | null>(null); // index of the last page clicked, for Shift-click
+  const drag = useRef<Drag | null>(null);
+  const pressed = useRef<number | null>(null); // page a mouse press already ticked; its click is skipped
+  const latest = useRef({ ids, onPick });
+  latest.current = { ids, onPick };
+
+  useEffect(() => {
+    let frame = 0;
+    // the run from where the drag started to the page under the pointer, on top of what was ticked before
+    const paint = () => {
+      const d = drag.current;
+      if (!d) return;
+      // looks through the selection bar, which sits over the bottom edge where the page scrolls
+      const card = document
+        .elementsFromPoint(d.x, d.y)
+        .map((element) => element.closest<HTMLElement>("[data-page-index]"))
+        .find(Boolean);
+      if (!card) return;
+      const to = Number(card.dataset.pageIndex);
+      if (to === d.at) return;
+      d.at = to;
+      const run = latest.current.ids.slice(Math.min(d.from, to), Math.max(d.from, to) + 1);
+      latest.current.onPick(setAll(d.base, run, d.on));
+    };
+    const scroll = () => {
+      frame = 0;
+      const d = drag.current;
+      if (!d) return;
+      const edge = 90;
+      const by = d.y > window.innerHeight - edge ? d.y - (window.innerHeight - edge) : d.y < edge ? d.y - edge : 0;
+      if (by) {
+        window.scrollBy(0, Math.round(by / 3));
+        paint();
+      }
+      frame = requestAnimationFrame(scroll);
+    };
+    const end = () => {
+      drag.current = null;
+      cancelAnimationFrame(frame);
+      frame = 0;
+    };
+    const move = (event: PointerEvent) => {
+      const d = drag.current;
+      if (!d) return;
+      if (event.buttons === 0) return end(); // released outside the window
+      d.x = event.clientX;
+      d.y = event.clientY;
+      paint();
+      if (!frame) frame = requestAnimationFrame(scroll);
+    };
+    const key = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest("input, textarea, select, [contenteditable]") || document.querySelector('[role="dialog"]')) return;
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
+        event.preventDefault();
+        latest.current.onPick(new Set(latest.current.ids));
+      } else if (event.key === "Escape") {
+        latest.current.onPick(new Set());
+      }
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+    window.addEventListener("keydown", key);
+    return () => {
+      end();
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+      window.removeEventListener("keydown", key);
+    };
+  }, []);
+
+  return (
+    <div className="simple-grid series-arrange series-picker">
+      {images.map((image, index) => {
+        const on = picked.has(image.id);
+        return (
+          <button
+            key={image.id}
+            type="button"
+            role="checkbox"
+            aria-checked={on}
+            aria-label={`Page ${index + 1}`}
+            title={image.path ?? `Image ${image.id}`}
+            className={`art-card series-pick${on ? " selected" : ""}`}
+            data-testid="series-pick"
+            data-page-index={index}
+            onPointerDown={(event) => {
+              pressed.current = null;
+              // touch keeps scrolling the page; a tap still ticks through onClick
+              if (event.pointerType !== "mouse" || event.button !== 0 || event.shiftKey || event.ctrlKey || event.metaKey) return;
+              event.preventDefault(); // no text selection or image drag while painting
+              drag.current = { from: index, at: index, on: !on, base: picked, x: event.clientX, y: event.clientY };
+              onPick(setAll(picked, [image.id], !on));
+              anchor.current = index;
+              pressed.current = image.id;
+            }}
+            onClick={(event) => {
+              if (event.detail > 0 && pressed.current === image.id) {
+                pressed.current = null;
+                return;
+              }
+              if (event.shiftKey && anchor.current !== null) {
+                const run = ids.slice(Math.min(anchor.current, index), Math.max(anchor.current, index) + 1);
+                onPick(setAll(picked, run, !on));
+              } else {
+                onPick(toggled(picked, image.id));
+              }
+              anchor.current = index;
+            }}
+          >
+            <img loading="lazy" src={thumbUrl(image.id)} alt="" draggable={false} className={blurred(image) ? "blurred" : ""} />
+            <span className="series-card-number">{index + 1}</span>
+            <span className={`check${on ? " on" : ""}`} aria-hidden="true">
+              {on ? "✓" : ""}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/**
+ * One series, read top to bottom. "Select pages" shows thumbnails to tick many at once;
+ * "Arrange pages" reorders (drag or ↑ ↓) and takes pictures out.
+ */
 export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, ids: number[]) => void }) {
   const qc = useQueryClient();
   const notice = useNotice();
   const safe = useSafeMode();
   const key = ["series", id];
-  const [arranging, setArranging] = useState(false);
+  const [mode, setMode] = useState<"read" | "select" | "arrange">("read");
+  const arranging = mode === "arrange";
+  const selecting = mode === "select";
   const [title, setTitle] = useState<string | null>(null); // non-null while renaming
   const [revealed, setRevealed] = useState<Set<number>>(new Set());
   const [dragging, setDragging] = useState<number | null>(null);
@@ -145,7 +303,10 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
               Rename
             </button>
           )}
-          <button className={`secondary${arranging ? " on" : ""}`} aria-pressed={arranging} onClick={() => setArranging(!arranging)}>
+          <button className={`secondary${selecting ? " on" : ""}`} aria-pressed={selecting} onClick={() => setMode(selecting ? "read" : "select")}>
+            {selecting ? "Done selecting" : "Select pages"}
+          </button>
+          <button className={`secondary${arranging ? " on" : ""}`} aria-pressed={arranging} onClick={() => setMode(arranging ? "read" : "arrange")}>
             {arranging ? "Done arranging" : "Arrange pages"}
           </button>
           <button
@@ -159,7 +320,16 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
       </div>
       {d.size < 2 && <p className="muted">Fewer than two pictures are left, so this series no longer shows on its pictures.</p>}
 
-      {!arranging && (
+      {selecting && (
+        <>
+          <p className="muted series-hint">
+            Click pages to tick them, or drag across a run of pages. Shift-click ticks everything in between. Ctrl+A ticks all, Esc clears.
+          </p>
+          <PagePicker images={d.images} picked={picked} onPick={setPicked} blurred={(image) => safe.enabled && ratingAbove(image.rating, safe.ceiling)} />
+        </>
+      )}
+
+      {mode === "read" && (
         <div className="series-pages">
           {d.images.map((image, index) => {
             const hidden = covered(image);
@@ -211,25 +381,30 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
         </div>
       )}
 
-      {!arranging && picked.size > 0 && (
+      {!arranging && (picked.size > 0 || selecting) && (
         <div className="bulk-bar" role="toolbar" aria-label="Page actions">
           <b>{picked.size} selected</b>
           <button className="link" onClick={() => setPicked(new Set(ids))}>
             Select all {ids.length}
           </button>
-          <button className="link" onClick={() => setPicked(new Set())}>
+          {selecting && (
+            <button className="link" onClick={() => setPicked(new Set(ids.filter((i) => !picked.has(i))))}>
+              Invert
+            </button>
+          )}
+          <button className="link" disabled={!picked.size} onClick={() => setPicked(new Set())}>
             Clear
           </button>
           <span className="sep" />
           <button
             className="secondary"
-            disabled={takeOut.isPending}
+            disabled={takeOut.isPending || !picked.size}
             onClick={() => takeOut.mutate([...picked], { onSuccess: () => setPicked(new Set()) })}
             title="Take them out of this series; they stay in your library"
           >
             Take out {picked.size}
           </button>
-          <button className="secondary danger" onClick={() => setDeleting([...picked])} title="Delete the files from the NAS">
+          <button className="secondary danger" disabled={!picked.size} onClick={() => setDeleting(ids.filter((i) => picked.has(i)))} title="Delete the files from the NAS">
             🗑 Delete {picked.size}…
           </button>
         </div>
@@ -312,7 +487,7 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
       )}
 
       {d.removed.length > 0 && (
-        <details className={`series-removed${arranging ? " wide" : ""}`}>
+        <details className={`series-removed${mode !== "read" ? " wide" : ""}`}>
           <summary>Taken out ({d.removed.length}): the board won&apos;t add these back</summary>
           <div className="series-removed-row">
             {d.removed.map((image) => (

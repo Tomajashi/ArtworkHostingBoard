@@ -126,3 +126,94 @@ test("on a series page, tick pages to take them out or delete them; select all",
   await expect(page.getByRole("status")).toContainText("to the NAS trash");
   expect(posts(state, "/api/images/delete")).toEqual([{ image_ids: [1], permanent: false, confirm: false }]);
 });
+
+test("Select pages: thumbnails to tick by click, drag, Shift-click, Ctrl+A and Esc", async ({ page }) => {
+  const state = await mockApi(page);
+  await shelf(page, state);
+  await page.goto("/#/series/5");
+  await page.getByRole("button", { name: "Select pages" }).click();
+  const thumbs = page.getByTestId("series-pick");
+  await expect(thumbs).toHaveCount(3);
+  await expect(page.getByTestId("series-page")).toHaveCount(0); // the big reading view is put away
+  const bar = page.getByRole("toolbar", { name: "Page actions" });
+  await expect(bar).toContainText("0 selected");
+  await expect(bar.getByRole("button", { name: /🗑 Delete/ })).toBeDisabled();
+
+  const centre = async (n: number) => {
+    const box = (await thumbs.nth(n).boundingBox())!;
+    return [box.x + box.width / 2, box.y + box.height / 2] as const;
+  };
+  const tick = (n: number) => page.getByRole("checkbox", { name: `Page ${n}`, exact: true });
+
+  // drag from page 1 over page 3 and back to page 2: the run follows the pointer
+  await page.mouse.move(...(await centre(0)));
+  await page.mouse.down();
+  await page.mouse.move(...(await centre(2)), { steps: 6 });
+  await expect(bar).toContainText("3 selected");
+  await page.mouse.move(...(await centre(1)), { steps: 4 });
+  await page.mouse.up();
+  await expect(bar).toContainText("2 selected");
+  await expect(tick(1)).toHaveAttribute("aria-checked", "true");
+  await expect(tick(2)).toHaveAttribute("aria-checked", "true");
+  await expect(tick(3)).toHaveAttribute("aria-checked", "false");
+
+  // a drag that starts on a ticked page unticks
+  await page.mouse.move(...(await centre(1)));
+  await page.mouse.down();
+  await page.mouse.move(...(await centre(0)), { steps: 4 });
+  await page.mouse.up();
+  await expect(bar).toContainText("0 selected");
+
+  // plain clicks tick one page each; Shift-click fills in between
+  await tick(1).click();
+  await expect(bar).toContainText("1 selected");
+  await tick(3).click({ modifiers: ["Shift"] });
+  await expect(bar).toContainText("3 selected");
+  await tick(2).click();
+  await expect(bar).toContainText("2 selected");
+  await bar.getByRole("button", { name: "Invert" }).click();
+  await expect(bar).toContainText("1 selected");
+  await expect(tick(2)).toHaveAttribute("aria-checked", "true");
+
+  await page.keyboard.press("Escape");
+  await expect(bar).toContainText("0 selected");
+  await page.keyboard.press("ControlOrMeta+a");
+  await expect(bar).toContainText("3 selected");
+
+  await bar.getByRole("button", { name: "🗑 Delete 3…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Delete artwork" });
+  await dialog.getByRole("button", { name: "Move 3 to trash" }).click();
+  await expect(page.getByRole("status")).toContainText("Moved 3 artwork(s) to the NAS trash");
+  expect(posts(state, "/api/images/delete")).toEqual([{ image_ids: [3, 1, 2], permanent: false, confirm: false }]); // reading order
+  await expect(bar).toContainText("0 selected");
+
+  // done selecting: back to reading
+  await page.getByRole("button", { name: "Done selecting" }).click();
+  await expect(page.getByTestId("series-page")).toHaveCount(3);
+  await expect(bar).toBeHidden();
+});
+
+test("dragging to the bottom edge scrolls a long series and keeps ticking", async ({ page }) => {
+  await mockApi(page);
+  const pages = Array.from({ length: 90 }, (_, i) => 500 + i);
+  await page.route(/\/api\/series\/6$/, (route) =>
+    route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({ id: 6, title: "Long one", kind: "auto", custom_order: false, size: pages.length, images: pages.map(item), removed: [] }),
+    }),
+  );
+  await page.goto("/#/series/6");
+  await page.getByRole("button", { name: "Select pages" }).click();
+  const first = (await page.getByRole("checkbox", { name: "Page 1", exact: true }).boundingBox())!;
+  const height = page.viewportSize()!.height;
+  await page.mouse.move(first.x + first.width / 2, first.y + first.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(first.x + first.width / 2, height - 20, { steps: 8 }); // over the selection bar, in the edge zone
+  await expect.poll(() => page.evaluate(() => window.scrollY), { timeout: 5000 }).toBeGreaterThan(600);
+  await page.mouse.move(first.x + first.width / 2 + 1, height - 20);
+  await page.mouse.up();
+  const bar = page.getByRole("toolbar", { name: "Page actions" });
+  const ticked = Number((await bar.locator("b").innerText()).split(" ")[0]);
+  expect(ticked).toBeGreaterThan(24); // one screen shows about 18 thumbnails; the rest were ticked while scrolling
+  await expect(page.getByRole("checkbox", { name: "Page 1", exact: true })).toHaveAttribute("aria-checked", "true");
+});
