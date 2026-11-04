@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { MouseEvent as ReactMouseEvent, useEffect, useRef, useState } from "react";
+import { MouseEvent as ReactMouseEvent, RefObject, useEffect, useRef, useState } from "react";
 import {
   api,
   copyText,
@@ -16,7 +16,7 @@ import {
   thumbUrl,
 } from "../api";
 import { useNotice } from "../notice";
-import { href, searchFor } from "../router";
+import { href } from "../router";
 import { useSafeMode } from "../safe";
 import { DeleteDialog } from "./DeleteDialog";
 import { SourcesPanel } from "./SauceNao";
@@ -55,6 +55,13 @@ export function DetailModal({
   const frame = useRef<HTMLDivElement>(null);
   const player = useRef<HTMLVideoElement>(null);
   const start = useRef<{ x: number; y: number } | null>(null);
+  const wrap = useRef<HTMLDivElement>(null);
+  const leaveTo = useBackCloses(onClose);
+  /** In-viewer links to other pages: close, and let Back return to the page under the viewer. */
+  const followOut = (event: ReactMouseEvent<HTMLAnchorElement>) => {
+    event.preventDefault();
+    leaveTo(event.currentTarget.hash);
+  };
 
   const detail = useQuery({
     queryKey: ["image", id, exif],
@@ -126,6 +133,18 @@ export function DetailModal({
   const artists = data?.tags.artist ?? [];
   const activeDetection = data?.detections.find((d) => d.id === activeBox) ?? null;
   const isVideo = data?.media_kind === "video";
+  const zoomed = useTouchViewer({
+    wrap,
+    frame,
+    enabled: Boolean(data) && !isVideo && !drawMode,
+    resetKey: id,
+    onSwipe: (step) => {
+      const next = index >= 0 ? ids[index + step] : undefined;
+      if (next === undefined) return false;
+      onNavigate(next);
+      return true;
+    },
+  });
   const seek = (ms: number | null | undefined) => {
     const v = player.current;
     if (!v) return;
@@ -148,7 +167,7 @@ export function DetailModal({
         {detail.isError && <p className="error">{detail.error.message}</p>}
         {data && (
           <>
-            <div className={`detail-image-wrap${isVideo ? " video" : ""}`}>
+            <div className={`detail-image-wrap${isVideo ? " video" : " touch-viewer"}${zoomed ? " zoomed" : ""}`} ref={wrap}>
               {index > 0 && (
                 <button className="nav-arrow left" onClick={() => onNavigate(ids[index - 1])} aria-label="Previous">
                   ‹
@@ -291,7 +310,7 @@ export function DetailModal({
                   <a
                     className="secondary series-link"
                     href={href("series", String(data.series.id))}
-                    onClick={onClose}
+                    onClick={followOut}
                     title="See every page of this series, in order"
                   >
                     Series · {data.series.position}/{data.series.size} ›
@@ -321,7 +340,7 @@ export function DetailModal({
                 <p className="more-by">
                   More by{" "}
                   {artists.map((a) => (
-                    <a key={a.id} href="#" onClick={(e) => { e.preventDefault(); onClose(); searchFor(`artist:${a.name}`); }}>
+                    <a key={a.id} href={href("library", "", { q: `artist:${a.name}` })} onClick={followOut}>
                       {pretty(a.name)}
                     </a>
                   ))}
@@ -360,12 +379,10 @@ export function DetailModal({
                       {data.tags[category].map((tag) => (
                         <span className={`chip cat-${category}`} key={`${category}-${tag.id}`}>
                           <a
-                            href="#"
-                            onClick={(e) => {
-                              e.preventDefault();
-                              onClose();
-                              searchFor(["character", "artist", "series"].includes(category) ? `${category}:${tag.name}` : tag.name);
-                            }}
+                            href={href("library", "", {
+                              q: ["character", "artist", "series"].includes(category) ? `${category}:${tag.name}` : tag.name,
+                            })}
+                            onClick={followOut}
                             title={tag.source ? `from ${tag.source}` : undefined}
                           >
                             {pretty(tag.name)}
@@ -435,6 +452,263 @@ export function DetailModal({
       {deleting && <DeleteDialog ids={[id]} onCancel={() => setDeleting(false)} onDone={() => onDeleted(id)} />}
     </div>
   );
+}
+
+const VIEWER_STATE = "artworkViewer";
+
+/**
+ * Back (Android's back gesture, the browser button) closes the viewer instead of leaving the page.
+ * Opening pushes one history entry with the same URL, so the hash router sees no change; Back pops it and
+ * closes. Closing any other way (✕, Esc, a click beside it) pops that entry again. Next/previous keep the
+ * same entry. Returns `leaveTo(hash)`: close and go to another page, replacing the viewer's entry.
+ */
+function useBackCloses(onClose: () => void) {
+  const close = useRef(onClose);
+  close.current = onClose;
+  const [token] = useState(() => `${Date.now()}.${Math.random()}`);
+  const mounted = useRef(0);
+  const onEntry = () => {
+    const current: unknown = window.history.state;
+    return typeof current === "object" && current !== null && (current as Record<string, unknown>)[VIEWER_STATE] === token;
+  };
+
+  useEffect(() => {
+    mounted.current += 1;
+    if (!onEntry()) {
+      const current: unknown = window.history.state;
+      const base = typeof current === "object" && current !== null ? current : {};
+      window.history.pushState({ ...base, [VIEWER_STATE]: token }, "", window.location.href);
+    }
+    const onPop = () => {
+      if (!onEntry()) close.current();
+    };
+    window.addEventListener("popstate", onPop);
+    return () => {
+      window.removeEventListener("popstate", onPop);
+      mounted.current -= 1;
+      // A tick later, because React's StrictMode unmounts and remounts at once in development.
+      window.setTimeout(() => {
+        if (mounted.current === 0 && onEntry()) window.history.back();
+      }, 0);
+    };
+  }, []); // once per opening: moving to another picture keeps the entry
+
+  return (hash: string) => {
+    const replace = onEntry();
+    close.current();
+    if (replace) window.location.replace(hash);
+    else window.location.hash = hash;
+  };
+}
+
+const MAX_ZOOM = 5;
+const DOUBLE_TAP_ZOOM = 2.5;
+
+type Gesture =
+  | { kind: "pending" | "pan" | "swipe" | "scroll"; startX: number; startY: number; x: number; y: number; time: number }
+  | { kind: "pinch"; distance: number; scale: number; px: number; py: number };
+
+/**
+ * Touch gestures on the picture: swipe left or right for the next or previous one, pinch or double-tap
+ * to zoom, drag to pan while zoomed. Vertical swipes stay native scrolling (touch-action: pan-y in
+ * pwa.css). The transform is written straight to the frame, so a gesture doesn't re-render the viewer
+ * on every touchmove. Returns whether the picture is zoomed in.
+ */
+function useTouchViewer({
+  wrap,
+  frame,
+  enabled,
+  resetKey,
+  onSwipe,
+}: {
+  wrap: RefObject<HTMLElement>;
+  frame: RefObject<HTMLElement>;
+  enabled: boolean;
+  resetKey: unknown;
+  /** 1 = next, -1 = previous; false when there is none. */
+  onSwipe: (step: 1 | -1) => boolean;
+}) {
+  const [zoomed, setZoomed] = useState(false);
+  const swipe = useRef(onSwipe);
+  swipe.current = onSwipe;
+
+  useEffect(() => {
+    const area = wrap.current;
+    const el = frame.current;
+    if (!enabled || !area || !el) return;
+    // translate(x, y) scale(scale), transform-origin at the frame's top left
+    let scale = 1;
+    let x = 0;
+    let y = 0;
+    let gesture: Gesture | null = null;
+    let lastTap = { time: 0, x: 0, y: 0 };
+
+    const apply = (animate: boolean) => {
+      el.style.transition = animate ? "transform 0.2s ease-out" : "none";
+      el.style.transform = scale === 1 && x === 0 && y === 0 ? "" : `translate(${x}px, ${y}px) scale(${scale})`;
+      setZoomed(scale > 1);
+    };
+    /** Where the untransformed frame's top left corner is on screen. */
+    const origin = () => {
+      const box = area.getBoundingClientRect();
+      return { left: box.left + area.clientLeft + el.offsetLeft, top: box.top + area.clientTop + el.offsetTop };
+    };
+    /** Keep the zoomed picture covering its own box. */
+    const clamp = () => {
+      x = Math.min(0, Math.max(el.offsetWidth * (1 - scale), x));
+      y = Math.min(0, Math.max(el.offsetHeight * (1 - scale), y));
+    };
+    const zoomTo = (next: number, clientX: number, clientY: number) => {
+      const o = origin();
+      const px = (clientX - o.left - x) / scale;
+      const py = (clientY - o.top - y) / scale;
+      scale = next;
+      x = clientX - o.left - scale * px;
+      y = clientY - o.top - scale * py;
+    };
+    const reset = () => {
+      scale = 1;
+      x = 0;
+      y = 0;
+    };
+    const settleZoom = () => {
+      if (scale < 1.1) reset();
+      else {
+        scale = Math.min(scale, MAX_ZOOM);
+        clamp();
+      }
+      apply(true);
+    };
+    const prevent = (event: TouchEvent) => {
+      if (event.cancelable) event.preventDefault();
+    };
+    const single = (touch: Touch, time: number, kind: "pending" | "pan" = "pending"): Gesture => ({
+      kind,
+      startX: touch.clientX,
+      startY: touch.clientY,
+      x,
+      y,
+      time,
+    });
+
+    const onStart = (event: TouchEvent) => {
+      if ((event.target as Element).closest(".popover, .image-toolbar, input, select, textarea")) {
+        gesture = null;
+        return;
+      }
+      el.style.transition = "none";
+      if (event.touches.length >= 2) {
+        const [a, b] = [event.touches[0], event.touches[1]];
+        const midX = (a.clientX + b.clientX) / 2;
+        const midY = (a.clientY + b.clientY) / 2;
+        if (gesture?.kind === "swipe") x = 0;
+        const o = origin();
+        gesture = {
+          kind: "pinch",
+          distance: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1,
+          scale,
+          px: (midX - o.left - x) / scale,
+          py: (midY - o.top - y) / scale,
+        };
+      } else if (event.touches.length === 1) {
+        gesture = single(event.touches[0], event.timeStamp);
+      }
+    };
+
+    const onMove = (event: TouchEvent) => {
+      if (!gesture) return;
+      if (gesture.kind === "pinch") {
+        if (event.touches.length < 2) return;
+        const [a, b] = [event.touches[0], event.touches[1]];
+        const o = origin();
+        scale = Math.min(MAX_ZOOM * 1.2, Math.max(0.8, (gesture.scale * Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)) / gesture.distance));
+        x = (a.clientX + b.clientX) / 2 - o.left - scale * gesture.px;
+        y = (a.clientY + b.clientY) / 2 - o.top - scale * gesture.py;
+        apply(false);
+        prevent(event);
+        return;
+      }
+      const touch = event.touches[0];
+      const dx = touch.clientX - gesture.startX;
+      const dy = touch.clientY - gesture.startY;
+      if (gesture.kind === "pending") {
+        if (Math.hypot(dx, dy) < 10) return; // still a tap
+        gesture.kind = scale > 1 ? "pan" : Math.abs(dx) > Math.abs(dy) ? "swipe" : "scroll";
+      }
+      if (gesture.kind === "pan") {
+        x = gesture.x + dx;
+        y = gesture.y + dy;
+        clamp();
+        apply(false);
+        prevent(event);
+      } else if (gesture.kind === "swipe") {
+        x = dx; // the picture follows the finger
+        apply(false);
+        prevent(event);
+      }
+    };
+
+    const onEnd = (event: TouchEvent) => {
+      if (!gesture) return;
+      if (gesture.kind === "pinch") {
+        if (event.touches.length === 1) gesture = single(event.touches[0], event.timeStamp, "pan");
+        else if (event.touches.length === 0) {
+          gesture = null;
+          settleZoom();
+        }
+        return;
+      }
+      if (event.touches.length > 0) return;
+      const touch = event.changedTouches[0];
+      const dx = touch.clientX - gesture.startX;
+      const dy = touch.clientY - gesture.startY;
+      if (gesture.kind === "swipe") {
+        x = 0;
+        const far = Math.abs(dx) > Math.max(48, area.clientWidth * 0.12) && Math.abs(dx) > Math.abs(dy) * 1.2;
+        apply(!(far && swipe.current(dx < 0 ? 1 : -1))); // a new picture appears in place; otherwise spring back
+      } else if (gesture.kind === "pan") {
+        settleZoom(); // after a pinch the last finger may lift below 1x
+      } else if (gesture.kind === "pending" && event.timeStamp - gesture.time < 300 && !(event.target as Element).closest("button, a")) {
+        const again = event.timeStamp - lastTap.time < 350 && Math.hypot(touch.clientX - lastTap.x, touch.clientY - lastTap.y) < 40;
+        if (again) {
+          prevent(event);
+          if (scale > 1) reset();
+          else {
+            zoomTo(DOUBLE_TAP_ZOOM, touch.clientX, touch.clientY);
+            clamp();
+          }
+          apply(true);
+          lastTap = { time: 0, x: 0, y: 0 };
+        } else lastTap = { time: event.timeStamp, x: touch.clientX, y: touch.clientY };
+      }
+      gesture = null;
+    };
+
+    const onCancel = () => {
+      if (gesture?.kind === "pinch") settleZoom();
+      else if (gesture?.kind === "swipe") {
+        x = 0;
+        apply(true);
+      }
+      gesture = null;
+    };
+
+    area.addEventListener("touchstart", onStart, { passive: true });
+    area.addEventListener("touchmove", onMove, { passive: false });
+    area.addEventListener("touchend", onEnd, { passive: false });
+    area.addEventListener("touchcancel", onCancel);
+    return () => {
+      area.removeEventListener("touchstart", onStart);
+      area.removeEventListener("touchmove", onMove);
+      area.removeEventListener("touchend", onEnd);
+      area.removeEventListener("touchcancel", onCancel);
+      el.style.transform = "";
+      el.style.transition = "";
+      setZoomed(false);
+    };
+  }, [enabled, resetKey, wrap, frame]);
+
+  return zoomed;
 }
 
 /** People found in a video's sampled frames, in order; a click jumps the player there. */
