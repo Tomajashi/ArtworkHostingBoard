@@ -15,6 +15,8 @@ type DeleteResult = {
   errors: string[];
 };
 
+const DELETE_BATCH = 5000;
+
 /** Confirm deleting artwork from the NAS: move it to the share's trash folder, or erase it for good. */
 export function DeleteDialog({ ids, onDone, onCancel }: { ids: number[]; onDone: () => void; onCancel: () => void }) {
   const qc = useQueryClient();
@@ -25,9 +27,22 @@ export function DeleteDialog({ ids, onDone, onCancel }: { ids: number[]; onDone:
   const what = count === 1 ? "this artwork" : `${count} artworks`;
 
   const remove = useMutation({
-    mutationFn: () => post<DeleteResult>("/api/images/delete", { image_ids: ids, permanent, confirm: permanent }),
+    mutationFn: async () => {
+      // the API takes up to DELETE_BATCH pictures per request (a whole series selection can be more)
+      const total: DeleteResult = { requested: 0, trashed_files: 0, trashed_images: 0, deleted_files: 0, removed_images: 0, errors: [] };
+      for (let start = 0; start < ids.length; start += DELETE_BATCH) {
+        const r = await post<DeleteResult>("/api/images/delete", { image_ids: ids.slice(start, start + DELETE_BATCH), permanent, confirm: permanent });
+        total.requested += r.requested;
+        total.trashed_files += r.trashed_files;
+        total.trashed_images += r.trashed_images;
+        total.deleted_files += r.deleted_files;
+        total.removed_images += r.removed_images;
+        total.errors.push(...r.errors);
+      }
+      return total;
+    },
     onSuccess: (r) => {
-      for (const key of ["search", "image", "duplicates", "trash", "stats", "clusters", "inbox", "characters", "collections", "series"])
+      for (const key of ["search", "image", "duplicates", "trash", "stats", "clusters", "inbox", "characters", "collections", "series", "series-list"])
         void qc.invalidateQueries({ queryKey: [key] });
       const summary = permanent
         ? `Deleted ${r.removed_images} artwork(s) from the NAS permanently (${r.deleted_files} file(s)).`

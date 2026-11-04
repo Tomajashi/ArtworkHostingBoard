@@ -16,6 +16,7 @@ from ..pipeline import series as series_layer
 from .routes_library import image_out
 from .schemas import (
     JobOut,
+    SeriesBulkInput,
     SeriesCreateInput,
     SeriesImagesInput,
     SeriesListOut,
@@ -102,6 +103,30 @@ def browse_series(
             for series, size, cover in rows
         ],
     )
+
+
+@router.get("/api/series/ids")
+def all_series_ids(
+    session: Db, q: Annotated[str, Query(description="part of the title")] = ""
+) -> dict[str, list[int]]:
+    """Ids of every series the list shows for ``q`` (select all, beyond the loaded pages)."""
+    return {"ids": series_layer.series_ids(session, q=q)}
+
+
+@router.post("/api/series/bulk/images")
+def bulk_series_images(session: Db, payload: SeriesBulkInput) -> dict[str, list[int]]:
+    """The pictures of the selected series, e.g. to delete them all."""
+    return {"image_ids": series_layer.member_ids(session, payload.series_ids)}
+
+
+@router.post("/api/series/bulk/dissolve")
+def bulk_dissolve(session: Db, payload: SeriesBulkInput) -> dict[str, int]:
+    """Remove the selected series; their pictures stay. Detected ones are not proposed again."""
+    rows = session.execute(select(Series).where(Series.id.in_(payload.series_ids))).scalars().all()
+    for series in rows:
+        series_layer.dissolve(session, series)
+    session.commit()
+    return {"removed": len(rows)}
 
 
 @router.get("/api/series/{series_id}", response_model=SeriesOut)

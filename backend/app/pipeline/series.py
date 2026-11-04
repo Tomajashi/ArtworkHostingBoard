@@ -636,17 +636,44 @@ def pages_of(session: Session, image_ids: Sequence[int]) -> dict[int, dict[str, 
     }
 
 
+def _sized(min_pages: int = 2):
+    """series id -> number of visible pages, for series with at least ``min_pages``."""
+    ranked = _ranked_members().subquery()
+    return (
+        select(ranked.c.series_id, func.max(ranked.c.size).label("size"))
+        .group_by(ranked.c.series_id)
+        .having(func.max(ranked.c.size) >= min_pages)
+        .subquery()
+    )
+
+
+def series_ids(session: Session, *, q: str = "") -> list[int]:
+    """Every series the list shows for ``q`` (the Series tab's "select all")."""
+    sizes = _sized()
+    stmt = select(Series.id).join(sizes, sizes.c.series_id == Series.id)
+    if q.strip():
+        stmt = stmt.where(func.lower(Series.title).like(f"%{q.strip().lower()}%"))
+    return [int(i) for i in session.execute(stmt.order_by(Series.id)).scalars()]
+
+
+def member_ids(session: Session, series_ids: Sequence[int]) -> list[int]:
+    """The visible pictures of these series, series by series in reading order."""
+    ids = list(dict.fromkeys(int(i) for i in series_ids))
+    if not ids:
+        return []
+    ranked = _ranked_members().where(SeriesImage.series_id.in_(ids)).subquery()
+    rows = session.execute(
+        select(ranked.c.image_id).order_by(ranked.c.series_id, ranked.c.position)
+    ).scalars()
+    return list(dict.fromkeys(int(i) for i in rows))
+
+
 def list_series(
     session: Session, *, q: str = "", sort: str = "pages", limit: int = 60, offset: int = 0
 ) -> tuple[int, list[tuple[Series, int, Image | None]]]:
     """Series with at least two visible pages: (total, [(series, size, cover picture)])."""
-    ranked = _ranked_members().subquery()
-    sizes = (
-        select(ranked.c.series_id, func.max(ranked.c.size).label("size"))
-        .group_by(ranked.c.series_id)
-        .having(func.max(ranked.c.size) >= 2)
-        .subquery()
-    )
+    ranked = _ranked_members().subquery()  # also used for the covers below
+    sizes = _sized()
     stmt = select(Series, sizes.c.size).join(sizes, sizes.c.series_id == Series.id)
     if q.strip():
         stmt = stmt.where(func.lower(Series.title).like(f"%{q.strip().lower()}%"))

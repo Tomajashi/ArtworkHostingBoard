@@ -1,6 +1,7 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api, del, ImageItem, patch, post, put, ratingAbove, SeriesDetail, SeriesListPage, thumbUrl } from "../api";
+import { DeleteDialog } from "../components/DeleteDialog";
 import { useNotice } from "../notice";
 import { href, navigate } from "../router";
 import { useSafeMode } from "../safe";
@@ -10,6 +11,14 @@ export function moveTo(ids: number[], id: number, to: number): number[] {
   const rest = ids.filter((x) => x !== id);
   rest.splice(Math.max(0, Math.min(to, rest.length)), 0, id);
   return rest;
+}
+
+/** `set` with `id` added, or taken out when it was in. */
+function toggled(set: Set<number>, id: number): Set<number> {
+  const next = new Set(set);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  return next;
 }
 
 const fileName = (image: ImageItem) => image.path?.split(/[\\/]/).pop() ?? `#${image.id}`;
@@ -25,6 +34,8 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
   const [revealed, setRevealed] = useState<Set<number>>(new Set());
   const [dragging, setDragging] = useState<number | null>(null);
   const [over, setOver] = useState<number | null>(null);
+  const [picked, setPicked] = useState<Set<number>>(new Set()); // ticked pages
+  const [deleting, setDeleting] = useState<number[] | null>(null);
   const series = useQuery({ queryKey: key, queryFn: () => api<SeriesDetail>(`/api/series/${id}`) });
 
   const show = (data: SeriesDetail) => {
@@ -159,7 +170,7 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
                 </p>
               );
             return (
-              <figure className="series-page" key={image.id} data-testid="series-page">
+              <figure className={`series-page${picked.has(image.id) ? " picked" : ""}`} key={image.id} data-testid="series-page">
                 <button
                   className="series-page-open"
                   aria-label={hidden ? `Reveal page ${index + 1}` : `Open page ${index + 1}`}
@@ -175,6 +186,15 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
                   {hidden && <span className="blur-cover big">{image.rating} · click to reveal</span>}
                 </button>
                 <figcaption>
+                  <button
+                    className={`check inline${picked.has(image.id) ? " on" : ""}`}
+                    role="checkbox"
+                    aria-checked={picked.has(image.id)}
+                    aria-label={`Select page ${index + 1}`}
+                    onClick={() => setPicked(toggled(picked, image.id))}
+                  >
+                    {picked.has(image.id) ? "✓" : ""}
+                  </button>
                   <b>
                     {index + 1} / {d.size}
                   </b>
@@ -189,6 +209,41 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
             );
           })}
         </div>
+      )}
+
+      {!arranging && picked.size > 0 && (
+        <div className="bulk-bar" role="toolbar" aria-label="Page actions">
+          <b>{picked.size} selected</b>
+          <button className="link" onClick={() => setPicked(new Set(ids))}>
+            Select all {ids.length}
+          </button>
+          <button className="link" onClick={() => setPicked(new Set())}>
+            Clear
+          </button>
+          <span className="sep" />
+          <button
+            className="secondary"
+            disabled={takeOut.isPending}
+            onClick={() => takeOut.mutate([...picked], { onSuccess: () => setPicked(new Set()) })}
+            title="Take them out of this series; they stay in your library"
+          >
+            Take out {picked.size}
+          </button>
+          <button className="secondary danger" onClick={() => setDeleting([...picked])} title="Delete the files from the NAS">
+            🗑 Delete {picked.size}…
+          </button>
+        </div>
+      )}
+      {deleting && (
+        <DeleteDialog
+          ids={deleting}
+          onCancel={() => setDeleting(null)}
+          onDone={() => {
+            setDeleting(null);
+            setPicked(new Set());
+            void qc.invalidateQueries({ queryKey: key });
+          }}
+        />
       )}
 
       {arranging && (
@@ -281,9 +336,35 @@ const LIST_PAGE = 60;
 
 /** Every series (comic pages, multi-page posts), biggest first; each card opens it. */
 export function SeriesList() {
+  const qc = useQueryClient();
+  const notice = useNotice();
   const safe = useSafeMode();
   const [q, setQ] = useState("");
   const [sort, setSort] = useState("pages");
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [deleting, setDeleting] = useState<number[] | null>(null);
+  const refresh = () => {
+    setSelected(new Set());
+    for (const k of ["series-list", "series", "image", "search"]) void qc.invalidateQueries({ queryKey: [k] });
+  };
+  const selectAll = useMutation({
+    mutationFn: () => api<{ ids: number[] }>(`/api/series/ids?q=${encodeURIComponent(q)}`),
+    onSuccess: (r) => setSelected(new Set(r.ids)),
+    onError: (e) => notice(e.message),
+  });
+  const dissolve = useMutation({
+    mutationFn: (ids: number[]) => post<{ removed: number }>("/api/series/bulk/dissolve", { series_ids: ids }),
+    onSuccess: (r) => {
+      notice(`Removed ${r.removed} series. Their pictures stay in your library; the board won't link them again.`);
+      refresh();
+    },
+    onError: (e) => notice(e.message),
+  });
+  const gather = useMutation({
+    mutationFn: (ids: number[]) => post<{ image_ids: number[] }>("/api/series/bulk/images", { series_ids: ids }),
+    onSuccess: (r) => (r.image_ids.length ? setDeleting(r.image_ids) : notice("Those series have no pictures left.")),
+    onError: (e) => notice(e.message),
+  });
   const list = useInfiniteQuery({
     queryKey: ["series-list", q, sort],
     queryFn: ({ pageParam }) =>
@@ -330,20 +411,41 @@ export function SeriesList() {
           const cover = s.cover;
           const hidden = cover && safe.enabled && ratingAbove(cover.rating, safe.ceiling);
           return (
-            <a key={s.id} className="art-card series-card" href={href("series", String(s.id))} title={s.title} data-testid="series-card">
-              {cover && !(hidden && safe.style === "hide") ? (
-                <img loading="lazy" src={thumbUrl(cover.id)} alt="" className={hidden ? "blurred" : ""} />
-              ) : (
-                <span className="series-card-blank">📑</span>
-              )}
-              <span className="series-badge">📑 {s.size}</span>
-              <span className="series-card-title">
-                <b>{s.title}</b>
-                <small>
-                  {s.size} pages{s.kind === "manual" ? " · made by hand" : ""}
-                </small>
-              </span>
-            </a>
+            <div key={s.id} className={`art-card series-card${selected.has(s.id) ? " selected" : ""}`} data-testid="series-card">
+              <a
+                className="series-card-link"
+                href={href("series", String(s.id))}
+                title={s.title}
+                onClick={(e) => {
+                  if (selected.size || e.ctrlKey || e.metaKey) {
+                    e.preventDefault(); // while selecting, a click ticks instead of opening
+                    setSelected(toggled(selected, s.id));
+                  }
+                }}
+              >
+                {cover && !(hidden && safe.style === "hide") ? (
+                  <img loading="lazy" src={thumbUrl(cover.id)} alt="" className={hidden ? "blurred" : ""} />
+                ) : (
+                  <span className="series-card-blank">📑</span>
+                )}
+                <span className="series-badge">📑 {s.size}</span>
+                <span className="series-card-title">
+                  <b>{s.title}</b>
+                  <small>
+                    {s.size} pages{s.kind === "manual" ? " · made by hand" : ""}
+                  </small>
+                </span>
+              </a>
+              <button
+                className={`check${selected.has(s.id) ? " on" : ""}`}
+                role="checkbox"
+                aria-checked={selected.has(s.id)}
+                aria-label={`Select series ${s.title}`}
+                onClick={() => setSelected(toggled(selected, s.id))}
+              >
+                {selected.has(s.id) ? "✓" : ""}
+              </button>
+            </div>
           );
         })}
       </div>
@@ -351,6 +453,47 @@ export function SeriesList() {
         <button className="secondary load-more" disabled={list.isFetchingNextPage} onClick={() => void list.fetchNextPage()}>
           {list.isFetchingNextPage ? "Loading…" : `Show more (${((total ?? 0) - items.length).toLocaleString()} left)`}
         </button>
+      )}
+      {selected.size > 0 && (
+        <div className="bulk-bar" role="toolbar" aria-label="Series actions">
+          <b>{selected.size} selected</b>
+          <button className="link" onClick={() => setSelected(new Set(items.map((s) => s.id)))}>
+            Select all shown
+          </button>
+          {total !== undefined && total > items.length && (
+            <button className="link" disabled={selectAll.isPending} onClick={() => selectAll.mutate()}>
+              Select all {total.toLocaleString()}
+            </button>
+          )}
+          <button className="link" onClick={() => setSelected(new Set())}>
+            Clear
+          </button>
+          <span className="sep" />
+          <button
+            className="secondary"
+            disabled={dissolve.isPending}
+            title="Only the grouping goes; the pictures stay in your library"
+            onClick={() =>
+              window.confirm(`Remove ${selected.size} series? Their pictures stay in your library; only the grouping goes.`) &&
+              dissolve.mutate([...selected])
+            }
+          >
+            Remove {selected.size} series
+          </button>
+          <button className="secondary danger" disabled={gather.isPending} onClick={() => gather.mutate([...selected])} title="Delete every picture in them from the NAS">
+            🗑 Delete their pictures…
+          </button>
+        </div>
+      )}
+      {deleting && (
+        <DeleteDialog
+          ids={deleting}
+          onCancel={() => setDeleting(null)}
+          onDone={() => {
+            setDeleting(null);
+            refresh();
+          }}
+        />
       )}
     </section>
   );

@@ -67,3 +67,28 @@ def test_pages_filter_finds_pictures_in_a_series(client, shelf):
         shelf[n] for n in ("77_p0.png", "77_p1.png", "77_p2.png", "page 01.png", "page 02.png")
     }
     assert outside == {shelf["other.png"]}
+
+
+def test_select_all_lists_every_series_for_the_filter(client, shelf):
+    every = client.get("/api/series/ids").json()["ids"]
+    assert sorted(every) == sorted(i["id"] for i in client.get("/api/series").json()["items"])
+    title = client.get("/api/series").json()["items"][0]["title"]
+    assert len(client.get("/api/series/ids", params={"q": title}).json()["ids"]) >= 1
+
+
+def test_selected_series_hand_over_their_pictures_in_reading_order(client, shelf):
+    post = next(i for i in client.get("/api/series").json()["items"] if i["size"] == 3)
+    body = client.post("/api/series/bulk/images", json={"series_ids": [post["id"]]}).json()
+    assert body["image_ids"] == [shelf["77_p0.png"], shelf["77_p1.png"], shelf["77_p2.png"]]
+
+
+def test_removing_series_keeps_the_pictures_and_detection_leaves_them_alone(client, session, shelf):
+    ids = client.get("/api/series/ids").json()["ids"]
+    assert client.post("/api/series/bulk/dissolve", json={"series_ids": ids}).json() == {
+        "removed": 2
+    }
+    assert client.get("/api/series").json()["total"] == 0
+    assert client.get("/api/search?q=&limit=50").json()["total"] == 6  # pictures untouched
+    run_detection(session, everything=True)
+    session.commit()
+    assert client.get("/api/series").json()["total"] == 0  # not proposed again

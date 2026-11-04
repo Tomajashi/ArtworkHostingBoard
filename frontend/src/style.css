@@ -460,7 +460,10 @@ nav { height: 100%; display: flex; gap: 22px; overflow-x: auto; scrollbar-width:
 /* Videos */
 .series-badge { position: absolute; top: 6px; right: 6px; background: #000b; color: #fff; font: 600 11px var(--mono); padding: 3px 7px; border-radius: 6px; pointer-events: none; }
 .series-grid { margin: 0 0 18px; }
-.series-card { text-decoration: none; color: inherit; }
+.series-card-link { display: block; text-decoration: none; color: inherit; }
+.series-card .check { top: 6px; left: 6px; }
+.check.inline { position: static; flex: 0 0 auto; width: 20px; height: 20px; }
+.series-page.picked { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
 .series-card-blank { display: grid; place-items: center; height: 250px; font-size: 42px; background: #0c0f15; }
 .series-card-title { display: grid; gap: 2px; padding: 8px 10px 10px; }
 .series-card-title b { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

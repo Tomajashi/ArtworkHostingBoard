@@ -164,6 +164,12 @@ class SeriesListOut(BaseModel):
     items: list[SeriesSummary] = Field(default_factory=list)
 
 
+class SeriesBulkInput(BaseModel):
+    """A selection on the Series tab."""
+
+    series_ids: list[int] = Field(min_length=1, max_length=5000)
+
+
 class SeriesCreateInput(BaseModel):
     image_ids: list[int] = Field(min_length=2, max_length=2000)
     title: str | None = Field(default=None, max_length=256)
