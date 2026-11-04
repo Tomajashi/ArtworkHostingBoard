@@ -1,0 +1,85 @@
+# Artwork Board on Proxmox: a Debian VM with Docker (or any Linux machine with Docker).
+#
+#   cp .env.example .env      # set POSTGRES_PASSWORD at least
+#   docker compose up -d
+#
+# Then open http://<vm-address>:8000, choose a password and answer "Where are your
+# pictures?" - usually "SMB share" or "NFS share" on your NAS. The board mounts it itself,
+# keeps it mounted and starts even while the NAS is off (settings and thumbnails still
+# work; scans and tagging wait for it). See README.md in this folder.
+#
+# Pulls the prebuilt image from GitHub Container Registry; IMAGE_TAG=latest-cuda for an
+# NVIDIA GPU passed through to the VM (and uncomment the worker's deploy block).
+name: artwork-board
+
+x-app: &app
+  image: ghcr.io/tomajashi/artworkhostingboard:${IMAGE_TAG:-latest}
+  environment: &env
+    POSTGRES_HOST: db
+    POSTGRES_DB: board
+    POSTGRES_USER: board
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    PUID: ${PUID:-568}
+    PGID: ${PGID:-568}
+    TZ: ${TZ:-UTC}
+    AUTH_MODE: password
+    HTTPS_PUBLIC_PORT: ${HTTPS_PORT:-8443}
+    USE_GPU: ${USE_GPU:-false}
+    WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-1}
+    SCAN_INTERVAL_MINUTES: ${SCAN_INTERVAL_MINUTES:-60}
+  # The board mounts the library itself: SYS_ADMIN to mount, DAC_READ_SEARCH for mount.cifs,
+  # and Debian's AppArmor profile for Docker forbids mounting. The app still runs as PUID.
+  cap_add: [SYS_ADMIN, DAC_READ_SEARCH]
+  security_opt: ["apparmor:unconfined"]
+  volumes:
+    - ./data:/data
+    - ./models:/models
+    # "Folder on this server": a folder of the VM the setup screen may browse (read-only)
+    - ${HOST_BROWSE_PATH:-/srv}:/host:ro
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+services:
+  db:
+    image: pgvector/pgvector:0.8.0-pg16
+    environment:
+      POSTGRES_DB: board
+      POSTGRES_USER: board
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      TZ: ${TZ:-UTC}
+    command: ["postgres", "-c", "shared_buffers=512MB", "-c", "maintenance_work_mem=512MB"]
+    shm_size: 256mb
+    volumes:
+      - ./postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U board -d board"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  app:
+    <<: *app
+    ports:
+      - "${PORT:-8000}:8000"
+      - "${HTTPS_PORT:-8443}:8443"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  worker:
+    <<: *app
+    command: ["board", "worker"]
+    depends_on:
+      app:
+        condition: service_healthy
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
