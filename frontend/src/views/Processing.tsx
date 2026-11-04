@@ -51,6 +51,7 @@ const ACTIONS: Array<[string, string, string]> = [
   ["/api/tags/rethreshold", "Re-apply thresholds", "WD14 tags from stored scores"],
   ["/api/rules/apply", "Import artists", "Folder rules + sidecars + metadata"],
   ["/api/dedup", "Group duplicates", "Near-duplicate versions"],
+  ["/api/series/detect?all=true", "Find series", "Comic pages, multi-page posts"],
   ["/api/export", "Export folders", "Character folders in /export"],
 ];
 

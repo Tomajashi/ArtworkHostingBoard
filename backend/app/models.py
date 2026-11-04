@@ -31,6 +31,8 @@ from .enums import (
     JobStatus,
     JobType,
     PathFlag,
+    SeriesKind,
+    SeriesMemberStatus,
     TagCategory,
     TagSource,
     TagStatus,
@@ -431,6 +433,64 @@ class CollectionImage(Base):
     collection: Mapped[Collection] = relationship(back_populates="images")
 
 
+class Series(Base):
+    """An ordered group of linked pictures: comic pages, a multi-page post, a numbered set."""
+
+    __tablename__ = "series"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    title: Mapped[str] = mapped_column(String(256), default="")
+    kind: Mapped[SeriesKind] = mapped_column(
+        pg_enum(SeriesKind, "series_kind"), default=SeriesKind.auto, index=True
+    )
+    # sha1 of what the detector grouped on (folder + filename stem / sidecar post id), so a
+    # later run updates this series instead of proposing it again; NULL for manual series
+    detect_key: Mapped[str | None] = mapped_column(String(40), unique=True)
+    # a human reordered it: detection then only appends new pages at the end
+    custom_order: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    images: Mapped[list[SeriesImage]] = relationship(
+        back_populates="series", cascade="all, delete-orphan"
+    )
+
+
+class SeriesImage(Base):
+    """A picture's place in a series. Removed pictures stay as ``removed`` rows."""
+
+    __tablename__ = "series_images"
+    __table_args__ = (
+        UniqueConstraint("series_id", "image_id", name="uq_series_image"),
+        Index("ix_series_images_series_position", "series_id", "status", "position"),
+        # a picture is a member of at most one series (removed rows do not count)
+        Index(
+            "uq_series_images_member",
+            "image_id",
+            unique=True,
+            postgresql_where=text("status = 'member'"),
+            sqlite_where=text("status = 'member'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True)
+    series_id: Mapped[int] = mapped_column(ForeignKey("series.id", ondelete="CASCADE"))
+    image_id: Mapped[int] = mapped_column(ForeignKey("images.id", ondelete="CASCADE"), index=True)
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[SeriesMemberStatus] = mapped_column(
+        pg_enum(SeriesMemberStatus, "series_member_status"), default=SeriesMemberStatus.member
+    )
+    added_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    series: Mapped[Series] = relationship(back_populates="images")
+
+
 class SavedSearch(Base):
     __tablename__ = "saved_searches"
 
@@ -479,6 +539,8 @@ __all__ = [
     "ImageTag",
     "Job",
     "SavedSearch",
+    "Series",
+    "SeriesImage",
     "SettingKV",
     "Stats",
     "Tag",

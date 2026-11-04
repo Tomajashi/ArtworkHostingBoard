@@ -11,6 +11,7 @@ import { CharacterPage, Characters } from "./views/Characters";
 import { Collections } from "./views/Collections";
 import { Duplicates } from "./views/Duplicates";
 import { Processing } from "./views/Processing";
+import { SeriesPage } from "./views/Series";
 import { Settings } from "./views/Settings";
 import { Tags } from "./views/Tags";
 
@@ -111,6 +112,7 @@ export default function App() {
           {route.view === "character" && <CharacterPage id={Number(route.sub)} onOpen={(id) => openImage(id)} />}
           {route.view === "tags" && <Tags />}
           {route.view === "collections" && <Collections id={route.sub} onOpen={openImage} />}
+          {route.view === "series" && <SeriesPage key={route.sub} id={Number(route.sub)} onOpen={openImage} />}
           {route.view === "duplicates" && <Duplicates tab={route.sub} onOpen={openImage} />}
           {route.view === "processing" && <Processing />}
           {route.view === "settings" && <Settings />}

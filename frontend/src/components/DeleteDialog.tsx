@@ -27,7 +27,7 @@ export function DeleteDialog({ ids, onDone, onCancel }: { ids: number[]; onDone:
   const remove = useMutation({
     mutationFn: () => post<DeleteResult>("/api/images/delete", { image_ids: ids, permanent, confirm: permanent }),
     onSuccess: (r) => {
-      for (const key of ["search", "image", "duplicates", "trash", "stats", "clusters", "inbox", "characters", "collections"])
+      for (const key of ["search", "image", "duplicates", "trash", "stats", "clusters", "inbox", "characters", "collections", "series"])
         void qc.invalidateQueries({ queryKey: [key] });
       const summary = permanent
         ? `Deleted ${r.removed_images} artwork(s) from the NAS permanently (${r.deleted_files} file(s)).`

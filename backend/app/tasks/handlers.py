@@ -287,6 +287,7 @@ def handle_scan(session: Session, job: Job) -> None:
             priority=50,
         )
         queue.enqueue(session, JobType.dedup, {}, dedupe_key="dedup", priority=80)
+        queue.enqueue(session, JobType.series, {}, dedupe_key="series", priority=82)
     queue.set_progress(session, job, stats.walked, stats.walked)
     queue.complete(session, job)
     session.commit()
@@ -897,6 +898,20 @@ def handle_dedup(session: Session, job: Job) -> None:
     log.info("dedup: %s", result)
 
 
+# --------------------------------------------------------------------- series
+
+
+def handle_series(session: Session, job: Job) -> None:
+    """Find picture series (comic pages, multi-page posts) in folders that gained files."""
+    from ..pipeline.series import detect_series
+
+    payload: dict[str, Any] = job.payload or {}
+    result = detect_series(session, everything=bool(payload.get("all")), job=job)
+    queue.complete(session, job)
+    session.commit()
+    log.info("series: %s", result)
+
+
 # --------------------------------------------------------------------- stats
 
 
@@ -992,6 +1007,7 @@ HANDLERS: dict[str, Callable[[Session, Job], None]] = {
     JobType.dedup.value: handle_dedup,
     JobType.stats.value: handle_stats,
     JobType.resolve_duplicates.value: handle_resolve_duplicates,
+    JobType.series.value: handle_series,
 }
 
 

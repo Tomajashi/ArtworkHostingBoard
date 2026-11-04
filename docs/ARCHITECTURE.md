@@ -13,7 +13,8 @@ React/Vite SPA is built into the API image and served from the same origin.
    │    └─▶ detect job: person boxes → CCIP embedding per crop (same decode)
    │           └─▶ assign (debounced): kNN vs named characters → confirmed / suggested
    │  periodic: cluster (OPTICS on CCIP differences) → weak-label merge → assign
-   │  periodic: scan, stats; on demand: dedup, artist import, export, calibrate
+   │  periodic: scan, stats; after scans / on demand: dedup, series, artist import
+   │  on demand: export, calibrate
    └───────────────┬───────────────────────────────────────┘
                    │ jobs table (FOR UPDATE SKIP LOCKED), heartbeat
              PostgreSQL + pgvector (HNSW on detection embeddings)
@@ -52,6 +53,20 @@ dismissed. Byte-identical copies are simply
 several `image_paths` rows of one image. Optional deletion (ADR 0006) moves files into
 `<library>/.artwork-board-trash/` and flags the path `trashed`; an image whose every path is
 trashed gets `trashed_at` and drops out of search until restored or the trash is emptied.
+
+## Series
+
+`series` + `series_images` (ordered by `position`) group linked pictures: comic pages, a
+multi-page post, a numbered set. The `series` job (`pipeline/series.py`, queued after scans
+that found new files) looks only at folders that gained files since its last run and, inside
+one folder, links pictures sharing a filename stem plus a page number (Pixiv `<id>_p0`,
+gallery-dl `<tweet>_1`, `name 01`) or a gallery-dl sidecar post id plus `num`/`page`. Pages
+sort by number, then mtime, then name. Camera/download names, dates and versions (`_v2`)
+never count; a series needs two pictures. `detect_key` (a hash of folder + stem/post) lets
+later runs extend a series instead of proposing it again. A picture is a member of at most
+one series; pictures a human takes out stay as `removed` rows (a tombstone, like rejected
+tags), a reordered series (`custom_order`) only gets new pages appended, and detection never
+renames. Series are separate from duplicate groups, which hold versions of one picture.
 
 ## Matching rules
 
