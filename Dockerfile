@@ -52,6 +52,11 @@ RUN mkdir -p app && touch app/__init__.py \
          *) echo "unknown ACCEL=$ACCEL (use cpu, cuda or openvino)" >&2; exit 1 ;; \
        esac \
     && pip uninstall -y artwork-board && rm -rf app
+# Mount tools for the library keeper (app/mountd.py: SMB and NFS shares mounted from inside
+# the container). A layer of its own after the wheels, so adding it re-downloads nothing.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cifs-utils nfs-common \
+    && rm -rf /var/lib/apt/lists/*
 COPY backend/app ./app
 RUN pip install --no-cache-dir --no-deps .
 # CUDA/cuDNN come from pip wheels (no 3 GB CUDA base image); make them findable even when

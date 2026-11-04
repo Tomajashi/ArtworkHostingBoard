@@ -118,6 +118,7 @@ export type Config = {
   version: string;
   auth_mode: "none" | "password" | "proxy-header";
   needs_setup: boolean;
+  library?: LibraryBrief;
   safe_mode_default: boolean;
   safe_rating_ceiling: Rating;
   safe_mode_style: "hide" | "blur";
@@ -127,6 +128,46 @@ export type Config = {
   sorts: string[];
   tag_categories: string[];
 };
+
+/** Where the pictures are (Setup screen, Settings -> Library, the offline banner). */
+export type LibraryKind = "smb" | "nfs" | "folder" | "docker";
+export type LibraryStateName = "online" | "offline" | "connecting" | "unconfigured";
+export type LibraryState = {
+  state: LibraryStateName;
+  managed: boolean;
+  kind?: string | null;
+  source?: string;
+  since?: string | null;
+  error?: string | null;
+  empty?: boolean;
+  retry_in?: number;
+};
+export type LibraryBrief = { state: LibraryStateName; managed: boolean; since: string | null; needs_setup: boolean };
+export type LibraryConfig = {
+  kind: LibraryKind;
+  mode: "ro" | "rw";
+  host?: string;
+  share?: string;
+  version?: string;
+  username?: string;
+  export?: string;
+  folder?: string;
+  url?: string;
+  has_password?: boolean;
+};
+export type SetupPage = {
+  managed: boolean;
+  config: LibraryConfig | null;
+  state: LibraryState;
+  worker: string | null;
+  needs_setup: boolean;
+  host_folders: boolean;
+  mounted_at: string;
+  smb_versions: string[];
+  nfs_versions: string[];
+};
+export type LocationTest = { ok: boolean; error: string | null; sample?: string[]; count?: number };
+export type HostFolders = { under: string; parent: string | null; path: string; folders: string[] };
 
 export type Job = {
   id: number;

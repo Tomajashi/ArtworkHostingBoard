@@ -120,6 +120,35 @@ def fail(session: Session, job: Job, error: str) -> None:
     session.flush()
 
 
+# While the NAS is offline, jobs that need the pictures wait this long between looks.
+OFFLINE_RETRY_SECONDS = 120
+
+
+def defer(session: Session, job: Job, seconds: float, note: str | None = None) -> None:
+    """Put a job back to run later without spending an attempt (e.g. the NAS is offline)."""
+    job.status = JobStatus.pending
+    job.started_at = None
+    job.attempts = max(0, job.attempts - 1)
+    job.run_after = dt.datetime.now(dt.UTC) + dt.timedelta(seconds=seconds)
+    job.error = note[:4000] if note else None
+    session.flush()
+
+
+def fail_or_wait(session: Session, job: Job, error: str) -> bool:
+    """``fail`` - unless the library is offline, then the job waits for it (returns True).
+
+    A picture that can't be read because the NAS went away is not the picture's fault, so
+    it must not use up the job's attempts and end as failed.
+    """
+    from .location import library_online
+
+    if library_online():
+        fail(session, job, error)
+        return False
+    defer(session, job, OFFLINE_RETRY_SECONDS, f"waiting for the NAS: {error}")
+    return True
+
+
 def release(session: Session, job: Job) -> None:
     """Hand a claimed-but-unstarted job back to the queue without spending an attempt."""
     job.status = JobStatus.pending

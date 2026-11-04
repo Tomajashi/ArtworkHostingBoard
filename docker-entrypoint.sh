@@ -5,6 +5,12 @@ set -eu
 
 log() { echo "[entrypoint] $*"; }
 
+# CAP_SYS_ADMIN (bit 21 of the effective capabilities) lets the keeper mount shares.
+has_sys_admin() {
+    caps="$(sed -n 's/^CapEff:[[:space:]]*//p' /proc/self/status 2>/dev/null || true)"
+    [ -n "$caps" ] && [ $(( (0x$caps >> 21) & 1 )) -eq 1 ]
+}
+
 if [ "$(id -u)" -eq 0 ]; then
     uid="${PUID:-568}"
     gid="${PGID:-568}"
@@ -55,6 +61,17 @@ if [ "$(id -u)" -eq 0 ]; then
     if [ -d /library ] && ! gosu artwork test -r /library -a -x /library; then
         log "ERROR: /library is not readable by uid $uid gid $gid (groups: $(id -G artwork))."
         log "       Set PUID/PGID or EXTRA_GIDS to a user/group that can read the share."
+    fi
+
+    # The library mount keeper (app/mountd.py) mounts the location chosen on the setup
+    # screen and keeps it mounted, so the board starts even while the NAS is off. It needs
+    # CAP_SYS_ADMIN (docker-compose.managed.yml); without it Docker mounts the library.
+    # Its socket and status from an earlier run of this container must not linger.
+    rm -rf /run/board 2>/dev/null || true
+    if [ "${LIBRARY_MOUNTS:-auto}" != "off" ] && has_sys_admin; then
+        mkdir -p /run/board
+        log "starting the library mount keeper"
+        python -m app.mountd &
     fi
 
     exec gosu artwork "$@"

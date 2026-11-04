@@ -24,7 +24,7 @@ from ..models import (
 )
 from ..pipeline import thumbs
 from ..pipeline.hashing import ImageReadError
-from ..pipeline.location import client_path
+from ..pipeline.location import client_path, library_online, offline_message
 from ..pipeline.queue import enqueue
 from ..pipeline.series import membership
 from ..pipeline.tags import get_tag, reject_tag, set_manual_tag
@@ -513,6 +513,15 @@ def allowed_sizes() -> set[int]:
     return {settings.thumb_size, settings.preview_size}
 
 
+def gone_or_offline(exc: Exception) -> HTTPException:
+    """410 when the file is really gone; 503 while the NAS is offline (it will be back)."""
+    if not library_online():
+        return HTTPException(
+            status_code=503, detail=offline_message(), headers={"Retry-After": "60"}
+        )
+    return HTTPException(status_code=410, detail=str(exc))
+
+
 def thumb_response(session: Session, image_id: int, size: int) -> FileResponse:
     path = thumbs.thumb_path(image_id, size)
     if not path.is_file():
@@ -520,7 +529,7 @@ def thumb_response(session: Session, image_id: int, size: int) -> FileResponse:
         try:
             thumbs.build_thumbs(resolve_source(image), image_id, (size,))
         except StageError as exc:
-            raise HTTPException(status_code=410, detail=str(exc)) from exc
+            raise gone_or_offline(exc) from exc
         except OSError as exc:
             raise HTTPException(status_code=500, detail=f"thumbnail failed: {exc}") from exc
     if not path.is_file():
@@ -569,7 +578,7 @@ def detection_crop(
             frame_ms=detection.frame_ms if image.media_kind == "video" else None,
         )
     except (StageError, ImageReadError) as exc:
-        raise HTTPException(status_code=410, detail=str(exc)) from exc
+        raise gone_or_offline(exc) from exc
     return Response(content=blob, media_type="image/jpeg", headers=CACHE_IMMUTABLE)
 
 
@@ -578,7 +587,7 @@ def file_response(session: Session, image_id: int, *, inline: bool) -> FileRespo
     try:
         source = resolve_source(image)
     except StageError as exc:
-        raise HTTPException(status_code=410, detail=str(exc)) from exc
+        raise gone_or_offline(exc) from exc
     media = MEDIA_TYPES.get(source.suffix.lower(), "application/octet-stream")
     return FileResponse(
         source,

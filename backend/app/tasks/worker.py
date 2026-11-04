@@ -24,10 +24,14 @@ from ..enums import JobStatus, JobType
 from ..models import Job, SettingKV
 from ..overrides import RELOAD_KEYS, apply_overrides
 from ..pipeline import queue
+from ..pipeline.location import library_online, library_state
 from ..settings import settings
 from .handlers import StageError, handler_for, reset_models
 
 log = logging.getLogger(__name__)
+
+# Job types that never read the pictures: the only ones that run while the NAS is offline.
+OFFLINE_SAFE = frozenset({JobType.stats, JobType.cluster, JobType.assign, JobType.calibrate})
 
 IDLE_FLOOR = 1.0
 IDLE_CEILING = 20.0
@@ -170,9 +174,23 @@ class Worker:
         self._model_keys: tuple[str, ...] | None = None
         self.current: str | None = None
         self.current_id: int | None = None
+        self._online: bool | None = None
 
     def stop(self, *_args) -> None:
         self._stop.set()
+
+    def claimable(self) -> list[JobType] | None:
+        """Job types to claim now (None = all): with the NAS offline only OFFLINE_SAFE ones."""
+        online = library_online()
+        if online != self._online:
+            if not online:
+                log.warning("%s: the NAS is offline; jobs that read pictures wait", self.name)
+            elif self._online is not None:
+                log.info("%s: the NAS is back; all jobs run again", self.name)
+            self._online = online
+        if online:
+            return self.types
+        return [t for t in (self.types or list(JobType)) if t in OFFLINE_SAFE]
 
     # -- one queue cycle ----------------------------------------------------
     def run_once(self) -> bool:
@@ -181,7 +199,10 @@ class Worker:
         try:
             if worker_paused(session):
                 return False
-            job = queue.claim(session, self.types)
+            types = self.claimable()
+            if types is not None and not types:
+                return False
+            job = queue.claim(session, types)
             if job is None:
                 session.commit()
                 return False
@@ -247,7 +268,10 @@ class Worker:
         if job is None:
             session.commit()
             return
-        queue.fail(session, job, message)
+        if queue.fail_or_wait(session, job, message):
+            session.commit()
+            log.info("%s waits for the NAS: %s", label, message[:300])
+            return
         session.commit()
         log.warning(
             "%s -> %s (attempt %d/%d): %s",
@@ -289,6 +313,8 @@ def _write_heartbeat(workers: list[Worker]) -> None:
         # job ids owned by this process: anything else marked running is an orphan
         "jobs": [w.current_id for w in workers if w.current_id is not None],
         "providers": settings.onnx_providers,
+        # the worker container mounts the library on its own; the UI shows both
+        "library": library_state().get("state"),
     }
     try:
         path = heartbeat_file()

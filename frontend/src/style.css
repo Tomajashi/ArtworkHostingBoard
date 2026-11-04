@@ -440,6 +440,38 @@ nav { height: 100%; display: flex; gap: 22px; overflow-x: auto; scrollbar-width:
 .library-section:first-of-type { border-top: 0; padding-top: 4px; }
 .library-section .kv code, .pending-box code, .command code, .file-location code { overflow-wrap: anywhere; }
 .location-form { display: grid; gap: 10px; }
+/* where the pictures are: setup screen, Settings -> Library, banner, unreachable */
+.setup-screen, .unreachable { width: min(760px, calc(100% - 32px)); margin: 8vh auto; display: grid; gap: 14px; justify-items: start; }
+.setup-screen h1, .unreachable h1 { font: 600 28px var(--display); margin: 0; }
+.setup-screen > p, .unreachable p { margin: 0; }
+.setup-screen .setup-form, .setup-done { width: 100%; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 20px; box-sizing: border-box; }
+.setup-done { display: grid; gap: 10px; }
+.setup-done p { margin: 0; }
+.kind-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); gap: 10px; }
+.kind-card { display: grid; gap: 4px; text-align: left; padding: 12px; border-radius: 12px; border: 1px solid var(--line); background: #151a24; color: inherit; cursor: pointer; }
+.kind-card span { font-size: 12px; color: var(--muted); line-height: 1.35; }
+.kind-card.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); background: #1d1a2c; }
+.kind-card:disabled { opacity: 0.45; cursor: not-allowed; }
+.field.narrow { max-width: 340px; }
+.test-result { margin: 0; padding: 10px 12px; border-radius: 10px; font-size: 13px; display: grid; gap: 4px; }
+.test-result.ok { background: #16261d; border: 1px solid #2f6b45; }
+.test-result.bad { background: #2a1719; border: 1px solid #7a3138; }
+.test-result .sample { color: var(--muted); font: 11px var(--mono); overflow-wrap: anywhere; }
+.host-picker { border: 1px solid var(--line); border-radius: 10px; padding: 10px; display: grid; gap: 8px; }
+.host-path { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.host-path code { overflow-wrap: anywhere; }
+.host-path .spacer { flex: 1; }
+.host-folders { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 4px; max-height: 260px; overflow-y: auto; }
+.host-folders .link { text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.state-line { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; margin: 0 0 8px; font-size: 13px; }
+.state-line .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); align-self: center; flex: 0 0 auto; }
+.state-line.online .dot { background: #4cc38a; }
+.state-line.offline .dot { background: #e5484d; }
+.state-line.connecting .dot { background: #f5a524; }
+.library-banner { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; padding: 8px 24px; font-size: 13px; border-bottom: 1px solid var(--line); background: #2a1719; }
+.library-banner.connecting, .library-banner.unconfigured { background: #2a2416; }
+.library-banner a { color: var(--accent); white-space: nowrap; }
+.unreachable .small { font: 11px var(--mono); overflow-wrap: anywhere; }
 .pending-box { display: grid; gap: 8px; border: 1px solid #b08a3c; background: #2a2416; border-radius: 10px; padding: 12px; font-size: 13px; }
 .pending-box p { margin: 0; }
 .pending-box .link.danger { justify-self: start; padding: 0; }

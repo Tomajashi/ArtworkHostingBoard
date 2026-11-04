@@ -3,6 +3,7 @@ import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { api, authEvents, Config, post } from "./api";
 import { DetailModal } from "./components/DetailModal";
 import { Gallery } from "./components/Gallery";
+import { LibraryBanner, Unreachable } from "./components/LibraryStatus";
 import { TagInput } from "./components/TagInput";
 import { NoticeContext } from "./notice";
 import { href, navigate, useRoute } from "./router";
@@ -13,6 +14,7 @@ import { Duplicates } from "./views/Duplicates";
 import { Processing } from "./views/Processing";
 import { SeriesList, SeriesPage } from "./views/Series";
 import { Settings } from "./views/Settings";
+import { SetupScreen } from "./views/Setup";
 import { Tags } from "./views/Tags";
 
 const NAV: Array<[string, string]> = [
@@ -66,9 +68,11 @@ export default function App() {
   );
 
   const openImage = useCallback((id: number, ids: number[] = []) => setModal({ id, ids }), []);
+  const { refetch: refetchConfig } = config;
+  const retryConfig = useCallback(() => void refetchConfig(), [refetchConfig]);
 
   if (config.isLoading) return <main className="center">Connecting to library…</main>;
-  if (config.isError) return <main className="center error">API unavailable: {config.error.message}</main>;
+  if (config.isError) return <Unreachable message={config.error.message} retrying={config.isFetching} onRetry={retryConfig} />;
   const cfg = config.data!;
   if (cfg.auth_mode === "password" && (cfg.needs_setup || unauthorized)) {
     return (
@@ -83,6 +87,9 @@ export default function App() {
   }
   if (unauthorized && cfg.auth_mode === "proxy-header") {
     return <main className="center error">Not signed in at the reverse proxy.</main>;
+  }
+  if (cfg.library?.needs_setup) {
+    return <SetupScreen onDone={() => void qc.invalidateQueries()} />;
   }
 
   return (
@@ -108,6 +115,7 @@ export default function App() {
               <span>Safe mode</span>
             </label>
           </header>
+          <LibraryBanner initial={cfg.library} />
           {route.view === "library" && <Library query={route.params.get("q") ?? ""} onOpen={openImage} />}
           {route.view === "characters" && <Characters tab={route.sub} onOpen={(id) => openImage(id)} />}
           {route.view === "character" && <CharacterPage id={Number(route.sub)} onOpen={(id) => openImage(id)} />}

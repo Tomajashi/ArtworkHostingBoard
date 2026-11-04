@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { api, copyText, del } from "../api";
+import { api, copyText, del, SetupPage } from "../api";
 import { useNotice } from "../notice";
+import { LocationForm, StateLine } from "./Setup";
 
 type Location = {
   source: "bind" | "smb" | "nfs";
@@ -19,6 +20,7 @@ type Location = {
   library_host_path: string;
 };
 type LocationPage = {
+  setup?: SetupPage;
   current: Location;
   pending: Partial<Location> | null;
   changes: Record<string, [string, string]>;
@@ -62,12 +64,60 @@ export function LibraryPanel() {
   return (
     <div className="panel library-panel" data-testid="library-panel">
       <h2>Library</h2>
-      <LocationSection page={p} />
+      {p.setup?.managed ? <ManagedLocation setup={p.setup} /> : <LocationSection page={p} />}
       {p.videos && <VideoSection videos={p.videos} />}
       <FoldersSection chosen={p.scan_folders} />
       <ClientPathSection page={p} />
       <WebAddressSection basePath={p.base_path} />
     </div>
+  );
+}
+
+/** The board mounts the library itself: show how that goes, change it right here. */
+function ManagedLocation({ setup }: { setup: SetupPage }) {
+  const qc = useQueryClient();
+  const notice = useNotice();
+  const [editing, setEditing] = useState(false);
+  const cfg = setup.config;
+  return (
+    <section className="library-section" data-testid="managed-location">
+      <div className="panel-head">
+        <h3>Where the art comes from</h3>
+        {!editing && (
+          <button className="secondary" onClick={() => setEditing(true)}>
+            {cfg ? "Change location…" : "Set up…"}
+          </button>
+        )}
+      </div>
+      <StateLine state={setup.state} />
+      {setup.worker && setup.worker !== setup.state.state && (
+        <p className="muted">The worker sees the library as {setup.worker}; it reconnects on its own.</p>
+      )}
+      <dl className="kv">
+        <dt>Location</dt>
+        <dd>{cfg?.url ? <code>{cfg.url}</code> : "not set up yet"}</dd>
+        {cfg && cfg.kind !== "docker" && (
+          <>
+            <dt>Mounted at</dt>
+            <dd>
+              {setup.mounted_at} · {cfg.mode === "rw" ? "read-write" : "read-only"}
+              {cfg.kind === "smb" && ` · user ${cfg.username || "guest"}`}
+            </dd>
+          </>
+        )}
+      </dl>
+      {editing && (
+        <LocationForm
+          setup={setup}
+          onCancel={() => setEditing(false)}
+          onSaved={(page) => {
+            setEditing(false);
+            for (const key of ["library-location", "library-status", "config"]) void qc.invalidateQueries({ queryKey: [key] });
+            notice(page.state.state === "online" ? "Connected. Run a scan from Processing to pick up the pictures." : "Saved. The board keeps trying to connect.");
+          }}
+        />
+      )}
+    </section>
   );
 }
 

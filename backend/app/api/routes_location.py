@@ -1,4 +1,9 @@
-"""Settings -> Library: the share behind /library, folders to index, PC paths, web address."""
+"""Settings -> Library: the share behind /library, folders to index, PC paths, web address.
+
+Also the first-run "where are your pictures?" setup: with a mount keeper in the container
+(see app/mountd.py) a location is tested and applied right here; without one the old
+pending-change flow (a host script applies it) remains.
+"""
 
 from __future__ import annotations
 
@@ -10,7 +15,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from .. import library_config as lc
 from ..db import get_session
+from ..models import SettingKV
 from ..pipeline import location
 from ..pipeline.scan import _excluded
 from ..settings import settings
@@ -31,9 +38,52 @@ class LocationInput(BaseModel):
     library_host_path: str | None = None
 
 
+class SetupInput(BaseModel):
+    config: dict[str, Any]
+    # None keeps the stored password (the form leaves the field empty when unchanged)
+    password: str | None = None
+
+
+LATER_KEY = "library_setup_later"
+_NO_KEEPER = (
+    "this container can't mount shares itself (it needs the SYS_ADMIN capability, see "
+    "docs/DOCKER_SETUP.md); only the folder Docker mounts at /library can be used"
+)
+
+
+def needs_library_setup(session: Session) -> bool:
+    """A managed container that doesn't know where the pictures are yet (and wasn't told
+    "later")."""
+    return lc.managed() and lc.load() is None and session.get(SettingKV, LATER_KEY) is None
+
+
+def _worker_library(session: Session) -> str | None:
+    from ..tasks.worker import heartbeats
+
+    for beat in heartbeats(session):
+        if beat.get("online"):
+            return beat.get("library")
+    return None
+
+
+def _setup_page(session: Session) -> dict[str, Any]:
+    return {
+        "managed": lc.managed(),
+        "config": lc.public(lc.load()),
+        "state": location.library_state(),
+        "worker": _worker_library(session),
+        "needs_setup": needs_library_setup(session),
+        "host_folders": lc.HOST_ROOT.is_dir(),
+        "mounted_at": str(settings.library_path),
+        "smb_versions": list(lc.SMB_VERSIONS),
+        "nfs_versions": list(lc.NFS_VERSIONS),
+    }
+
+
 def _page(session: Session) -> dict[str, Any]:
     pending = location.get_pending(session)
     return {
+        "setup": _setup_page(session),
         "current": location.current(),
         "pending": pending,
         "changes": location.changes(pending) if pending else {},
@@ -95,6 +145,106 @@ def cancel_location(session: Db) -> dict[str, Any]:
     location.clear_pending(session)
     session.commit()
     return _page(session)
+
+
+@router.get("/api/library/setup")
+def get_setup(session: Db) -> dict[str, Any]:
+    """Where the pictures are, whether the board can reach them, and what can be chosen."""
+    return _setup_page(session)
+
+
+@router.get("/api/library/status")
+def library_status(session: Db) -> dict[str, Any]:
+    """The library state for the banner: this container's and the worker's."""
+    return {"state": location.library_state(), "worker": _worker_library(session)}
+
+
+def _keeper(op: str, **payload: Any) -> dict[str, Any]:
+    try:
+        return lc.call(op, **payload)
+    except lc.KeeperUnavailable as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/api/library/test")
+def test_location(body: SetupInput) -> dict[str, Any]:
+    """Try a location without saving it; says what is inside, or why it didn't work."""
+    try:
+        cfg = lc.validate(body.config)
+        if body.password is not None:
+            lc.check_password(body.password)
+    except lc.ConfigError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if lc.managed():
+        return _keeper("test", config=cfg, password=body.password)
+    if cfg["kind"] != "docker":
+        raise HTTPException(status_code=409, detail=_NO_KEEPER)
+    from ..mountd import sample
+
+    location.forget_state()
+    readable = location.library_online()
+    names, count = sample(settings.library_path) if readable else ([], 0)
+    error = None if readable else location.library_state().get("error")
+    return {"ok": readable, "error": error, "sample": names, "count": count}
+
+
+@router.put("/api/library/setup")
+def save_location(session: Db, body: SetupInput) -> dict[str, Any]:
+    """Save where the pictures are and mount it now (both containers follow it)."""
+    try:
+        cfg = lc.validate(body.config)
+    except lc.ConfigError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not lc.managed() and cfg["kind"] != "docker":
+        raise HTTPException(status_code=409, detail=_NO_KEEPER)
+    password = body.password if cfg["kind"] == "smb" else None
+    try:
+        lc.save(cfg, password)
+    except lc.ConfigError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"cannot save the location: {exc}") from exc
+    later = session.get(SettingKV, LATER_KEY)
+    if later is not None:
+        session.delete(later)
+        session.commit()
+    if lc.managed():
+        _keeper("apply")
+    location.forget_state()
+    return _setup_page(session)
+
+
+@router.post("/api/library/setup/later")
+def setup_later(session: Db) -> dict[str, Any]:
+    """Skip the setup screen for now; Settings -> Library still offers it."""
+    if session.get(SettingKV, LATER_KEY) is None:
+        session.add(SettingKV(key=LATER_KEY, value="1"))
+        session.commit()
+    return _setup_page(session)
+
+
+@router.get("/api/library/host-folders")
+def host_folders(under: str = Query("", max_length=2048)) -> dict[str, Any]:
+    """Sub-folders of the server folders shared at /host (the "folder on this server" picker)."""
+    if lc.managed():
+        answer = _keeper("browse", folder=under)  # root can see folders the app user can't
+    else:
+        from ..mountd import browse_host
+
+        try:
+            rel = lc.validate({"kind": "folder", "folder": under})["folder"]
+        except lc.ConfigError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        answer = browse_host(rel)
+    if not answer.get("ok"):
+        raise HTTPException(status_code=404, detail=answer.get("error") or "folder not found")
+    rel = answer.get("folder") or ""
+    return {
+        "under": rel,
+        "parent": str(Path(rel).parent.as_posix()) if rel else None,
+        "path": (lc.HOST_ROOT / rel).as_posix() if rel else lc.HOST_ROOT.as_posix(),
+        "folders": answer.get("folders", []),
+    }
 
 
 @router.get("/api/library/folders")

@@ -275,6 +275,11 @@ def handle_scan(session: Session, job: Job) -> None:
             force=bool(payload.get("force") or job.type == JobType.rescan),
             force_missing=bool(payload.get("force_missing")),
         )
+    except scan.ScanOffline as exc:
+        queue.defer(session, job, queue.OFFLINE_RETRY_SECONDS, str(exc))
+        session.commit()
+        log.info("scan: %s", exc)
+        return
     except scan.ScanAborted as exc:
         raise StageError(str(exc)) from exc
     session.commit()
@@ -383,7 +388,7 @@ def handle_tag(session: Session, job: Job) -> None:
                 continue
             sources.append(picture_source(image))
         except (StageError, KeyError, TypeError, ValueError) as exc:
-            queue.fail(session, item, str(exc))  # per-image retry; siblings carry on
+            queue.fail_or_wait(session, item, str(exc))  # per-image retry; siblings carry on
             continue
         pictures.append((item, image))
     session.commit()  # a failed people detection below rolls back to here
@@ -392,7 +397,7 @@ def handle_tag(session: Session, job: Job) -> None:
     prepare = getattr(tagger, "preprocess", None)
     for (item, image), loaded in zip(pictures, _read_pictures(sources), strict=True):
         if isinstance(loaded, Exception):
-            queue.fail(session, item, str(loaded))
+            queue.fail_or_wait(session, item, str(loaded))
             session.commit()
             continue
         path, pil = loaded
