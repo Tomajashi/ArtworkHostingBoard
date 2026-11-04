@@ -19,7 +19,7 @@ import { useNotice } from "../notice";
 import { href, searchFor } from "../router";
 import { useSafeMode } from "../safe";
 import { DeleteDialog } from "./DeleteDialog";
-import { SourcesPanel } from "./SauceNao";
+import { SourcesPanel, useSauceReady } from "./SauceNao";
 import { TagInput } from "./TagInput";
 
 type Box = { x: number; y: number; w: number; h: number };
@@ -32,6 +32,7 @@ export function DetailModal({
   onClose,
   onNavigate,
   onDeleted,
+  findSource = false,
 }: {
   id: number;
   ids: number[];
@@ -39,10 +40,15 @@ export function DetailModal({
   onNavigate: (id: number) => void;
   /** The artwork was deleted: show the next one or close. */
   onDeleted: (id: number) => void;
+  /** Opened from a grid card's 🔎: start the SauceNAO search right away. */
+  findSource?: boolean;
 }) {
   const qc = useQueryClient();
   const notice = useNotice();
   const safe = useSafeMode();
+  const sauceReady = useSauceReady();
+  // bumped by "Find source" (here or on a grid card): the Source section scrolls in and searches
+  const [findSourceAsk, setFindSourceAsk] = useState(findSource ? 1 : 0);
   const [exif, setExif] = useState(false);
   const [drawMode, setDrawMode] = useState(false);
   const [draft, setDraft] = useState<Box | null>(null);
@@ -313,6 +319,15 @@ export function DetailModal({
                 <a className="secondary" href={fileUrl(id, true)}>
                   Download
                 </a>
+                {sauceReady && !isVideo && (
+                  <button
+                    className="secondary"
+                    onClick={() => setFindSourceAsk((n) => n + 1)}
+                    title="Look up where this picture was posted (SauceNAO)"
+                  >
+                    🔎 Find source
+                  </button>
+                )}
                 <button className="secondary danger" onClick={() => setDeleting(true)} title="Delete this artwork from the NAS (Del)">
                   🗑 Delete…
                 </button>
@@ -399,7 +414,7 @@ export function DetailModal({
                   </div>
                 )}
               </div>
-              {!isVideo && <SourcesPanel imageId={id} />}
+              {!isVideo && <SourcesPanel imageId={id} trigger={findSourceAsk} />}
               {data.versions.length > 0 && (
                 <Strip title={`Other versions (${data.versions.length})`} ids={data.versions} onPick={onNavigate} />
               )}
