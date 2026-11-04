@@ -177,6 +177,7 @@ PUBLIC_PATHS = frozenset(
         "/api/login",
         "/api/logout",
         "/api/setup",
+        "/api/phone/ca.crt",  # a certificate is public; the phone needs it before signing in
         "/docs",
         "/redoc",
         "/openapi.json",

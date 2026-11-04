@@ -41,6 +41,8 @@ x-app-env: &app-env
   VIDEO_CLIENT_PATH: ${VIDEO_CLIENT_PATH:-}
   VIDEO_SAMPLE_FRAMES: ${VIDEO_SAMPLE_FRAMES:-8}
   BASE_PATH: ${BASE_PATH:-}
+  # HTTPS for the phone app (Settings -> Phone app): the host port that maps to 8443
+  HTTPS_PUBLIC_PORT: ${HTTPS_PORT:-8443}
   DATA_PATH: /data
   MODELS_PATH: /models
   EXPORT_PATH: /export
@@ -132,6 +134,7 @@ services:
     volumes: *app-volumes
     ports:
       - "${PORT:-8000}:8000"
+      - "${HTTPS_PORT:-8443}:8443"
     depends_on:
       db:
         condition: service_healthy

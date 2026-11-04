@@ -82,10 +82,12 @@ RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint \
     && mkdir -p /library /data /models /export \
     && chown artwork:artwork /data /models /export
 
-EXPOSE 8000
+# 8000: the web app; 8443: the same over HTTPS with the board's own certificate (phone app)
+EXPOSE 8000 8443
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)" || exit 1
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint"]
-# uvicorn only believes X-Forwarded-For from FORWARDED_ALLOW_IPS (default 127.0.0.1), so
-# TRUSTED_PROXIES always sees the real peer and cannot be spoofed by a header.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# `board serve`: uvicorn on 8000 plus HTTPS on HTTPS_LISTEN_PORT (app/server.py). uvicorn only
+# believes X-Forwarded-For from FORWARDED_ALLOW_IPS (default 127.0.0.1), so TRUSTED_PROXIES
+# always sees the real peer and cannot be spoofed by a header.
+CMD ["board", "serve"]
