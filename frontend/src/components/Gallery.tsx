@@ -135,6 +135,11 @@ export function Gallery({ query, onOpen }: { query: string; onOpen: (id: number,
                       {image.favorite ? "★" : ""}
                     </span>
                   </span>
+                  {image.series && (
+                    <span className="series-badge" title={`${image.series.title} · page ${image.series.position} of ${image.series.size}`}>
+                      📑 {image.series.position}/{image.series.size}
+                    </span>
+                  )}
                   {image.media_kind === "video" && (
                     <span className="video-badge" aria-label="video">
                       ▶ {formatDuration(image.duration_ms)}

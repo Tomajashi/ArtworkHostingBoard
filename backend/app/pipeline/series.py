@@ -590,6 +590,90 @@ def membership(session: Session, image_id: int) -> dict[str, Any] | None:
     }
 
 
+def _ranked_members():
+    """Visible members with their 1-based reading position and their series' size."""
+    return (
+        select(
+            SeriesImage.series_id.label("series_id"),
+            SeriesImage.image_id.label("image_id"),
+            func.row_number()
+            .over(
+                partition_by=SeriesImage.series_id,
+                order_by=(SeriesImage.position, SeriesImage.id),
+            )
+            .label("position"),
+            func.count().over(partition_by=SeriesImage.series_id).label("size"),
+        )
+        .join(Image, Image.id == SeriesImage.image_id)
+        .where(SeriesImage.status == MEMBER, Image.trashed_at.is_(None))
+    )
+
+
+def pages_of(session: Session, image_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+    """``membership`` for a whole grid page in two queries: image id -> series reference."""
+    ids = list(dict.fromkeys(int(i) for i in image_ids))
+    if not ids:
+        return {}
+    wanted = select(SeriesImage.series_id).where(
+        SeriesImage.image_id.in_(ids), SeriesImage.status == MEMBER
+    )
+    ranked = _ranked_members().where(SeriesImage.series_id.in_(wanted)).subquery()
+    rows = session.execute(
+        select(
+            ranked.c.image_id, ranked.c.series_id, ranked.c.position, ranked.c.size, Series.title
+        )
+        .join(Series, Series.id == ranked.c.series_id)
+        .where(ranked.c.image_id.in_(ids), ranked.c.size >= 2)
+    ).all()
+    return {
+        int(image_id): {
+            "id": int(series_id),
+            "title": title,
+            "position": int(position),
+            "size": int(size),
+        }
+        for image_id, series_id, position, size, title in rows
+    }
+
+
+def list_series(
+    session: Session, *, q: str = "", sort: str = "pages", limit: int = 60, offset: int = 0
+) -> tuple[int, list[tuple[Series, int, Image | None]]]:
+    """Series with at least two visible pages: (total, [(series, size, cover picture)])."""
+    ranked = _ranked_members().subquery()
+    sizes = (
+        select(ranked.c.series_id, func.max(ranked.c.size).label("size"))
+        .group_by(ranked.c.series_id)
+        .having(func.max(ranked.c.size) >= 2)
+        .subquery()
+    )
+    stmt = select(Series, sizes.c.size).join(sizes, sizes.c.series_id == Series.id)
+    if q.strip():
+        stmt = stmt.where(func.lower(Series.title).like(f"%{q.strip().lower()}%"))
+    total = session.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
+    order = {
+        "pages": (sizes.c.size.desc(), Series.id.desc()),
+        "newest": (Series.created_at.desc(), Series.id.desc()),
+        "title": (func.lower(Series.title), Series.id),
+    }.get(sort, (sizes.c.size.desc(), Series.id.desc()))
+    rows = session.execute(stmt.order_by(*order).limit(limit).offset(offset)).all()
+    ids = [row[0].id for row in rows]
+    covers: dict[int, Image] = {}
+    if ids:
+        first = (
+            select(ranked.c.series_id, ranked.c.image_id)
+            .where(ranked.c.series_id.in_(ids), ranked.c.position == 1)
+            .subquery()
+        )
+        for series_id, image in session.execute(
+            select(first.c.series_id, Image)
+            .join(Image, Image.id == first.c.image_id)
+            .options(selectinload(Image.paths))
+        ).all():
+            covers[int(series_id)] = image
+    return int(total), [(row[0], int(row[1]), covers.get(row[0].id)) for row in rows]
+
+
 def _existing_images(session: Session, image_ids: Sequence[int]) -> list[int]:
     have = set(session.execute(select(Image.id).where(Image.id.in_(list(image_ids)))).scalars())
     return [i for i in dict.fromkeys(image_ids) if i in have]

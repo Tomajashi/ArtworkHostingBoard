@@ -32,12 +32,13 @@ from typing import Any
 from sqlalchemy import BigInteger, Select, and_, case, cast, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.enums import PathFlag, TagCategory, TagStatus
+from app.enums import PathFlag, SeriesMemberStatus, TagCategory, TagStatus
 from app.models import (
     Image,
     ImagePath,
     ImageTag,
     ReverseSearch,
+    SeriesImage,
     Tag,
     TagAlias,
     TagCount,
@@ -86,6 +87,7 @@ FIELDS = {
     "trashed",
     "type",
     "source",
+    "pages",
     "sort",
     "seed",
 }
@@ -617,6 +619,17 @@ def build_filters(session: Session, parsed: ParsedQuery, *, rating_max: str | No
         if term.field == "missing":
             ok = _path_exists(ImagePath.flag == PathFlag.ok)
             return ~ok if _truthy(term.value) else ok
+
+        if term.field == "pages":  # pages:yes = in an image series (comic pages, posts)
+            in_series = (
+                select(SeriesImage.id)
+                .where(
+                    SeriesImage.image_id == Image.id,
+                    SeriesImage.status == SeriesMemberStatus.member,
+                )
+                .exists()
+            )
+            return in_series if _truthy(term.value) else ~in_series
 
         if term.field == "source":  # source:found / source:none / source:searched
             value = term.value.lower()

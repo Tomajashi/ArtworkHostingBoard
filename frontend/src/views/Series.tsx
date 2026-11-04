@@ -1,6 +1,6 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { api, del, ImageItem, patch, post, put, ratingAbove, SeriesDetail, thumbUrl } from "../api";
+import { api, del, ImageItem, patch, post, put, ratingAbove, SeriesDetail, SeriesListPage, thumbUrl } from "../api";
 import { useNotice } from "../notice";
 import { href, navigate } from "../router";
 import { useSafeMode } from "../safe";
@@ -98,8 +98,8 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
 
   return (
     <section className="content series-view">
-      <a href={href("library")} className="back">
-        ‹ Library
+      <a href={href("series")} className="back">
+        ‹ Series
       </a>
       <div className="section-heading">
         <div className="series-heading">
@@ -272,6 +272,85 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
             ))}
           </div>
         </details>
+      )}
+    </section>
+  );
+}
+
+const LIST_PAGE = 60;
+
+/** Every series (comic pages, multi-page posts), biggest first; each card opens it. */
+export function SeriesList() {
+  const safe = useSafeMode();
+  const [q, setQ] = useState("");
+  const [sort, setSort] = useState("pages");
+  const list = useInfiniteQuery({
+    queryKey: ["series-list", q, sort],
+    queryFn: ({ pageParam }) =>
+      api<SeriesListPage>(`/api/series?limit=${LIST_PAGE}&offset=${pageParam}&sort=${sort}&q=${encodeURIComponent(q)}`),
+    initialPageParam: 0,
+    getNextPageParam: (page) => (page.offset + page.items.length < page.total ? page.offset + page.items.length : undefined),
+  });
+  const items = list.data?.pages.flatMap((p) => p.items) ?? [];
+  const total = list.data?.pages[0]?.total;
+  return (
+    <section className="content">
+      <div className="section-heading">
+        <div>
+          <p className="eyebrow">SERIES</p>
+          <h1>Series</h1>
+          <p className="muted">
+            Comic pages and multi-page posts the board linked by itself (page numbers in the file names, or download
+            sidecars), plus any you made from a selection. New ones are found after each scan that adds pictures.
+          </p>
+        </div>
+      </div>
+      <div className="toolbar">
+        <input placeholder="Find a series…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Find a series" />
+        <select value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort series">
+          <option value="pages">Most pages</option>
+          <option value="newest">Newest</option>
+          <option value="title">Title</option>
+        </select>
+        <span className="spacer" />
+        <a className="link" href={href("library", undefined, { q: "pages:yes" })}>
+          All their pictures in the library ›
+        </a>
+        <span className="count-pill">{total?.toLocaleString() ?? "…"} series</span>
+      </div>
+      {!list.isLoading && !items.length && (
+        <div className="empty">
+          <span>📑</span>
+          <h2>{q ? "No series match" : "No series yet"}</h2>
+          <p>Pictures named like <code>12345_p0</code>, <code>page 01</code> or with gallery-dl sidecars are linked after a scan.</p>
+        </div>
+      )}
+      <div className="simple-grid series-grid">
+        {items.map((s) => {
+          const cover = s.cover;
+          const hidden = cover && safe.enabled && ratingAbove(cover.rating, safe.ceiling);
+          return (
+            <a key={s.id} className="art-card series-card" href={href("series", String(s.id))} title={s.title} data-testid="series-card">
+              {cover && !(hidden && safe.style === "hide") ? (
+                <img loading="lazy" src={thumbUrl(cover.id)} alt="" className={hidden ? "blurred" : ""} />
+              ) : (
+                <span className="series-card-blank">📑</span>
+              )}
+              <span className="series-badge">📑 {s.size}</span>
+              <span className="series-card-title">
+                <b>{s.title}</b>
+                <small>
+                  {s.size} pages{s.kind === "manual" ? " · made by hand" : ""}
+                </small>
+              </span>
+            </a>
+          );
+        })}
+      </div>
+      {list.hasNextPage && (
+        <button className="secondary load-more" disabled={list.isFetchingNextPage} onClick={() => void list.fetchNextPage()}>
+          {list.isFetchingNextPage ? "Loading…" : `Show more (${((total ?? 0) - items.length).toLocaleString()} left)`}
+        </button>
       )}
     </section>
   );

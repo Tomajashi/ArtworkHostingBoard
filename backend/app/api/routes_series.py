@@ -14,7 +14,15 @@ from ..models import Image, Series, SeriesImage
 from ..pipeline import queue
 from ..pipeline import series as series_layer
 from .routes_library import image_out
-from .schemas import JobOut, SeriesCreateInput, SeriesImagesInput, SeriesOut, SeriesPatch
+from .schemas import (
+    JobOut,
+    SeriesCreateInput,
+    SeriesImagesInput,
+    SeriesListOut,
+    SeriesOut,
+    SeriesPatch,
+    SeriesSummary,
+)
 
 router = APIRouter(tags=["series"])
 Db = Annotated[Session, Depends(get_session)]
@@ -67,6 +75,33 @@ def _commit_and_show(session: Session, series_id: int) -> SeriesOut:
         raise HTTPException(status_code=404, detail=f"series {series_id} not found")
     session.refresh(series)
     return series_out(session, series)
+
+
+@router.get("/api/series", response_model=SeriesListOut)
+def browse_series(
+    session: Db,
+    q: Annotated[str, Query(description="part of the title")] = "",
+    sort: Annotated[str, Query(description="pages | newest | title")] = "pages",
+    limit: Annotated[int, Query(ge=1, le=200)] = 60,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    """Every series, biggest first by default, each with its first page as the cover."""
+    total, rows = series_layer.list_series(session, q=q, sort=sort, limit=limit, offset=offset)
+    return SeriesListOut(
+        total=total,
+        offset=offset,
+        items=[
+            SeriesSummary(
+                id=series.id,
+                title=series.title,
+                kind=series.kind.value,
+                size=size,
+                cover=image_out(cover) if cover is not None else None,
+                updated_at=series.updated_at,
+            )
+            for series, size, cover in rows
+        ],
+    )
 
 
 @router.get("/api/series/{series_id}", response_model=SeriesOut)

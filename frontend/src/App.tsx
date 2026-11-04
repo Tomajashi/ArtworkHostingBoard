@@ -11,7 +11,7 @@ import { CharacterPage, Characters } from "./views/Characters";
 import { Collections } from "./views/Collections";
 import { Duplicates } from "./views/Duplicates";
 import { Processing } from "./views/Processing";
-import { SeriesPage } from "./views/Series";
+import { SeriesList, SeriesPage } from "./views/Series";
 import { Settings } from "./views/Settings";
 import { Tags } from "./views/Tags";
 
@@ -20,6 +20,7 @@ const NAV: Array<[string, string]> = [
   ["characters", "Characters"],
   ["tags", "Tags"],
   ["collections", "Collections"],
+  ["series", "Series"],
   ["duplicates", "Duplicates"],
   ["processing", "Processing"],
   ["settings", "Settings"],
@@ -112,7 +113,8 @@ export default function App() {
           {route.view === "character" && <CharacterPage id={Number(route.sub)} onOpen={(id) => openImage(id)} />}
           {route.view === "tags" && <Tags />}
           {route.view === "collections" && <Collections id={route.sub} onOpen={openImage} />}
-          {route.view === "series" && <SeriesPage key={route.sub} id={Number(route.sub)} onOpen={openImage} />}
+          {route.view === "series" &&
+            (route.sub ? <SeriesPage key={route.sub} id={Number(route.sub)} onOpen={openImage} /> : <SeriesList />)}
           {route.view === "duplicates" && <Duplicates tab={route.sub} onOpen={openImage} />}
           {route.view === "processing" && <Processing />}
           {route.view === "settings" && <Settings />}
@@ -225,7 +227,7 @@ function Library({ query, onOpen }: { query: string; onOpen: (id: number, ids: n
       </form>
       <div className="search-hint">
         <span>
-          Try <code>character:rem</code> <code>artist:foo</code> <code>series:re:zero</code> <code>(smile or laughing)</code>{" "}
+          Try <code>character:rem</code> <code>artist:foo</code> <code>series:re:zero</code> <code>pages:yes</code> <code>(smile or laughing)</code>{" "}
           <code>characters:&gt;=2</code> <code>rating:safe</code> <code>folder:pixiv/2024</code> <code>date:&gt;2024-01-01</code>{" "}
           <code>size:&gt;1920x1080</code> <code>fav:true</code> <code>dup:true</code> <code>type:video</code> <code>source:found</code>
         </span>
