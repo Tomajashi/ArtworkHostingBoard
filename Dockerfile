@@ -61,6 +61,9 @@ ENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib:/u
 # can be reused by the others and handed back to the OS (see app/memory.py). Set after
 # the dependency layer so changing it never re-downloads the CUDA wheels.
 ENV MALLOC_ARENA_MAX=2
+# A native crash (segfault in a decoder or a GPU library) prints every thread's Python
+# stack to the log instead of dying silently.
+ENV PYTHONFAULTHANDLER=1
 
 COPY backend/migrations ./migrations
 COPY backend/alembic.ini ./alembic.ini

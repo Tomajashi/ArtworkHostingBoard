@@ -1,9 +1,10 @@
-import { QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { InfiniteData, QueryClient, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { api, Character, ClusterDetail, ClusterItem, cropUrl, InboxItem, post, pretty, thumbUrl } from "../api";
+import { api, Character, ClusterDetail, ClusterItem, cropUrl, ImageItem, InboxItem, post, pretty, ratingAbove, thumbUrl } from "../api";
 import { DeleteDialog } from "../components/DeleteDialog";
 import { TagInput } from "../components/TagInput";
 import { useNotice } from "../notice";
+import { useSafeMode } from "../safe";
 import { href, navigate, searchFor } from "../router";
 
 type Tab = "inbox" | "review" | "named" | "ignored";
@@ -582,6 +583,7 @@ export function CharacterPage({ id, onOpen }: { id: number; onOpen: (id: number)
           <input placeholder="add alias (JP/EN name)" value={alias} onChange={(e) => setAlias(e.target.value)} />
         </form>
       </div>
+      <CharacterPictures id={id} name={pretty(d.display_name || d.name)} onOpen={onOpen} />
       <div className="section-heading small">
         <div>
           <h2>Precision spot-check</h2>
@@ -623,5 +625,193 @@ export function CharacterPage({ id, onOpen }: { id: number; onOpen: (id: number)
         Review pending suggestions ›
       </button>
     </section>
+  );
+}
+
+// --------------------------------------------------------------------------- a character's pictures
+
+type CharacterPicture = { image: ImageItem; source: string; people: number };
+type PicturePage = { total: number; offset: number; items: CharacterPicture[] };
+const PICTURE_PAGE = 60;
+const SOURCE_LABEL: Record<string, string> = {
+  wd14: "WD14 tag",
+  manual: "added by hand",
+  cluster: "face match",
+  knn: "face match",
+  import: "imported",
+};
+
+/** Every picture of a character: open one, or move / remove one or a selection. */
+function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onOpen: (id: number) => void }) {
+  const qc = useQueryClient();
+  const notice = useNotice();
+  const safe = useSafeMode();
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [target, setTarget] = useState("");
+  const [deleting, setDeleting] = useState<number[] | null>(null);
+  const [focusMove, setFocusMove] = useState(0); // bumping it re-mounts and focuses the input
+  const key = ["character", id, "pictures"];
+  const pictures = useInfiniteQuery({
+    queryKey: key,
+    queryFn: ({ pageParam }) => api<PicturePage>(`/api/characters/${id}/images?limit=${PICTURE_PAGE}&offset=${pageParam}`),
+    initialPageParam: 0,
+    getNextPageParam: (page) => (page.offset + page.items.length < page.total ? page.offset + page.items.length : undefined),
+  });
+  const items = pictures.data?.pages.flatMap((p) => p.items) ?? [];
+  const total = pictures.data?.pages[0]?.total ?? 0;
+  const shown = items.filter((p) => !(safe.enabled && safe.style === "hide" && ratingAbove(p.image.rating, safe.ceiling)));
+
+  const move = useMutation({
+    mutationFn: ({ ids, to }: { ids: number[]; to: string | null }) =>
+      post<{ moved: number; to: { id: number; name: string } | null }>(`/api/characters/${id}/images/move`, {
+        image_ids: ids,
+        ...(to ? { name: to } : {}),
+      }),
+    onSuccess: (r, { ids }) => {
+      dropPictures(ids);
+      setTarget("");
+      const what = r.moved === 1 ? "1 picture" : `${r.moved} pictures`;
+      notice(r.to ? `Moved ${what} to ${pretty(r.to.name)}.` : `Removed ${what} from ${name}.`);
+    },
+    onError: (e) => notice(e.message),
+  });
+
+  /** Take pictures off the grid at once (moved, removed or deleted), then refresh around them. */
+  const dropPictures = (ids: number[]) => {
+    const gone = new Set(ids);
+    qc.setQueryData<InfiniteData<PicturePage>>(key, (data) => {
+      if (!data) return data;
+      const before = data.pages.reduce((n, p) => n + p.items.length, 0);
+      const pages = data.pages.map((p) => ({ ...p, items: p.items.filter((i) => !gone.has(i.image.id)) }));
+      const dropped = before - pages.reduce((n, p) => n + p.items.length, 0);
+      return { ...data, pages: pages.map((p) => ({ ...p, total: Math.max(0, p.total - dropped) })) };
+    });
+    setSelected(new Set());
+    for (const k of ["character", "characters", "search", "image", "clusters", "cluster", "inbox-stats"])
+      void qc.invalidateQueries({ queryKey: [k] });
+  };
+
+  const toggle = (imageId: number) =>
+    setSelected((now) => {
+      const next = new Set(now);
+      if (next.has(imageId)) next.delete(imageId);
+      else next.add(imageId);
+      return next;
+    });
+  const ids = [...selected];
+  const moveTo = (to: string) => {
+    if (to.trim() && ids.length) move.mutate({ ids, to: to.trim() });
+  };
+
+  return (
+    <>
+      <div className="section-heading small">
+        <div>
+          <h2>Pictures ({total.toLocaleString()})</h2>
+          <p className="muted">
+            Click a picture to open it. Tick pictures (or Ctrl-click) to move them to another character or remove them from {name}.
+          </p>
+        </div>
+      </div>
+      {!pictures.isLoading && !items.length && <p className="muted">No pictures are tagged as {name} yet.</p>}
+      <div className="simple-grid character-pictures">
+        {shown.map(({ image, source, people }) => {
+          const on = selected.has(image.id);
+          const blurred = safe.enabled && safe.style === "blur" && ratingAbove(image.rating, safe.ceiling);
+          return (
+            <div className={`art-card char-pic${on ? " selected" : ""}`} key={image.id} data-testid="character-picture">
+              <button
+                className="char-pic-open"
+                title={image.path ?? `Image ${image.id}`}
+                onClick={(e) => (selected.size || e.ctrlKey || e.metaKey ? toggle(image.id) : onOpen(image.id))}
+              >
+                <img loading="lazy" src={thumbUrl(image.id)} alt="" className={blurred ? "blurred" : ""} />
+              </button>
+              <button
+                className={`check${on ? " on" : ""}`}
+                role="checkbox"
+                aria-checked={on}
+                aria-label={`Select picture ${image.id}`}
+                onClick={() => toggle(image.id)}
+              >
+                {on ? "✓" : ""}
+              </button>
+              <span className="image-meta">
+                <span>{SOURCE_LABEL[source] ?? source}</span>
+                <span>{people ? `👤${people}` : ""}</span>
+              </span>
+              <div className="char-pic-actions">
+                <button
+                  className="secondary"
+                  onClick={() => {
+                    setSelected(new Set([image.id]));
+                    setFocusMove((n) => n + 1);
+                  }}
+                >
+                  Move…
+                </button>
+                <button
+                  className="secondary danger"
+                  title={`Not ${name}: remove it from this character`}
+                  aria-label={`Remove picture ${image.id} from ${name}`}
+                  disabled={move.isPending}
+                  onClick={() => move.mutate({ ids: [image.id], to: null })}
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      {pictures.hasNextPage && (
+        <button className="secondary load-more" disabled={pictures.isFetchingNextPage} onClick={() => void pictures.fetchNextPage()}>
+          {pictures.isFetchingNextPage ? "Loading…" : `Show more (${(total - items.length).toLocaleString()} left)`}
+        </button>
+      )}
+      {selected.size > 0 && (
+        <div className="bulk-bar" role="toolbar" aria-label="Picture actions">
+          <b>{selected.size} selected</b>
+          <button className="link" onClick={() => setSelected(new Set(shown.map((p) => p.image.id)))}>
+            Select all shown
+          </button>
+          <button className="link" onClick={() => setSelected(new Set())}>
+            Clear
+          </button>
+          <span className="sep" />
+          <TagInput
+            key={focusMove}
+            value={target}
+            onChange={setTarget}
+            onSubmit={moveTo}
+            single
+            category="character"
+            placeholder="move to character…"
+            ariaLabel="Move to character"
+            autoFocus={focusMove > 0}
+          />
+          <button className="primary" disabled={!target.trim() || move.isPending} onClick={() => moveTo(target)}>
+            Move {selected.size}
+          </button>
+          <span className="sep" />
+          <button className="secondary danger" disabled={move.isPending} onClick={() => move.mutate({ ids, to: null })}>
+            Remove {selected.size} from {name}
+          </button>
+          <button className="secondary danger" onClick={() => setDeleting(ids)} title="Delete the files from the NAS">
+            🗑 Delete {selected.size}…
+          </button>
+        </div>
+      )}
+      {deleting && (
+        <DeleteDialog
+          ids={deleting}
+          onCancel={() => setDeleting(null)}
+          onDone={() => {
+            dropPictures(deleting);
+            setDeleting(null);
+          }}
+        />
+      )}
+    </>
   );
 }

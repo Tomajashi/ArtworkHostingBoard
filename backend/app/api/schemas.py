@@ -183,6 +183,14 @@ class BulkAcceptInput(BaseModel):
     min_confidence: float = 0.85
 
 
+class MoveImagesInput(BaseModel):
+    """Take pictures off a character: give them to another one, or just remove the link."""
+
+    image_ids: list[int] = Field(min_length=1, max_length=2000)
+    tag: int | None = None  # move to this character
+    name: str | None = None  # ... or to a (possibly new) character by name
+
+
 # --------------------------------------------------------------------------- jobs / system
 
 

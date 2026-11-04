@@ -17,9 +17,12 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from functools import partial
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -104,12 +107,19 @@ def library_root() -> Path:
 
 def resolve_source(image: Image) -> Path:
     """Absolute path for an image, validated to stay inside its library mount."""
-    candidates = [p.path for p in image.paths if p.flag == PathFlag.ok] or [
+    return _resolve_path(_candidates(image), video=image.media_kind == "video")
+
+
+def _candidates(image: Image) -> tuple[str, ...]:
+    return tuple(p.path for p in image.paths if p.flag == PathFlag.ok) or tuple(
         p.path for p in image.paths
-    ]
+    )
+
+
+def _resolve_path(candidates: tuple[str, ...], *, video: bool) -> Path:
     if not candidates:
         raise StageError("image has no known path")
-    root = settings.video_path.resolve() if image.media_kind == "video" else library_root()
+    root = settings.video_path.resolve() if video else library_root()
     last_error = "missing file"
     for raw in candidates:
         try:
@@ -134,11 +144,23 @@ def load_image(session: Session, image_id: int) -> Image:
 
 
 def open_source(image: Image):
-    path = resolve_source(image)
+    return _open_picture(picture_source(image))
+
+
+def picture_source(image: Image) -> tuple[str, ...]:
+    """What reading a picture needs, as plain values another thread may use.
+
+    Raises StageError for pictures over the size limits without touching the NAS.
+    """
     if image.size_bytes and image.size_bytes > settings.max_image_bytes:
         raise StageError(f"file too large ({image.size_bytes} bytes)")
     if image.width * image.height > settings.max_image_pixels:
         raise StageError(f"pixel budget exceeded ({image.width}x{image.height})")
+    return _candidates(image)
+
+
+def _open_picture(candidates: tuple[str, ...]):
+    path = _resolve_path(candidates, video=False)
     try:
         # EXIF orientation, transparency composited on white, CMYK/palette -> RGB:
         # every model sees the image the way a person does (spec section 4).
@@ -147,19 +169,47 @@ def open_source(image: Image):
         raise StageError(str(exc)) from exc
 
 
-def _read_pictures(images: list[Image]) -> list:
-    """open_source() for several pictures at once: (path, pil) or the StageError per image."""
-    if not images:
-        return []
+# NAS reads overlap in a few long-lived threads shared by every runner (a pool per batch
+# started and stopped threads hundreds of times an hour).
+READ_THREADS = 4
+# Decoded pictures one runner may have waiting. Artworks are often 35 megapixels (~100 MB
+# decoded), so holding a whole batch of 16 in each of four runners overran the memory cap.
+READ_AHEAD = 2
+_readers: ThreadPoolExecutor | None = None
 
-    def read(image: Image):
-        try:
-            return open_source(image)
-        except StageError as exc:
-            return exc
 
-    with ThreadPoolExecutor(max_workers=min(4, len(images))) as pool:
-        return list(pool.map(read, images))
+def _reader_pool() -> ThreadPoolExecutor:
+    global _readers
+    with _lock:
+        if _readers is None:
+            _readers = ThreadPoolExecutor(max_workers=READ_THREADS, thread_name_prefix="reader")
+        return _readers
+
+
+def _read_one(source: tuple[str, ...]):
+    try:
+        return _open_picture(source)
+    except StageError as exc:
+        return exc
+
+
+def _read_pictures(sources: list[tuple[str, ...]]) -> Iterator:
+    """Read and decode pictures (from picture_source()), in order: (path, pil) or the
+    StageError per picture.
+
+    Reading runs a little ahead of the caller, so at most READ_AHEAD + 1 decoded pictures
+    of this batch are alive at any time. The readers get plain paths, never ORM objects:
+    the session belongs to the runner's thread.
+    """
+    pool = _reader_pool()
+    rest = iter(sources)
+    waiting = deque(pool.submit(_read_one, source) for source in islice(rest, READ_AHEAD))
+    while waiting:
+        loaded = waiting.popleft().result()
+        upcoming = next(rest, None)
+        if upcoming is not None:
+            waiting.append(pool.submit(_read_one, upcoming))
+        yield loaded
 
 
 def open_video_frames(image: Image):
@@ -321,6 +371,7 @@ def handle_tag(session: Session, job: Job) -> None:
     ready: list[tuple[Job, Image, Path, list[Any]]] = []
     video_frames: dict[int, list] = {}  # image id -> sampled frames, reused for detection
     pictures: list[tuple[Job, Image]] = []
+    sources: list[tuple[str, ...]] = []
     for item in jobs:
         try:
             image = load_image(session, int(item.payload["image_id"]))
@@ -329,20 +380,27 @@ def handle_tag(session: Session, job: Job) -> None:
                 video_frames[image.id] = frames
                 ready.append((item, image, path, [f.image for f in frames]))
                 continue
-            list(image.paths)  # loaded here: the reader threads must not touch the session
+            sources.append(picture_source(image))
         except (StageError, KeyError, TypeError, ValueError) as exc:
             queue.fail(session, item, str(exc))  # per-image retry; siblings carry on
             continue
         pictures.append((item, image))
-    # Reading from a NAS is mostly waiting: overlap the batch's reads and decodes.
-    for (item, image), loaded in zip(
-        pictures, _read_pictures([i for _j, i in pictures]), strict=True
-    ):
+    session.commit()  # a failed people detection below rolls back to here
+    # Each picture is used as soon as it is read (thumbnails, people, the tagger's small
+    # input) and then let go: never a whole batch of full-size artworks in memory.
+    prepare = getattr(tagger, "preprocess", None)
+    for (item, image), loaded in zip(pictures, _read_pictures(sources), strict=True):
         if isinstance(loaded, Exception):
             queue.fail(session, item, str(loaded))
+            session.commit()
             continue
         path, pil = loaded
-        ready.append((item, image, path, [pil]))
+        del loaded
+        _build_thumbs(path, image, pil)
+        if not image.detect_model:
+            _detect_people(session, image, partial(detect_image, session, image, pil))
+        ready.append((item, image, path, [prepare(pil) if prepare else pil]))
+        del pil
     if not ready:
         session.commit()
         return
@@ -365,21 +423,14 @@ def handle_tag(session: Session, job: Job) -> None:
         raise
     elapsed = time.monotonic() - started
 
-    for (_job, image, path, pics), pred in zip(ready, preds, strict=True):
+    for (_job, image, path, _pics), pred in zip(ready, preds, strict=True):
         tags.store_scores(session, image, pred, tagger.key)
         tags.apply_tag_predictions(session, image, pred, thresholds=thr)
         apply_rating(image, pred.rating)
         image.tag_model = tagger.key
         image.tagged_at = dt.datetime.now(dt.UTC)
-        try:
-            thumbs.build_thumbs(
-                path,
-                image.id,
-                (settings.thumb_size, settings.preview_size),
-                decoded=pics[0] if image.media_kind != "video" else None,  # videos: poster
-            )
-        except Exception as exc:  # non-fatal: the API builds missing thumbnails lazily
-            log.warning("thumbnail build failed for image %d: %s", image.id, exc)
+        if image.media_kind == "video":
+            _build_thumbs(path, image, None)  # from the poster frame
         from ..ml.assign import refresh_weak_label
 
         refresh_weak_label(session, image.id)
@@ -390,23 +441,37 @@ def handle_tag(session: Session, job: Job) -> None:
     session.commit()
     log.info("tagged %d images in %.2fs", len(ready), elapsed)
 
-    # Find the people in the pictures and frames that are already decoded (one NAS read per
-    # file instead of two). The tags are committed above, so a detection problem only loses
-    # the detection; the detect job or a backfill retries it.
-    for _item, image, _path, pics in ready:
-        if image.detect_model:
-            continue
-        try:
-            if image.media_kind == "video":
-                _added, embedded = detect_video_frames(session, image, video_frames[image.id])
-            else:
-                _added, embedded = detect_image(session, image, pics[0])
-            if embedded:
-                schedule_assign(session, "new detections")
-            session.commit()
-        except Exception as exc:  # noqa: BLE001 - never lose the tagging over detection
-            session.rollback()
-            log.warning("video %d: people detection failed: %s", image.id, exc)
+    # Videos: find the people in the frames that are already decoded (pictures were done
+    # as they were read).
+    for _item, image, _path, _pics in ready:
+        if image.media_kind == "video" and not image.detect_model:
+            frames = video_frames[image.id]
+            _detect_people(session, image, partial(detect_video_frames, session, image, frames))
+
+
+def _build_thumbs(path: Path, image: Image, decoded) -> None:
+    try:
+        thumbs.build_thumbs(
+            path, image.id, (settings.thumb_size, settings.preview_size), decoded=decoded
+        )
+    except Exception as exc:  # non-fatal: the API builds missing thumbnails lazily
+        log.warning("thumbnail build failed for image %d: %s", image.id, exc)
+
+
+def _detect_people(session: Session, image: Image, detect: Callable[[], tuple[int, int]]) -> None:
+    """Run detection inside the tag stage and commit it on its own.
+
+    A detection problem only loses the detection (the detect job or a backfill retries
+    it), never the tagging; everything before it must be committed already.
+    """
+    try:
+        _added, embedded = detect()
+        if embedded:
+            schedule_assign(session, "new detections")
+        session.commit()
+    except Exception as exc:  # noqa: BLE001 - never lose the tagging over detection
+        session.rollback()
+        log.warning("%s %d: people detection failed: %s", image.media_kind, image.id, exc)
 
 
 # --------------------------------------------------------------------- detection + embedding

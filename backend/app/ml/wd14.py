@@ -123,14 +123,20 @@ class Wd14Tagger:
         arr = np.asarray(canvas, dtype=np.float32)[..., ::-1]  # RGB -> BGR, keeps 0-255
         return arr
 
-    def run(self, images: list[Image.Image]) -> list[TagPrediction]:
+    def run(self, images: list[Image.Image | np.ndarray]) -> list[TagPrediction]:
+        """Tag pictures, or their ``preprocess()`` output when the caller let them go already."""
         if not images:
             return []
         self.load()
         chunks = []
         size = max(1, settings.tagger_batch_size)
         for start in range(0, len(images), size):
-            batch = np.stack([self.preprocess(img) for img in images[start : start + size]])
+            batch = np.stack(
+                [
+                    img if isinstance(img, np.ndarray) else self.preprocess(img)
+                    for img in images[start : start + size]
+                ]
+            )
             outputs: list[Any] = run_session(self._session, {self._input: batch.astype(np.float32)})
             chunks.append(np.asarray(outputs[0]).reshape(len(batch), -1))
         scores = np.concatenate(chunks, axis=0)

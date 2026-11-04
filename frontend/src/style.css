@@ -110,8 +110,17 @@ nav { height: 100%; display: flex; gap: 22px; overflow-x: auto; scrollbar-width:
 .blur-cover.big { pointer-events: auto; cursor: pointer; font-size: 14px; }
 .sentinel { text-align: center; padding: 25px; color: var(--muted); font-size: 12px; min-height: 32px; }
 .simple-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; }
+.character-pictures { margin: 14px 0 10px; }
+.char-pic-open { display: block; width: 100%; padding: 0; border: 0; background: none; cursor: pointer; }
+.char-pic .image-meta { bottom: 44px; }
+.char-pic-actions { display: flex; gap: 6px; padding: 6px; background: #12161f; }
+.char-pic-actions .secondary { flex: 1; padding: 6px 8px; font-size: 12px; }
+.char-pic-actions .danger { flex: 0 0 auto; }
+.load-more { display: block; margin: 0 auto 24px; }
 .bulk-bar { position: fixed; left: 50%; transform: translateX(-50%); bottom: 18px; z-index: 8; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; max-width: calc(100vw - 24px); background: #242a36; border: 1px solid #4a5366; border-radius: 12px; padding: 10px 12px; box-shadow: 0 12px 40px #000a; font-size: 13px; }
 .bulk-bar .tag-input { width: 180px; }
+/* the bar sits at the bottom of the screen: open the suggestions upwards, not off-screen */
+.bulk-bar .suggestions { top: auto; bottom: calc(100% + 6px); max-height: min(320px, 60vh); overflow-y: auto; box-shadow: 0 -14px 35px #0008; }
 .bulk-bar select { padding: 7px 8px; font-size: 12px; }
 .bulk-bar .sep { width: 1px; height: 22px; background: var(--line); }
 .empty { padding: 60px 15px; text-align: center; color: var(--muted); }
@@ -364,6 +373,9 @@ nav { height: 100%; display: flex; gap: 22px; overflow-x: auto; scrollbar-width:
   .section-heading { flex-direction: column; align-items: start; }
   .review-card { grid-template-columns: 96px 1fr; }
   .character-grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+  .character-pictures { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+  .character-pictures .art-card img { height: 190px; }
+  .bulk-bar { width: calc(100vw - 24px); }
   .cluster-list { grid-template-columns: 1fr; }
 }
 
