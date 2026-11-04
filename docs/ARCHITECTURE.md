@@ -13,7 +13,8 @@ React/Vite SPA is built into the API image and served from the same origin.
    │    └─▶ detect job: person boxes → CCIP embedding per crop (same decode)
    │           └─▶ assign (debounced): kNN vs named characters → confirmed / suggested
    │  periodic: cluster (OPTICS on CCIP differences) → weak-label merge → assign
-   │  periodic: scan, stats; on demand: dedup, artist import, export, calibrate
+   │  periodic: scan, stats; after scans / on demand: dedup, series, artist import
+   │  on demand: export, calibrate
    └───────────────┬───────────────────────────────────────┘
                    │ jobs table (FOR UPDATE SKIP LOCKED), heartbeat
              PostgreSQL + pgvector (HNSW on detection embeddings)
@@ -53,6 +54,20 @@ several `image_paths` rows of one image. Optional deletion (ADR 0006) moves file
 `<library>/.artwork-board-trash/` and flags the path `trashed`; an image whose every path is
 trashed gets `trashed_at` and drops out of search until restored or the trash is emptied.
 
+## Series
+
+`series` + `series_images` (ordered by `position`) group linked pictures: comic pages, a
+multi-page post, a numbered set. The `series` job (`pipeline/series.py`, queued after scans
+that found new files) looks only at folders that gained files since its last run and, inside
+one folder, links pictures sharing a filename stem plus a page number (Pixiv `<id>_p0`,
+gallery-dl `<tweet>_1`, `name 01`) or a gallery-dl sidecar post id plus `num`/`page`. Pages
+sort by number, then mtime, then name. Camera/download names, dates and versions (`_v2`)
+never count; a series needs two pictures. `detect_key` (a hash of folder + stem/post) lets
+later runs extend a series instead of proposing it again. A picture is a member of at most
+one series; pictures a human takes out stay as `removed` rows (a tombstone, like rejected
+tags), a reordered series (`custom_order`) only gets new pages appended, and detection never
+renames. Series are separate from duplicate groups, which hold versions of one picture.
+
 ## Matching rules
 
 - Cluster: CCIP metric-head difference matrix, OPTICS(`max_eps`=calibrated 0.1836,
@@ -73,6 +88,16 @@ trashed gets `trashed_at` and drops out of search until restored or the trash is
   UI shows worker status and the container healthcheck uses the file.
 - Scanning is polling (size + mtime) at `SCAN_INTERVAL_MINUTES`; see ADR 0005 for the
   NAS safety rails.
+- Reverse search (`pipeline/saucenao.py`, opt-in): the API uploads the cached grid
+  thumbnail to SauceNAO, stores the trimmed matches in `reverse_searches`, and keeps the
+  user's one-time consent, the last quota and any cool-down (rate limit, Cloudflare
+  refusal) in `settings_kv`. Unrated or too-explicit pictures and videos are never sent.
+  A grid selection becomes one `saucenao` job per picture (capped at the searches left
+  today), run by a worker loop of its own; a cool-down moves every queued search to its
+  end, and switching the feature off cancels them. `source:found|none|searched` searches
+  the results. Strong booru matches offer their artist, characters and series (Danbooru
+  names, resolved through aliases and merges) as one-click manual tags; other sites only
+  offer the author's display name, marked as such. Nothing is tagged automatically.
 
 ## Resource bounds
 

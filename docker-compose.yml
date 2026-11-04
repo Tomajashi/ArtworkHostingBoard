@@ -60,6 +60,8 @@ x-app-env: &app-env
   EMBED_MODEL: ${EMBED_MODEL:-ccip-caformer-24-randaug-pruned}
   ALLOW_MODEL_DOWNLOAD: ${ALLOW_MODEL_DOWNLOAD:-true}
   HF_TOKEN: ${HF_TOKEN:-}
+  # optional reverse image search; switched on in Settings -> Reverse search
+  SAUCENAO_API_KEY: ${SAUCENAO_API_KEY:-}
   USE_GPU: ${USE_GPU:-false}
   GPU_BACKEND: ${GPU_BACKEND:-cuda}
   ONNX_THREADS: ${ONNX_THREADS:-0}

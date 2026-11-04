@@ -18,6 +18,8 @@ from .api.routes_characters import router as characters_router
 from .api.routes_duplicates import router as duplicates_router
 from .api.routes_library import router as library_router
 from .api.routes_location import router as location_router
+from .api.routes_saucenao import router as saucenao_router
+from .api.routes_series import router as series_router
 from .api.routes_system import VERSION
 from .api.routes_system import router as system_router
 from .api.routes_tags import router as tags_router
@@ -116,6 +118,8 @@ def create_app() -> FastAPI:
     app.include_router(duplicates_router)
     app.include_router(tags_router)
     app.include_router(location_router)
+    app.include_router(series_router)
+    app.include_router(saucenao_router)
 
     root = static_dir()
     if root is not None:

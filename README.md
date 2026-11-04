@@ -127,4 +127,7 @@ board migrate                apply DB migrations
 - [docs/adr/](docs/adr/) — design decisions · [docs/LICENSES.md](docs/LICENSES.md) — model licences
 
 No telemetry. The only outbound connections are model downloads from Hugging Face
-(`ALLOW_MODEL_DOWNLOAD=false` disables them).
+(`ALLOW_MODEL_DOWNLOAD=false` disables them) and, only if you switch it on in Settings →
+Reverse search, SauceNAO searches you start yourself: each uploads that picture's 256 px
+thumbnail to saucenao.com (needs `SAUCENAO_API_KEY`; pictures rated above `sensitive` are
+never sent).

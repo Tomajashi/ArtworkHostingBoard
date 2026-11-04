@@ -573,6 +573,12 @@ def patch_settings(session: Db, body: SettingsPatch) -> dict[str, Any]:
             jobs["scan"] = job.id if job else None
         job = queue.enqueue(session, JobType.dedup, {}, dedupe_key="dedup", priority=26)
         jobs["dedup"] = job.id if job else None
+    if applied.get("saucenao_enabled") is False:  # switched off: nothing more is uploaded
+        from ..pipeline import saucenao
+
+        jobs["saucenao_cancelled"] = saucenao.cancel_queued(
+            session, "SauceNAO search was switched off"
+        )
     if any(key.startswith("assign_") for key in applied):
         job = queue.enqueue(
             session,

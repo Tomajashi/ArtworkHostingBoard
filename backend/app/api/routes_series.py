@@ -1,0 +1,140 @@
+"""Image series: read one in order, reorder, take pictures out, rename, make one by hand."""
+
+from __future__ import annotations
+
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import select
+from sqlalchemy.orm import Session, selectinload
+
+from ..db import get_session
+from ..enums import JobType, SeriesMemberStatus
+from ..models import Image, Series, SeriesImage
+from ..pipeline import queue
+from ..pipeline import series as series_layer
+from .routes_library import image_out
+from .schemas import JobOut, SeriesCreateInput, SeriesImagesInput, SeriesOut, SeriesPatch
+
+router = APIRouter(tags=["series"])
+Db = Annotated[Session, Depends(get_session)]
+
+REMOVED_SHOWN = 200
+
+
+def get_series_or_404(session: Session, series_id: int) -> Series:
+    series = session.get(Series, series_id)
+    if series is None:
+        raise HTTPException(status_code=404, detail=f"series {series_id} not found")
+    return series
+
+
+def series_out(session: Session, series: Series) -> SeriesOut:
+    members = [image for _row, image in series_layer.visible_members(session, series.id)]
+    removed = (
+        session.execute(
+            select(Image)
+            .join(SeriesImage, SeriesImage.image_id == Image.id)
+            .where(
+                SeriesImage.series_id == series.id,
+                SeriesImage.status == SeriesMemberStatus.removed,
+                Image.trashed_at.is_(None),
+            )
+            .options(selectinload(Image.paths))
+            .order_by(SeriesImage.id)
+            .limit(REMOVED_SHOWN)
+        )
+        .scalars()
+        .all()
+    )
+    return SeriesOut(
+        id=series.id,
+        title=series.title,
+        kind=series.kind.value,
+        custom_order=series.custom_order,
+        size=len(members),
+        images=[image_out(image) for image in members],
+        removed=[image_out(image) for image in removed],
+        created_at=series.created_at,
+        updated_at=series.updated_at,
+    )
+
+
+def _commit_and_show(session: Session, series_id: int) -> SeriesOut:
+    session.commit()
+    series = session.get(Series, series_id)
+    if series is None:  # pragma: no cover - deleted by a concurrent request
+        raise HTTPException(status_code=404, detail=f"series {series_id} not found")
+    session.refresh(series)
+    return series_out(session, series)
+
+
+@router.get("/api/series/{series_id}", response_model=SeriesOut)
+def read_series(session: Db, series_id: int):
+    return series_out(session, get_series_or_404(session, series_id))
+
+
+@router.post("/api/series", response_model=SeriesOut, status_code=201)
+def make_series(session: Db, payload: SeriesCreateInput):
+    """A series from a grid selection, ordered like the detector would (page, mtime, name)."""
+    try:
+        series = series_layer.create_series(session, payload.image_ids, payload.title)
+    except series_layer.SeriesError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _commit_and_show(session, series.id)
+
+
+@router.patch("/api/series/{series_id}", response_model=SeriesOut)
+def rename_series(session: Db, series_id: int, payload: SeriesPatch):
+    series = get_series_or_404(session, series_id)
+    series.title = payload.title.strip()[: series_layer.MAX_TITLE] or series.title
+    return _commit_and_show(session, series_id)
+
+
+@router.put("/api/series/{series_id}/order", response_model=SeriesOut)
+def reorder_series(session: Db, series_id: int, payload: SeriesImagesInput):
+    series = get_series_or_404(session, series_id)
+    try:
+        series_layer.reorder(session, series, payload.image_ids)
+    except series_layer.SeriesError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _commit_and_show(session, series_id)
+
+
+@router.post("/api/series/{series_id}/images", response_model=SeriesOut)
+def add_to_series(session: Db, series_id: int, payload: SeriesImagesInput):
+    """Append pictures; also puts back pictures that were taken out."""
+    series = get_series_or_404(session, series_id)
+    series_layer.add_images(session, series, payload.image_ids)
+    return _commit_and_show(session, series_id)
+
+
+@router.post("/api/series/{series_id}/images/remove", response_model=SeriesOut)
+def remove_from_series(session: Db, series_id: int, payload: SeriesImagesInput):
+    """Take pictures out. Remembered: detection never adds them back."""
+    series = get_series_or_404(session, series_id)
+    series_layer.remove_images(session, series, payload.image_ids)
+    return _commit_and_show(session, series_id)
+
+
+@router.delete("/api/series/{series_id}", status_code=204)
+def dissolve_series(session: Db, series_id: int):
+    series_layer.dissolve(session, get_series_or_404(session, series_id))
+    session.commit()
+
+
+@router.post("/api/series/detect")
+def detect_now(
+    session: Db, everything: Annotated[bool, Query(alias="all")] = False
+) -> dict[str, Any]:
+    """Queue series detection: folders with new files, or ``all`` folders."""
+    job = queue.enqueue(
+        session, JobType.series, {"all": everything}, priority=40, dedupe_key="series"
+    )
+    session.commit()
+    if job is None:
+        return {"queued": False, "reason": "an identical job is already waiting"}
+    return {"queued": True, "job": JobOut.model_validate(job)}
+
+
+__all__ = ["router"]

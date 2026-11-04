@@ -16,9 +16,10 @@ import {
   thumbUrl,
 } from "../api";
 import { useNotice } from "../notice";
-import { searchFor } from "../router";
+import { href, searchFor } from "../router";
 import { useSafeMode } from "../safe";
 import { DeleteDialog } from "./DeleteDialog";
+import { SourcesPanel } from "./SauceNao";
 import { TagInput } from "./TagInput";
 
 type Box = { x: number; y: number; w: number; h: number };
@@ -285,6 +286,19 @@ export function DetailModal({
                 <span className={`rating r-${data.rating}`}>{data.rating}</span>
                 {data.missing && <span className="error"> · file missing</span>}
               </p>
+              {data.series && (
+                <p className="series-line">
+                  <a
+                    className="secondary series-link"
+                    href={href("series", String(data.series.id))}
+                    onClick={onClose}
+                    title="See every page of this series, in order"
+                  >
+                    Series · {data.series.position}/{data.series.size} ›
+                  </a>
+                  <span className="series-line-title">{data.series.title}</span>
+                </p>
+              )}
               <FileLocation paths={data.paths} />
               <div className="button-row">
                 <button
@@ -385,6 +399,7 @@ export function DetailModal({
                   </div>
                 )}
               </div>
+              {!isVideo && <SourcesPanel imageId={id} />}
               {data.versions.length > 0 && (
                 <Strip title={`Other versions (${data.versions.length})`} ids={data.versions} onPick={onNavigate} />
               )}

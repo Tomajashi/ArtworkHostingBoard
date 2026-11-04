@@ -1,20 +1,24 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { api, post } from "../api";
+import { api, post, SeriesDetail } from "../api";
 import { useNotice } from "../notice";
+import { navigate } from "../router";
 import { DeleteDialog } from "./DeleteDialog";
+import { SelectionSearchDialog, useSauceStatus } from "./SauceNao";
 import { TagInput } from "./TagInput";
 
 type Collection = { id: number; name: string; image_count: number };
 
-/** Actions on a grid selection: bulk add/remove tags, favourite, add to a collection, delete. */
+/** Actions on a grid selection: bulk add/remove tags, favourite, add to a collection, make a series, find sources, delete. */
 export function BulkBar({ ids, onClear, onSelectAll }: { ids: number[]; onClear: () => void; onSelectAll: () => void }) {
   const qc = useQueryClient();
   const notice = useNotice();
   const [tag, setTag] = useState("");
   const [category, setCategory] = useState("general");
   const [deleting, setDeleting] = useState(false);
+  const [sourcing, setSourcing] = useState(false);
   const collections = useQuery({ queryKey: ["collections"], queryFn: () => api<Collection[]>("/api/collections") });
+  const sauce = useSauceStatus();
 
   const done = (message: string) => {
     notice(message);
@@ -62,6 +66,17 @@ export function BulkBar({ ids, onClear, onSelectAll }: { ids: number[]; onClear:
     onSuccess: (r) => {
       if (r) done(`Added ${r.added} image(s) to the collection.`);
       void qc.invalidateQueries({ queryKey: ["collections"] });
+    },
+    onError: (e) => notice(e.message),
+  });
+
+  const makeSeries = useMutation({
+    mutationFn: () => post<SeriesDetail>("/api/series", { image_ids: ids }),
+    onSuccess: (series) => {
+      void qc.invalidateQueries({ queryKey: ["image"] });
+      notice(`Made a series of ${series.size} pictures. Check the order and fix it if needed.`);
+      onClear();
+      navigate("series", String(series.id));
     },
     onError: (e) => notice(e.message),
   });
@@ -116,6 +131,19 @@ export function BulkBar({ ids, onClear, onSelectAll }: { ids: number[]; onClear:
         ))}
         <option value="__new">+ New collection</option>
       </select>
+      <button
+        className="secondary"
+        disabled={ids.length < 2 || makeSeries.isPending}
+        onClick={() => makeSeries.mutate()}
+        title="Group the selected pictures as an ordered series (comic pages, a multi-page post)"
+      >
+        Make series
+      </button>
+      {sauce.data?.enabled && sauce.data.key_configured && (
+        <button className="secondary" onClick={() => setSourcing(true)} title="Look up where the selected pictures were posted (SauceNAO)">
+          Find sources…
+        </button>
+      )}
       <span className="sep" />
       <button className="secondary danger" onClick={() => setDeleting(true)} title="Delete the selected artwork from the NAS (Del)">
         🗑 Delete…
@@ -123,6 +151,7 @@ export function BulkBar({ ids, onClear, onSelectAll }: { ids: number[]; onClear:
       <button className="clear" onClick={onClear} aria-label="Clear selection">
         ✕
       </button>
+      {sourcing && <SelectionSearchDialog ids={ids} onCancel={() => setSourcing(false)} onDone={() => setSourcing(false)} />}
       {deleting && (
         <DeleteDialog
           ids={ids}

@@ -26,6 +26,7 @@ from ..pipeline import thumbs
 from ..pipeline.hashing import ImageReadError
 from ..pipeline.location import client_path
 from ..pipeline.queue import enqueue
+from ..pipeline.series import membership
 from ..pipeline.tags import get_tag, reject_tag, set_manual_tag
 from ..pipeline.video import MEDIA_TYPES as VIDEO_MEDIA_TYPES
 from ..search.query import (
@@ -339,6 +340,7 @@ def image_detail(
         exif=exif_data,
         paths=paths,
         versions=versions,
+        series=membership(session, image_id),
     )
     return ImageDetail(**detail)
 

@@ -29,7 +29,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ..enums import ClusterState, DetectionStatus, JobType, PathFlag
+from ..enums import ClusterState, DetectionStatus, JobStatus, JobType, PathFlag
 from ..models import Cluster, Detection, Image, ImagePath, Job, SettingKV, Stats
 from ..pipeline import queue, scan, tags, thumbs
 from ..pipeline.dedup import near_duplicate_groups, regroup_duplicates  # noqa: F401
@@ -287,6 +287,7 @@ def handle_scan(session: Session, job: Job) -> None:
             priority=50,
         )
         queue.enqueue(session, JobType.dedup, {}, dedupe_key="dedup", priority=80)
+        queue.enqueue(session, JobType.series, {}, dedupe_key="series", priority=82)
     queue.set_progress(session, job, stats.walked, stats.walked)
     queue.complete(session, job)
     session.commit()
@@ -897,6 +898,20 @@ def handle_dedup(session: Session, job: Job) -> None:
     log.info("dedup: %s", result)
 
 
+# --------------------------------------------------------------------- series
+
+
+def handle_series(session: Session, job: Job) -> None:
+    """Find picture series (comic pages, multi-page posts) in folders that gained files."""
+    from ..pipeline.series import detect_series
+
+    payload: dict[str, Any] = job.payload or {}
+    result = detect_series(session, everything=bool(payload.get("all")), job=job)
+    queue.complete(session, job)
+    session.commit()
+    log.info("series: %s", result)
+
+
 # --------------------------------------------------------------------- stats
 
 
@@ -977,6 +992,58 @@ def handle_resolve_duplicates(session: Session, job: Job) -> None:
     )
 
 
+# --------------------------------------------------------------------- reverse search
+
+
+def _skip_job(session: Session, job: Job, reason: str) -> None:
+    """Finish a job that must not (or need not) run, saying why."""
+    job.status = JobStatus.cancelled
+    job.error = reason[:4000]
+    job.finished_at = dt.datetime.now(dt.UTC)
+    session.flush()
+
+
+def handle_saucenao(session: Session, job: Job) -> None:
+    """Reverse-search one picture on SauceNAO (queued from a grid selection).
+
+    Limits never fail a job: a cool-down sends it, and every search queued behind it, back
+    to the queue until the cool-down ends. Switching the feature off, a rejected key or a
+    picture that may not be sent ends the job without uploading anything.
+    """
+    from ..pipeline import saucenao
+
+    payload = job.payload or {}
+    image = session.get(Image, int(payload.get("image_id") or 0))
+    if image is None:
+        _skip_job(session, job, "the picture is gone")
+        return
+    if not payload.get("refresh") and saucenao.cached(session, image.id) is not None:
+        queue.complete(session, job)
+        return
+    try:
+        saucenao.search_image(session, image)
+    except saucenao.SauceNaoError as exc:
+        if exc.kind in saucenao.WAIT_KINDS:
+            active = saucenao.cooldown(session)
+            until = (
+                dt.datetime.fromisoformat(str(active["until"]))
+                if active
+                else dt.datetime.now(dt.UTC) + dt.timedelta(seconds=30)
+            )
+            saucenao.defer_queued(session, until)
+            queue.release(session, job)
+            job.run_after = until
+            job.error = f"waiting: {exc.message}"
+            return
+        if exc.kind == "unavailable":
+            raise StageError(exc.message) from None  # retried with backoff
+        _skip_job(session, job, exc.message)
+        if exc.kind in ("disabled", "no_key", "bad_key"):
+            saucenao.cancel_queued(session, exc.message)
+        return
+    queue.complete(session, job)
+
+
 HANDLERS: dict[str, Callable[[Session, Job], None]] = {
     JobType.scan.value: handle_scan,
     JobType.rescan.value: handle_scan,
@@ -992,6 +1059,8 @@ HANDLERS: dict[str, Callable[[Session, Job], None]] = {
     JobType.dedup.value: handle_dedup,
     JobType.stats.value: handle_stats,
     JobType.resolve_duplicates.value: handle_resolve_duplicates,
+    JobType.series.value: handle_series,
+    JobType.saucenao.value: handle_saucenao,
 }
 
 
