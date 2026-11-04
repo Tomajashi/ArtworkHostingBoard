@@ -1,0 +1,143 @@
+import { expect, type Page, test } from "@playwright/test";
+import { mockApi, type MockState } from "./mock-api";
+
+const item = (id: number) => ({
+  id, path: `/library/art/${id}.png`, width: 800, height: 1200, rating: "general", favorite: false,
+  person_count: 0, dup_group: null, missing: false, size_bytes: 1000, format: "png",
+});
+
+const MATCHES = [
+  {
+    index_id: 9, index: "Danbooru", similarity: 93.5, thumbnail: null, hidden: false,
+    urls: ["https://danbooru.donmai.us/posts/1", "https://www.pixiv.net/artworks/2"], title: "", author: "artist a",
+    author_url: null, characters: "rem (re:zero)", material: "re:zero", source: "",
+  },
+  {
+    index_id: 39, index: "ArtStation", similarity: 61.9, thumbnail: null, hidden: false,
+    urls: ["https://www.artstation.com/artwork/x"], title: "unrelated", author: "someone",
+    author_url: "https://www.artstation.com/someone", characters: "", material: "", source: "",
+  },
+];
+
+type Sauce = { enabled: boolean; consented: boolean; searched: boolean; refuse?: string };
+
+/** A six-image library plus a stateful SauceNAO backend. */
+async function setup(page: Page, state: MockState, sauce: Sauce) {
+  await page.route("**/api/search?**", (route) =>
+    route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({ items: [1, 2, 3, 4, 5, 6].map(item), total: 6, next_cursor: null, parsed_warnings: [], seed: null, limit: 90 }),
+    }),
+  );
+  await page.route(/\/api\/images\/\d+\?/, (route) => {
+    const id = Number(new URL(route.request().url()).pathname.split("/").pop());
+    return route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        ...item(id), tags: {}, suggested_tags: {}, detections: [], collections: [], similar: [], versions: [], exif: {},
+        paths: [{ path: `/library/art/${id}.png`, flag: "ok", size_bytes: 1000, mtime: 1, error: null }],
+        tag_model: "wd", detect_model: null,
+      }),
+    });
+  });
+  await page.route("**/api/saucenao/status", (route) =>
+    route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        enabled: sauce.enabled, key_configured: true, consented_at: sauce.consented ? "2026-11-04T10:00:00Z" : null,
+        max_rating: "sensitive", min_similarity: 80, upload_size: 256, cooldown: null,
+        quota: sauce.searched ? { short_limit: 4, long_limit: 100, short_remaining: 3, long_remaining: 99, at: "2026-11-04T10:01:00Z" } : null,
+      }),
+    }),
+  );
+  await page.route("**/api/saucenao/consent", (route) => {
+    state.calls.push({ method: "POST", path: "/api/saucenao/consent", body: null });
+    sauce.consented = true;
+    return route.fulfill({ contentType: "application/json", body: JSON.stringify({ consented_at: "2026-11-04T10:00:00Z" }) });
+  });
+  await page.route(/\/api\/images\/\d+\/saucenao/, (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    state.calls.push({ method: req.method(), path: url.pathname.replace(/^.*?(?=\/api\/)/, "") + url.search, body: null });
+    const found = { status: "ok", results: MATCHES, searched_at: "2026-11-04T10:01:00Z", top_similarity: 93.5 };
+    if (req.method() === "POST") {
+      if (sauce.refuse)
+        return route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ detail: sauce.refuse, kind: "not_allowed" }) });
+      sauce.searched = true;
+      return route.fulfill({ contentType: "application/json", body: JSON.stringify(found) });
+    }
+    const none = { status: "none", results: [], searched_at: null, top_similarity: null };
+    return route.fulfill({ contentType: "application/json", body: JSON.stringify(sauce.searched ? found : none) });
+  });
+}
+
+async function openThird(page: Page) {
+  await page.goto("/#/library");
+  await page.locator(".art-card").nth(2).click();
+  await expect(page.getByRole("dialog", { name: "Image 3" })).toBeVisible();
+}
+
+test("find a picture's source from the detail view; consent is asked once", async ({ page }) => {
+  const state = await mockApi(page);
+  await setup(page, state, { enabled: true, consented: false, searched: false });
+  await openThird(page);
+
+  const panel = page.locator(".sources");
+  await expect(panel.getByRole("heading", { name: "Source (SauceNAO)" })).toBeVisible();
+  await panel.getByRole("button", { name: "Find source" }).click();
+
+  const consent = page.getByRole("dialog", { name: "Send pictures to SauceNAO" });
+  await expect(consent).toContainText("256 px thumbnail");
+  await expect(consent).toContainText("rated above “sensitive” are never sent");
+  await consent.getByRole("button", { name: "Send and search" }).click();
+  await expect(consent).toBeHidden();
+  await expect(page.getByRole("dialog", { name: "Image 3" })).toBeVisible(); // the detail view stays open
+
+  await expect(panel).toContainText("93.5% re:zero");
+  await expect(panel).toContainText("Danbooru · artist a");
+  await expect(panel).toContainText("rem (re:zero)");
+  await expect(panel.getByRole("link", { name: "danbooru.donmai.us" })).toHaveAttribute("href", "https://danbooru.donmai.us/posts/1");
+  await expect(panel.getByRole("link", { name: "pixiv.net" })).toBeVisible();
+  await expect(panel.locator("summary")).toHaveText("1 weak match (below 80%)");
+  await expect(panel.getByText("unrelated")).toBeHidden(); // weak matches start folded
+  await expect(panel).toContainText("99 of 100 searches left today");
+  expect(state.calls.filter((c) => c.method === "POST").map((c) => c.path)).toEqual(["/api/saucenao/consent", "/api/images/3/saucenao"]);
+
+  // consent is remembered: searching again goes straight to SauceNAO
+  await panel.getByRole("button", { name: "Search again" }).click();
+  await expect.poll(() => state.calls.filter((c) => c.method === "POST").length).toBe(3);
+  expect(state.calls.at(-1)?.path).toBe("/api/images/3/saucenao?refresh=true");
+  await expect(page.getByRole("dialog", { name: "Send pictures to SauceNAO" })).toBeHidden();
+});
+
+test("cancelling the consent dialog sends nothing", async ({ page }) => {
+  const state = await mockApi(page);
+  await setup(page, state, { enabled: true, consented: false, searched: false });
+  await openThird(page);
+  await page.locator(".sources").getByRole("button", { name: "Find source" }).click();
+  const consent = page.getByRole("dialog", { name: "Send pictures to SauceNAO" });
+  await page.keyboard.press("Escape");
+  await expect(consent).toBeHidden();
+  await expect(page.getByRole("dialog", { name: "Image 3" })).toBeVisible(); // Escape closed only the dialog
+  expect(state.calls.filter((c) => c.method === "POST")).toEqual([]);
+});
+
+test("a refused search shows the board's reason", async ({ page }) => {
+  const state = await mockApi(page);
+  await setup(page, state, {
+    enabled: true, consented: true, searched: false,
+    refuse: "This picture is rated explicit; only pictures rated up to sensitive are sent to SauceNAO.",
+  });
+  await openThird(page);
+  await page.locator(".sources").getByRole("button", { name: "Find source" }).click();
+  await expect(page.getByRole("status")).toContainText("This picture is rated explicit");
+});
+
+test("nothing about SauceNAO shows while it is switched off", async ({ page }) => {
+  const state = await mockApi(page);
+  await setup(page, state, { enabled: false, consented: false, searched: false });
+  await openThird(page);
+  await expect(page.getByRole("dialog", { name: "Image 3" })).toContainText("Original");
+  await expect(page.locator(".sources")).toHaveCount(0);
+  expect(state.calls.some((c) => c.path.includes("/saucenao") && c.path.startsWith("/api/images"))).toBe(false);
+});

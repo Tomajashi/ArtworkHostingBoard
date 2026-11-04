@@ -88,6 +88,10 @@ renames. Series are separate from duplicate groups, which hold versions of one p
   UI shows worker status and the container healthcheck uses the file.
 - Scanning is polling (size + mtime) at `SCAN_INTERVAL_MINUTES`; see ADR 0005 for the
   NAS safety rails.
+- Reverse search (`pipeline/saucenao.py`, opt-in): the API uploads the cached grid
+  thumbnail to SauceNAO, stores the trimmed matches in `reverse_searches`, and keeps the
+  user's one-time consent, the last quota and any cool-down (rate limit, Cloudflare
+  refusal) in `settings_kv`. Unrated or too-explicit pictures and videos are never sent.
 
 ## Resource bounds
 

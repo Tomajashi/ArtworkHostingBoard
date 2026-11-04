@@ -1,0 +1,107 @@
+"""Reverse image search on SauceNAO: status, one-time consent, search one image.
+
+Every search uploads the image's grid thumbnail to saucenao.com, so the feature is off
+until switched on in Settings, and searching needs the user's recorded consent.
+"""
+
+from __future__ import annotations
+
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
+from sqlalchemy.orm import Session
+
+from ..db import get_session
+from ..pipeline import saucenao
+from ..pipeline.saucenao import SauceNaoError
+from ..settings import settings
+from ..tasks.handlers import StageError
+from .routes_library import get_image_or_404
+
+router = APIRouter(tags=["saucenao"])
+Db = Annotated[Session, Depends(get_session)]
+
+# SauceNaoError.kind -> HTTP status
+STATUS_FOR = {
+    "disabled": 409,
+    "no_key": 409,
+    "consent": 409,
+    "not_allowed": 403,
+    "cooling_down": 429,
+    "rate_limited": 429,
+    "daily_limit": 429,
+    "blocked": 503,
+    "bad_key": 502,
+    "bad_image": 422,
+    "unavailable": 502,
+}
+
+
+def error_response(exc: SauceNaoError) -> JSONResponse:
+    headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+    return JSONResponse(
+        status_code=STATUS_FOR.get(exc.kind, 502),
+        content={"detail": exc.message, "kind": exc.kind, "retry_after": exc.retry_after},
+        headers=headers,
+    )
+
+
+@router.get("/api/saucenao/status")
+def status(session: Db) -> dict[str, Any]:
+    """What the UI needs to offer a search. Never includes the key itself."""
+    return {
+        "enabled": settings.saucenao_enabled,
+        "key_configured": bool(settings.saucenao_api_key.strip()),
+        "consented_at": saucenao.consented_at(session),
+        "max_rating": settings.saucenao_max_rating,
+        "min_similarity": settings.saucenao_min_similarity,
+        "upload_size": settings.thumb_size,
+        "quota": saucenao.last_quota(session),
+        "cooldown": saucenao.cooldown(session),
+    }
+
+
+@router.post("/api/saucenao/consent")
+def consent(session: Db) -> dict[str, Any]:
+    stamp = saucenao.record_consent(session)
+    session.commit()
+    return {"consented_at": stamp}
+
+
+@router.get("/api/images/{image_id}/saucenao")
+def image_result(session: Db, image_id: int) -> dict[str, Any]:
+    get_image_or_404(session, image_id)
+    return saucenao.result_out(saucenao.cached(session, image_id))
+
+
+@router.post("/api/images/{image_id}/saucenao")
+def search_image(
+    session: Db,
+    image_id: int,
+    refresh: Annotated[bool, Query(description="search again even when cached")] = False,
+):
+    image = get_image_or_404(session, image_id)
+    if not refresh:
+        row = saucenao.cached(session, image_id)
+        if row is not None:
+            return saucenao.result_out(row)
+    try:
+        saucenao.check_ready(session)
+        if not saucenao.consented_at(session):
+            raise SauceNaoError(
+                "consent", "Confirm once that pictures may be sent to SauceNAO before searching."
+            )
+        row = saucenao.search_image(session, image)
+    except SauceNaoError as exc:
+        session.commit()  # keep the cool-down a refusal may have started
+        return error_response(exc)
+    except StageError as exc:
+        raise HTTPException(status_code=410, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"thumbnail failed: {exc}") from exc
+    session.commit()
+    return saucenao.result_out(row)
+
+
+__all__ = ["router"]

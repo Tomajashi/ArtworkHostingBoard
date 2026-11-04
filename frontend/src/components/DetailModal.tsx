@@ -19,6 +19,7 @@ import { useNotice } from "../notice";
 import { href, searchFor } from "../router";
 import { useSafeMode } from "../safe";
 import { DeleteDialog } from "./DeleteDialog";
+import { SourcesPanel } from "./SauceNao";
 import { TagInput } from "./TagInput";
 
 type Box = { x: number; y: number; w: number; h: number };
@@ -398,6 +399,7 @@ export function DetailModal({
                   </div>
                 )}
               </div>
+              {!isVideo && <SourcesPanel imageId={id} />}
               {data.versions.length > 0 && (
                 <Strip title={`Other versions (${data.versions.length})`} ids={data.versions} onPick={onNavigate} />
               )}

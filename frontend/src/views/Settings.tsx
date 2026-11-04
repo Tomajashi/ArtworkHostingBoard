@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api, del, formatBytes, post } from "../api";
 import { useNotice } from "../notice";
+import { quotaText, useSauceStatus } from "../components/SauceNao";
 import { useSafeMode } from "../safe";
 import { LibraryPanel } from "./LibrarySettings";
 
@@ -23,6 +24,7 @@ const GROUPS: Array<[string, string[]]> = [
   ["Videos", ["video_sample_frames"]],
   ["NAS & performance", ["scan_interval_minutes", "scan_threads", "scan_io_pause_ms", "scan_missing_guard", "worker_throttle_ms", "batch_images", "onnx_threads", "use_gpu"]],
   ["Display", ["safe_rating_ceiling", "safe_mode_default", "safe_mode_style", "thumb_size", "preview_size", "page_size_default", "page_size_max", "dedup_max_distance"]],
+  ["Reverse search", ["saucenao_max_rating", "saucenao_min_similarity"]],
 ];
 
 type Calibration = {
@@ -66,6 +68,7 @@ export function Settings() {
       <SystemPanel />
       <LibraryPanel />
       <DisplayPanel />
+      <ReverseSearchPanel />
       <CalibrationPanel />
       <Tunables />
       <RulesPanel />
@@ -116,6 +119,60 @@ function DisplayPanel() {
           <option value="blur">blur (click to reveal)</option>
         </select>
       </label>
+    </div>
+  );
+}
+
+function ReverseSearchPanel() {
+  const qc = useQueryClient();
+  const notice = useNotice();
+  const status = useSauceStatus();
+  const toggle = useMutation({
+    mutationFn: (on: boolean) => api("/api/settings", { method: "PUT", json: { values: { saucenao_enabled: on } } }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["saucenao-status"] });
+      void qc.invalidateQueries({ queryKey: ["settings"] });
+    },
+    onError: (e) => notice(e.message),
+  });
+  const s = status.data;
+  if (!s) return null;
+  return (
+    <div className="panel">
+      <h2>Reverse search (SauceNAO)</h2>
+      <p className="muted">
+        Finds where a picture was posted (pixiv, Danbooru, Twitter…) from its detail view. Each search uploads the picture's {s.upload_size} px
+        thumbnail to saucenao.com, an outside service; the original never leaves the NAS. Pictures rated above “{s.max_rating}” are never sent
+        (Tuning → Reverse search).
+      </p>
+      {!s.key_configured && (
+        <p className="warning-box">
+          No API key: add <code>SAUCENAO_API_KEY=…</code> to <code>.env</code> and restart the board.
+        </p>
+      )}
+      <label className="check-row">
+        <input
+          type="checkbox"
+          checked={s.enabled}
+          disabled={toggle.isPending || (!s.enabled && !s.key_configured)}
+          onChange={(e) => toggle.mutate(e.target.checked)}
+        />{" "}
+        Allow searching on SauceNAO
+      </label>
+      <dl className="kv">
+        <dt>Consent</dt>
+        <dd>{s.consented_at ? `given ${new Date(s.consented_at).toLocaleString()}` : "asked before the first search"}</dd>
+        <dt>Searches</dt>
+        <dd>{quotaText(s.quota) ?? "known after the first search"}</dd>
+        {s.cooldown && (
+          <>
+            <dt>Paused</dt>
+            <dd>
+              {s.cooldown.message} (until {new Date(s.cooldown.until).toLocaleTimeString()})
+            </dd>
+          </>
+        )}
+      </dl>
     </div>
   );
 }

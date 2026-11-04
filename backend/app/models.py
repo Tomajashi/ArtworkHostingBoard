@@ -502,6 +502,24 @@ class SavedSearch(Base):
     )
 
 
+class ReverseSearch(Base):
+    """Latest reverse image search of one image on an outside service (SauceNAO).
+
+    Only successful searches are stored; ``results`` holds the trimmed matches
+    (see pipeline/saucenao.py), best first.
+    """
+
+    __tablename__ = "reverse_searches"
+    __table_args__ = (UniqueConstraint("image_id", "provider", name="uq_reverse_search"),)
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True)
+    image_id: Mapped[int] = mapped_column(ForeignKey("images.id", ondelete="CASCADE"), index=True)
+    provider: Mapped[str] = mapped_column(String(32), default="saucenao")
+    top_similarity: Mapped[float | None] = mapped_column(Float)
+    results: Mapped[list[dict[str, Any]]] = mapped_column(JsonType, default=list)
+    searched_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class SettingKV(Base):
     """User-tunable settings that override env defaults at runtime (thresholds etc.)."""
 
@@ -538,6 +556,7 @@ __all__ = [
     "ImageScore",
     "ImageTag",
     "Job",
+    "ReverseSearch",
     "SavedSearch",
     "Series",
     "SeriesImage",
