@@ -61,6 +61,20 @@ export type ImageDetail = ImageItem & {
   paths: Array<{ path: string; client_path: string | null; flag: string; size_bytes: number; mtime: number; error: string | null }>;
   tag_model: string | null;
   detect_model: string | null;
+  series?: SeriesRef | null;
+};
+
+/** The series a picture is in: its page (1-based) and how many pages there are. */
+export type SeriesRef = { id: number; title: string; position: number; size: number };
+
+export type SeriesDetail = {
+  id: number;
+  title: string;
+  kind: "auto" | "manual";
+  custom_order: boolean;
+  size: number;
+  images: ImageItem[];
+  removed: ImageItem[];
 };
 
 export type ClusterItem = {
@@ -182,6 +196,8 @@ export async function api<T>(path: string, init?: RequestInit & { json?: unknown
 
 export const post = <T>(path: string, json?: unknown) => api<T>(path, { method: "POST", json: json ?? {} });
 export const del = <T>(path: string) => api<T>(path, { method: "DELETE" });
+export const put = <T>(path: string, json: unknown) => api<T>(path, { method: "PUT", json });
+export const patch = <T>(path: string, json: unknown) => api<T>(path, { method: "PATCH", json });
 
 export const thumbUrl = (id: number, size = 256) => url(`/thumbs/${id}/${size}`);
 export const cropUrl = (imageId: number, detectionId: number, size = 224) =>

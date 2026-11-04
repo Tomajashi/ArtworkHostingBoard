@@ -1,0 +1,278 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import { api, del, ImageItem, patch, post, put, ratingAbove, SeriesDetail, thumbUrl } from "../api";
+import { useNotice } from "../notice";
+import { href, navigate } from "../router";
+import { useSafeMode } from "../safe";
+
+/** `ids` with `id` moved to index `to` (the others keep their order). */
+export function moveTo(ids: number[], id: number, to: number): number[] {
+  const rest = ids.filter((x) => x !== id);
+  rest.splice(Math.max(0, Math.min(to, rest.length)), 0, id);
+  return rest;
+}
+
+const fileName = (image: ImageItem) => image.path?.split(/[\\/]/).pop() ?? `#${image.id}`;
+
+/** One series, read top to bottom; "Arrange pages" reorders (drag or ↑ ↓) and takes pictures out. */
+export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, ids: number[]) => void }) {
+  const qc = useQueryClient();
+  const notice = useNotice();
+  const safe = useSafeMode();
+  const key = ["series", id];
+  const [arranging, setArranging] = useState(false);
+  const [title, setTitle] = useState<string | null>(null); // non-null while renaming
+  const [revealed, setRevealed] = useState<Set<number>>(new Set());
+  const [dragging, setDragging] = useState<number | null>(null);
+  const [over, setOver] = useState<number | null>(null);
+  const series = useQuery({ queryKey: key, queryFn: () => api<SeriesDetail>(`/api/series/${id}`) });
+
+  const show = (data: SeriesDetail) => {
+    qc.setQueryData(key, data);
+    void qc.invalidateQueries({ queryKey: ["image"] }); // "Series · 3/12" in the detail view
+  };
+  const reorder = useMutation({
+    mutationFn: (ids: number[]) => put<SeriesDetail>(`/api/series/${id}/order`, { image_ids: ids }),
+    // show the new order at once; quick ↑ ↓ clicks each send the whole order
+    onMutate: (ids) => {
+      const before = qc.getQueryData<SeriesDetail>(key);
+      if (before) {
+        const byId = new Map(before.images.map((image) => [image.id, image]));
+        const images = ids.map((i) => byId.get(i)).filter((image): image is ImageItem => Boolean(image));
+        qc.setQueryData<SeriesDetail>(key, { ...before, custom_order: true, images });
+      }
+      return { before };
+    },
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ["image"] }),
+    onError: (e, _ids, context) => {
+      if (context?.before) qc.setQueryData(key, context.before);
+      notice(e.message);
+    },
+  });
+  const takeOut = useMutation({
+    mutationFn: (ids: number[]) => post<SeriesDetail>(`/api/series/${id}/images/remove`, { image_ids: ids }),
+    onSuccess: (data) => {
+      show(data);
+      notice("Taken out of the series. The board remembers and won't add it back.");
+    },
+    onError: (e) => notice(e.message),
+  });
+  const putBack = useMutation({
+    mutationFn: (ids: number[]) => post<SeriesDetail>(`/api/series/${id}/images`, { image_ids: ids }),
+    onSuccess: (data) => {
+      show(data);
+      notice("Put back at the end of the series.");
+    },
+    onError: (e) => notice(e.message),
+  });
+  const rename = useMutation({
+    mutationFn: (value: string) => patch<SeriesDetail>(`/api/series/${id}`, { title: value }),
+    onSuccess: (data) => {
+      show(data);
+      setTitle(null);
+    },
+    onError: (e) => notice(e.message),
+  });
+  const dissolve = useMutation({
+    mutationFn: () => del(`/api/series/${id}`),
+    onSuccess: () => {
+      qc.removeQueries({ queryKey: key });
+      void qc.invalidateQueries({ queryKey: ["image"] });
+      notice("No longer a series. The pictures stay in your library.");
+      navigate("library");
+    },
+    onError: (e) => notice(e.message),
+  });
+
+  const d = series.data;
+  if (!d) return <section className="content">{series.isError ? <p className="error">{series.error.message}</p> : "Loading…"}</section>;
+  const ids = d.images.map((image) => image.id);
+  const covered = (image: ImageItem) => safe.enabled && ratingAbove(image.rating, safe.ceiling) && !revealed.has(image.id);
+  const move = (imageId: number, to: number) => {
+    if (to >= 0 && to < ids.length && ids.indexOf(imageId) !== to) reorder.mutate(moveTo(ids, imageId, to));
+  };
+  const endDrag = () => {
+    setDragging(null);
+    setOver(null);
+  };
+
+  return (
+    <section className="content series-view">
+      <a href={href("library")} className="back">
+        ‹ Library
+      </a>
+      <div className="section-heading">
+        <div className="series-heading">
+          <p className="eyebrow">SERIES · {d.kind === "auto" ? "FOUND BY THE BOARD" : "MADE BY HAND"}</p>
+          {title === null ? (
+            <h1>{d.title || "Untitled series"}</h1>
+          ) : (
+            <form
+              className="rename-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (title.trim()) rename.mutate(title.trim());
+              }}
+            >
+              <input value={title} onChange={(e) => setTitle(e.target.value)} aria-label="Series title" maxLength={256} autoFocus />
+              <button className="primary" disabled={!title.trim() || rename.isPending}>
+                Save
+              </button>
+              <button type="button" className="clear" onClick={() => setTitle(null)}>
+                Cancel
+              </button>
+            </form>
+          )}
+          <p>
+            {d.size} {d.size === 1 ? "picture" : "pictures"} ·{" "}
+            {d.custom_order ? "in your order" : "ordered by page number, then file date"}
+          </p>
+        </div>
+        <div className="button-row wrap">
+          {title === null && (
+            <button className="secondary" onClick={() => setTitle(d.title)}>
+              Rename
+            </button>
+          )}
+          <button className={`secondary${arranging ? " on" : ""}`} aria-pressed={arranging} onClick={() => setArranging(!arranging)}>
+            {arranging ? "Done arranging" : "Arrange pages"}
+          </button>
+          <button
+            className="secondary danger"
+            disabled={dissolve.isPending}
+            onClick={() => window.confirm("These pictures are not a series? They stay in your library; only the grouping goes.") && dissolve.mutate()}
+          >
+            Not a series
+          </button>
+        </div>
+      </div>
+      {d.size < 2 && <p className="muted">Fewer than two pictures are left, so this series no longer shows on its pictures.</p>}
+
+      {!arranging && (
+        <div className="series-pages">
+          {d.images.map((image, index) => {
+            const hidden = covered(image);
+            if (hidden && safe.style === "hide")
+              return (
+                <p key={image.id} className="series-page-hidden muted" data-testid="series-page">
+                  Page {index + 1} is hidden by safe mode.
+                </p>
+              );
+            return (
+              <figure className="series-page" key={image.id} data-testid="series-page">
+                <button
+                  className="series-page-open"
+                  aria-label={hidden ? `Reveal page ${index + 1}` : `Open page ${index + 1}`}
+                  onClick={() => (hidden ? setRevealed(new Set([...revealed, image.id])) : onOpen(image.id, ids))}
+                >
+                  <img
+                    src={thumbUrl(image.id, 1280)}
+                    alt={`Page ${index + 1}`}
+                    loading="lazy"
+                    className={hidden ? "blurred" : ""}
+                    style={{ aspectRatio: `${image.width} / ${image.height}` }}
+                  />
+                  {hidden && <span className="blur-cover big">{image.rating} · click to reveal</span>}
+                </button>
+                <figcaption>
+                  <b>
+                    {index + 1} / {d.size}
+                  </b>
+                  <span className="series-page-name" title={image.path ?? undefined}>
+                    {fileName(image)}
+                  </span>
+                  <button className="link danger" disabled={takeOut.isPending} onClick={() => takeOut.mutate([image.id])}>
+                    Take out
+                  </button>
+                </figcaption>
+              </figure>
+            );
+          })}
+        </div>
+      )}
+
+      {arranging && (
+        <>
+          <p className="muted series-hint">
+            Drag a page onto another to move it there, or use ↑ ↓. ✕ takes a picture out of the series; the board remembers and won&apos;t add it back.
+          </p>
+          <div className="simple-grid series-arrange">
+            {d.images.map((image, index) => {
+              const blurred = safe.enabled && ratingAbove(image.rating, safe.ceiling);
+              return (
+                <div
+                  key={image.id}
+                  className={`art-card series-card${dragging === image.id ? " dragging" : ""}${over === image.id && dragging !== image.id ? " drop-target" : ""}`}
+                  data-testid="series-card"
+                  draggable
+                  onDragStart={(event) => {
+                    setDragging(image.id);
+                    event.dataTransfer.effectAllowed = "move";
+                    event.dataTransfer.setData("text/plain", String(image.id));
+                  }}
+                  onDragOver={(event) => {
+                    event.preventDefault();
+                    if (over !== image.id) setOver(image.id);
+                  }}
+                  onDragLeave={() => setOver((now) => (now === image.id ? null : now))}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    const from = Number(event.dataTransfer.getData("text/plain")) || dragging;
+                    if (from && from !== image.id) move(from, index);
+                    endDrag();
+                  }}
+                  onDragEnd={endDrag}
+                >
+                  <button className="char-pic-open" title={image.path ?? `Image ${image.id}`} onClick={() => onOpen(image.id, ids)}>
+                    <img loading="lazy" src={thumbUrl(image.id)} alt={`Page ${index + 1}`} draggable={false} className={blurred ? "blurred" : ""} />
+                  </button>
+                  <span className="series-card-number">{index + 1}</span>
+                  <div className="char-pic-actions">
+                    <button className="secondary" aria-label={`Move page ${index + 1} up`} disabled={index === 0} onClick={() => move(image.id, index - 1)}>
+                      ↑
+                    </button>
+                    <button
+                      className="secondary"
+                      aria-label={`Move page ${index + 1} down`}
+                      disabled={index === ids.length - 1}
+                      onClick={() => move(image.id, index + 1)}
+                    >
+                      ↓
+                    </button>
+                    <button
+                      className="secondary danger"
+                      aria-label={`Take page ${index + 1} out of the series`}
+                      title="Not part of this series"
+                      disabled={takeOut.isPending}
+                      onClick={() => takeOut.mutate([image.id])}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
+
+      {d.removed.length > 0 && (
+        <details className={`series-removed${arranging ? " wide" : ""}`}>
+          <summary>Taken out ({d.removed.length}): the board won&apos;t add these back</summary>
+          <div className="series-removed-row">
+            {d.removed.map((image) => (
+              <div key={image.id} className="series-removed-item">
+                <button onClick={() => onOpen(image.id, [])} title={image.path ?? undefined}>
+                  <img loading="lazy" src={thumbUrl(image.id)} alt={`Picture ${image.id}`} />
+                </button>
+                <button className="link" disabled={putBack.isPending} onClick={() => putBack.mutate([image.id])}>
+                  Put back
+                </button>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+    </section>
+  );
+}

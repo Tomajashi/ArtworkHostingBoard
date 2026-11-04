@@ -100,6 +100,15 @@ class ImageOut(ORMModel):
     duration_ms: int | None = None
 
 
+class SeriesRef(BaseModel):
+    """The series a picture is in: where it sits (1-based) and how many pages there are."""
+
+    id: int
+    title: str
+    position: int
+    size: int
+
+
 class ImageDetail(ImageOut):
     tags: dict[str, list[TagRef]] = Field(default_factory=dict)
     suggested_tags: dict[str, list[TagRef]] = Field(default_factory=dict)
@@ -109,6 +118,7 @@ class ImageDetail(ImageOut):
     similar: list[int] = Field(default_factory=list)
     exif: dict[str, str] = Field(default_factory=dict)
     paths: list[dict[str, Any]] = Field(default_factory=list)
+    series: SeriesRef | None = None
 
 
 class SearchResponse(BaseModel):
@@ -120,6 +130,34 @@ class SearchResponse(BaseModel):
     next_cursor: str | None = None
     limit: int
     seed: int | None = None
+
+
+# --------------------------------------------------------------------------- series
+
+
+class SeriesOut(BaseModel):
+    id: int
+    title: str
+    kind: str
+    custom_order: bool = False
+    size: int
+    images: list[ImageOut] = Field(default_factory=list)  # in reading order
+    removed: list[ImageOut] = Field(default_factory=list)  # taken out by hand, kept out
+    created_at: dt.datetime | None = None
+    updated_at: dt.datetime | None = None
+
+
+class SeriesCreateInput(BaseModel):
+    image_ids: list[int] = Field(min_length=2, max_length=2000)
+    title: str | None = Field(default=None, max_length=256)
+
+
+class SeriesImagesInput(BaseModel):
+    image_ids: list[int] = Field(min_length=1, max_length=2000)
+
+
+class SeriesPatch(BaseModel):
+    title: str = Field(min_length=1, max_length=256)
 
 
 # --------------------------------------------------------------------------- characters

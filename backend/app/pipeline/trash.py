@@ -24,6 +24,7 @@ from ..enums import PathFlag, TagCategory, TagSource, TagStatus
 from ..models import CollectionImage, Image, ImagePath, ImageTag, Tag
 from ..settings import settings
 from . import tags as tag_layer
+from .series import transfer_membership
 
 log = logging.getLogger(__name__)
 
@@ -204,7 +205,8 @@ def _refresh_trashed_state(session: Session, image: Image, now: dt.datetime) -> 
 
 
 def merge_metadata(session: Session, source: Image, target: Image) -> int:
-    """Keep what a human added to the copy being deleted: tags, favourite, collections."""
+    """Keep what a human added to the copy being deleted: tags, favourite, collections and
+    its page in a series."""
     added = 0
     rows = session.execute(
         select(ImageTag.tag_id, ImageTag.source).where(
@@ -230,6 +232,7 @@ def merge_metadata(session: Session, source: Image, target: Image) -> int:
         if collection_id not in have:
             session.add(CollectionImage(collection_id=collection_id, image_id=target.id))
     session.flush()
+    transfer_membership(session, source.id, target.id)
     return added
 
 
