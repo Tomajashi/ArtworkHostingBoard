@@ -110,6 +110,50 @@ test("find a picture's source from the detail view; consent is asked once", asyn
   await expect(page.getByRole("dialog", { name: "Send pictures to SauceNAO" })).toBeHidden();
 });
 
+test("a strong match offers its tags; one click adds one to the picture", async ({ page }) => {
+  const state = await mockApi(page);
+  await setup(page, state, { enabled: true, consented: true, searched: true });
+  const added = new Set<string>();
+  const offer = (category: string, name: string, extra: Record<string, unknown>) => ({
+    category, name, tag_id: null, pictures: 0, booru: true, from: "Danbooru", similarity: 93.5,
+    on_image: added.has(`${category}:${name}`), ...extra,
+  });
+  await page.route(/\/api\/images\/\d+\/saucenao/, (route) =>
+    route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        status: "ok", results: MATCHES, searched_at: "2026-11-04T10:01:00Z", top_similarity: 93.5,
+        offers: [
+          offer("artist", "artist_a", { tag_id: 5, pictures: 12 }),
+          offer("artist", "someone", { booru: false, from: "pixiv", similarity: 85 }),
+          offer("character", "rem_(re:zero)", { tag_id: 7, pictures: 40, on_image: true }),
+          offer("series", "re:zero_kara_hajimeru_isekai_seikatsu", {}),
+        ],
+      }),
+    }),
+  );
+  await page.route(/\/api\/images\/\d+\/tags$/, (route) => {
+    const body = route.request().postDataJSON() as { name: string; category: string };
+    state.calls.push({ method: "POST", path: new URL(route.request().url()).pathname, body });
+    added.add(`${body.category}:${body.name}`);
+    return route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ image_id: 3, tag_id: 5, name: body.name }) });
+  });
+  await openThird(page);
+
+  const offers = page.getByLabel("Tags from the matches");
+  await expect(offers.getByRole("button", { name: "+ artist: artist a" })).toBeVisible();
+  await expect(offers.getByText("✓ rem (re:zero)")).toBeVisible(); // already on the picture: nothing to add
+  await expect(offers.getByRole("button", { name: "+ series: re:zero kara hajimeru isekai seikatsu (new)" })).toBeVisible();
+  const unsure = offers.getByRole("button", { name: "+ artist: someone (new)" });
+  await expect(unsure).toHaveClass(/unsure/); // a pixiv display name, not a booru tag
+  await expect(unsure).toHaveAttribute("title", /not a booru tag/);
+
+  await offers.getByRole("button", { name: "+ artist: artist a" }).click();
+  await expect(offers.getByText("✓ artist a")).toBeVisible();
+  expect(state.calls.find((c) => c.path === "/api/images/3/tags")?.body).toEqual({ name: "artist_a", category: "artist" });
+  expect(state.calls.filter((c) => c.path === "/api/images/3/tags")).toHaveLength(1); // nothing else was added
+});
+
 test("cancelling the consent dialog sends nothing", async ({ page }) => {
   const state = await mockApi(page);
   await setup(page, state, { enabled: true, consented: false, searched: false });

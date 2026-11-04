@@ -95,7 +95,9 @@ renames. Series are separate from duplicate groups, which hold versions of one p
   A grid selection becomes one `saucenao` job per picture (capped at the searches left
   today), run by a worker loop of its own; a cool-down moves every queued search to its
   end, and switching the feature off cancels them. `source:found|none|searched` searches
-  the results.
+  the results. Strong booru matches offer their artist, characters and series (Danbooru
+  names, resolved through aliases and merges) as one-click manual tags; other sites only
+  offer the author's display name, marked as such. Nothing is tagged automatically.
 
 ## Resource bounds
 

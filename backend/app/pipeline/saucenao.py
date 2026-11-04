@@ -29,11 +29,12 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from .. import __version__
-from ..enums import JobStatus, JobType
-from ..models import Image, Job, ReverseSearch, SettingKV, utcnow
+from ..enums import JobStatus, JobType, TagCategory, TagStatus
+from ..models import Image, ImageTag, Job, ReverseSearch, SettingKV, Tag, TagAlias, utcnow
 from ..search.query import RATING_LEVELS
 from ..settings import settings
 from . import queue
+from .tags import canonical_name
 
 log = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO line carries the key
@@ -99,6 +100,10 @@ INDEX_NAMES = {
     43: "Kemono",
     44: "Skeb",
 }
+# Indexes whose creator / characters / material are booru tags (Danbooru's vocabulary).
+BOORU_INDEXES = frozenset({9, 12, 25, 26, 27, 28, 29, 30})
+# Booru "copyright" values that are not a series.
+NOT_A_SERIES_MATERIAL = frozenset({"original", "copyright_request", "various"})
 AUTHOR_FIELDS = (
     "member_name",
     "author_name",
@@ -452,14 +457,101 @@ def cached(session: Session, image_id: int) -> ReverseSearch | None:
     ).scalar_one_or_none()
 
 
-def result_out(row: ReverseSearch | None) -> dict[str, Any]:
+def _names(value: str) -> list[str]:
+    return [n for n in (canonical_name(part) for part in re.split(r"[,\n]", value or "")) if n]
+
+
+def _existing_tag(session: Session, name: str, category: TagCategory) -> Tag | None:
+    """The board's tag for this name: exact, else an alias, following merges."""
+    tag = session.execute(
+        select(Tag).where(Tag.name == name, Tag.category == category)
+    ).scalar_one_or_none()
+    if tag is None:
+        tag = session.execute(
+            select(Tag)
+            .join(TagAlias, TagAlias.tag_id == Tag.id)
+            .where(TagAlias.alias == name, Tag.category == category)
+            .limit(1)
+        ).scalar_one_or_none()
+    seen: set[int] = set()
+    while tag is not None and tag.merged_into_id and tag.id not in seen:
+        seen.add(tag.id)
+        tag = session.get(Tag, tag.merged_into_id)
+    return tag
+
+
+def tag_offers(session: Session, image_id: int, results: list[dict[str, Any]]) -> list[dict]:
+    """Tags the strong matches suggest for this image, for the user to add with one click.
+
+    Booru matches name the artist, characters and series in Danbooru's vocabulary, which
+    is the board's own (WD14 uses it); other sites only give the author's display name,
+    so those offers say so (``booru`` false). Nothing is ever added automatically.
+    """
+    offers: dict[tuple[str, str], dict[str, Any]] = {}
+    for match in results:
+        if match.get("similarity", 0) < settings.saucenao_min_similarity:
+            continue
+        booru = match.get("index_id") in BOORU_INDEXES
+        pairs: list[tuple[TagCategory, str]] = []
+        if booru:
+            pairs += [(TagCategory.artist, n) for n in _names(match.get("author", ""))]
+            pairs += [(TagCategory.character, n) for n in _names(match.get("characters", ""))]
+            pairs += [
+                (TagCategory.series, n)
+                for n in _names(match.get("material", ""))
+                if n not in NOT_A_SERIES_MATERIAL
+            ]
+        elif match.get("author"):
+            name = canonical_name(str(match["author"]).lstrip("@"))
+            if name:
+                pairs.append((TagCategory.artist, name))
+        for category, name in pairs:
+            tag = _existing_tag(session, name, category)
+            key = (category.value, tag.name if tag else name)
+            if key in offers:
+                continue
+            offers[key] = {
+                "category": category.value,
+                "name": key[1],
+                "tag_id": tag.id if tag else None,
+                "pictures": tag.count.confirmed if tag is not None and tag.count else 0,
+                "booru": booru,
+                "from": match.get("index"),
+                "similarity": match.get("similarity"),
+            }
+    tag_ids = [o["tag_id"] for o in offers.values() if o["tag_id"] is not None]
+    on_image = set(
+        session.execute(
+            select(ImageTag.tag_id).where(
+                ImageTag.image_id == image_id,
+                ImageTag.tag_id.in_(tag_ids),
+                ImageTag.status == TagStatus.confirmed,
+            )
+        ).scalars()
+    )
+    order = {"artist": 0, "character": 1, "series": 2}
+    out = sorted(offers.values(), key=lambda o: (order[o["category"]], -(o["similarity"] or 0)))
+    for offer in out:
+        offer["on_image"] = offer["tag_id"] in on_image
+    return out
+
+
+def result_out(session: Session, row: ReverseSearch | None) -> dict[str, Any]:
     if row is None:
-        return {"status": "none", "results": [], "searched_at": None, "top_similarity": None}
+        return {
+            "status": "none",
+            "results": [],
+            "searched_at": None,
+            "top_similarity": None,
+            "offers": [],
+        }
+    results = row.results or []
     return {
         "status": "ok",
-        "results": row.results or [],
+        "results": results,
         "searched_at": row.searched_at,
         "top_similarity": row.top_similarity,
+        "offers": tag_offers(session, row.image_id, results),
     }
 
 
@@ -603,6 +695,7 @@ __all__ = [
     "record_consent",
     "refusal",
     "result_out",
+    "tag_offers",
     "search",
     "search_image",
 ]

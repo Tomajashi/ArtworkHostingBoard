@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { api, post } from "../api";
+import { api, post, pretty } from "../api";
 import { useNotice } from "../notice";
 
 export type SauceStatus = {
@@ -41,7 +41,25 @@ export type SauceMatch = {
   source: string;
 };
 
-type SauceResult = { status: "none" | "ok"; results: SauceMatch[]; searched_at: string | null; top_similarity: number | null };
+/** A tag a strong match suggests; `booru` false means a display name from another site. */
+export type TagOffer = {
+  category: "artist" | "character" | "series";
+  name: string;
+  tag_id: number | null;
+  pictures: number;
+  booru: boolean;
+  from: string;
+  similarity: number;
+  on_image: boolean;
+};
+
+type SauceResult = {
+  status: "none" | "ok";
+  results: SauceMatch[];
+  searched_at: string | null;
+  top_similarity: number | null;
+  offers: TagOffer[];
+};
 
 export const useSauceStatus = () =>
   useQuery({ queryKey: ["saucenao-status"], queryFn: () => api<SauceStatus>("/api/saucenao/status") });
@@ -88,6 +106,15 @@ export function SourcesPanel({ imageId }: { imageId: number }) {
       void qc.invalidateQueries({ queryKey: ["saucenao-status"] });
     },
   });
+  const addTag = useMutation({
+    mutationFn: (offer: TagOffer) => post(`/api/images/${imageId}/tags`, { name: offer.name, category: offer.category }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["saucenao", imageId] });
+      void qc.invalidateQueries({ queryKey: ["image", imageId] });
+      void qc.invalidateQueries({ queryKey: ["search"] });
+    },
+    onError: (e) => notice(e.message),
+  });
   useEffect(() => setAsking(false), [imageId]);
 
   const s = status.data;
@@ -115,6 +142,33 @@ export function SourcesPanel({ imageId }: { imageId: number }) {
       {strong.map((m, i) => (
         <SourceMatch key={`s-${i}`} match={m} />
       ))}
+      {data?.offers && data.offers.length > 0 && (
+        <div className="source-offers" aria-label="Tags from the matches">
+          <span className="muted small">Add tags:</span>
+          {data.offers.map((o) =>
+            o.on_image ? (
+              <span key={`${o.category}-${o.name}`} className={`chip offer done cat-${o.category}`} title="Already on this picture">
+                ✓ {pretty(o.name)}
+              </span>
+            ) : (
+              <button
+                key={`${o.category}-${o.name}`}
+                className={`chip offer cat-${o.category}${o.booru ? "" : " unsure"}`}
+                disabled={addTag.isPending}
+                onClick={() => addTag.mutate(o)}
+                title={
+                  `From ${o.from} (${o.similarity.toFixed(1)}%). ` +
+                  (o.tag_id ? `${o.pictures} picture(s) have this tag.` : "New tag.") +
+                  (o.booru ? "" : ` A display name on ${o.from}, not a booru tag: check it before adding.`)
+                }
+              >
+                + {o.category}: {pretty(o.name)}
+                {o.tag_id ? "" : " (new)"}
+              </button>
+            ),
+          )}
+        </div>
+      )}
       {weak.length > 0 && (
         <details className="weak-matches">
           <summary>

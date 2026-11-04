@@ -111,7 +111,7 @@ def consent(session: Db) -> dict[str, Any]:
 @router.get("/api/images/{image_id}/saucenao")
 def image_result(session: Db, image_id: int) -> dict[str, Any]:
     get_image_or_404(session, image_id)
-    return saucenao.result_out(saucenao.cached(session, image_id))
+    return saucenao.result_out(session, saucenao.cached(session, image_id))
 
 
 @router.post("/api/images/{image_id}/saucenao")
@@ -124,7 +124,7 @@ def search_image(
     if not refresh:
         row = saucenao.cached(session, image_id)
         if row is not None:
-            return saucenao.result_out(row)
+            return saucenao.result_out(session, row)
     try:
         saucenao.check_ready(session)
         if not saucenao.consented_at(session):
@@ -140,7 +140,7 @@ def search_image(
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"thumbnail failed: {exc}") from exc
     session.commit()
-    return saucenao.result_out(row)
+    return saucenao.result_out(session, row)
 
 
 __all__ = ["router"]

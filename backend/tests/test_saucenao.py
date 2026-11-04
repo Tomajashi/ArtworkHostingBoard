@@ -10,9 +10,10 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from app.enums import JobStatus, JobType
-from app.models import Image, ImagePath, Job, ReverseSearch, SettingKV
+from app.enums import JobStatus, JobType, TagCategory
+from app.models import Image, ImagePath, Job, ReverseSearch, SettingKV, TagAlias
 from app.pipeline import saucenao, thumbs
+from app.pipeline.tags import get_tag, set_manual_tag
 from app.settings import settings
 from app.tasks.worker import Worker, build_workers
 
@@ -565,3 +566,87 @@ def test_search_finds_pictures_by_their_source_results(client, session, sauce):
     assert ids("source:searched") == {strong, weak}
     assert ids("-source:searched") == {never}
     assert client.get("/api/search", params={"q": "source:maybe"}).status_code == 400
+
+
+# --------------------------------------------------------------------------- tag offers
+
+
+def offers_for(client, image_id: int) -> list[dict]:
+    return client.get(f"/api/images/{image_id}/saucenao").json()["offers"]
+
+
+def brief(offers: list[dict]) -> list[tuple]:
+    return [(o["category"], o["name"], o["on_image"], o["booru"]) for o in offers]
+
+
+def test_a_strong_booru_match_offers_its_artist_characters_and_series(client, session, sauce):
+    image_id = picture(session)
+    rem = get_tag(session, "rem (re:zero)", TagCategory.character)  # also makes re:zero
+    set_manual_tag(session, image_id, rem)
+    get_tag(session, "artist_a", TagCategory.artist)
+    session.commit()
+    consent(client)
+
+    found = client.post(f"/api/images/{image_id}/saucenao").json()
+    # only the 93.5% Danbooru match clears the 80% cut-off; the weaker ones offer nothing
+    assert brief(found["offers"]) == [
+        ("artist", "artist_a", False, True),
+        ("artist", "artist_b", False, True),
+        ("character", "rem_(re:zero)", True, True),
+        ("series", "re:zero", False, True),
+    ]
+    artist_a, artist_b, character, series = found["offers"]
+    assert artist_a["tag_id"] is not None and artist_b["tag_id"] is None  # artist_b is new
+    assert character["tag_id"] == rem.id
+    assert series["tag_id"] == rem.series_tag_id
+    assert artist_a["from"] == "Danbooru" and artist_a["similarity"] == 93.5
+    assert offers_for(client, image_id) == found["offers"]  # the cached result offers the same
+
+
+def test_other_sites_only_offer_the_author_as_an_artist(client, session, sauce, monkeypatch):
+    monkeypatch.setattr(settings, "saucenao_min_similarity", 60.0)
+    image_id = picture(session)
+    consent(client)
+    offers = client.post(f"/api/images/{image_id}/saucenao").json()["offers"]
+    assert [(o["name"], o["booru"], o["from"]) for o in offers if not o["booru"]] == [
+        ("x", False, "Brand New"),
+        ("someone", False, "pixiv"),
+    ]
+
+
+def test_offers_use_the_boards_own_name_for_aliases_and_merged_tags(client, session, sauce):
+    image_id = picture(session)
+    real_b = get_tag(session, "real_b", TagCategory.artist)
+    session.add(TagAlias(tag_id=real_b.id, alias="artist_b"))
+    survivor = get_tag(session, "artist_a_new", TagCategory.artist)
+    get_tag(session, "artist_a", TagCategory.artist).merged_into_id = survivor.id
+    session.commit()
+    consent(client)
+    offers = client.post(f"/api/images/{image_id}/saucenao").json()["offers"]
+    artists = [(o["name"], o["tag_id"]) for o in offers if o["category"] == "artist"]
+    assert artists == [("artist_a_new", survivor.id), ("real_b", real_b.id)]
+
+
+def test_original_is_not_offered_as_a_series(client, session, sauce):
+    image_id = picture(session)
+    best = {
+        **ANSWER["results"][1],
+        "data": {**ANSWER["results"][1]["data"], "material": "original"},
+    }
+    sauce.reply.json = {**ANSWER, "results": [best]}
+    consent(client)
+    offers = client.post(f"/api/images/{image_id}/saucenao").json()["offers"]
+    assert "series" not in {o["category"] for o in offers}
+
+
+def test_adding_an_offered_tag_marks_it_on_the_picture(client, session, sauce):
+    image_id = picture(session)
+    consent(client)
+    client.post(f"/api/images/{image_id}/saucenao")
+    added = client.post(
+        f"/api/images/{image_id}/tags", json={"name": "artist_b", "category": "artist"}
+    )
+    assert added.status_code == 201
+    offer = next(o for o in offers_for(client, image_id) if o["name"] == "artist_b")
+    assert offer["on_image"] is True
+    assert offer["tag_id"] == added.json()["tag_id"]

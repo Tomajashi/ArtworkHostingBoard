@@ -3,6 +3,7 @@ import { useState } from "react";
 import { api, del, formatBytes, post } from "../api";
 import { useNotice } from "../notice";
 import { quotaText, useSauceStatus } from "../components/SauceNao";
+import { searchFor } from "../router";
 import { useSafeMode } from "../safe";
 import { LibraryPanel } from "./LibrarySettings";
 
@@ -172,6 +173,19 @@ function ReverseSearchPanel() {
         <dd>{s.consented_at ? `given ${new Date(s.consented_at).toLocaleString()}` : "asked before the first search"}</dd>
         <dt>Searches</dt>
         <dd>{quotaText(s.quota) ?? "known after the first search"}</dd>
+        <dt>Matches</dt>
+        <dd>
+          <a
+            href="#"
+            onClick={(e) => {
+              e.preventDefault();
+              searchFor("source:found");
+            }}
+          >
+            show pictures with a source found
+          </a>{" "}
+          <span className="muted">(search source:found)</span>
+        </dd>
         <dt>Queued</dt>
         <dd>
           {s.queued ? `${s.queued} picture(s) waiting to be searched ` : "nothing"}
