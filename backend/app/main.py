@@ -34,6 +34,13 @@ STATIC_CANDIDATES = (
     Path(__file__).resolve().parents[1] / "static",
     Path(__file__).resolve().parents[2] / "frontend" / "dist",
 )
+# Installable-app files in the build, served without login like the rest of the SPA. Browsers
+# check for a new service worker on every load, so sw.js must not come from a cache; and not
+# every Python's mimetypes table knows .webmanifest.
+WEB_APP_FILES = {
+    "sw.js": ("text/javascript", "no-cache"),
+    "manifest.webmanifest": ("application/manifest+json", "no-cache"),
+}
 
 
 def static_dir() -> Path | None:
@@ -132,6 +139,10 @@ def create_app() -> FastAPI:
                 raise HTTPException(status_code=404, detail="not found")
             file = (root / path).resolve()
             if path and file.is_file() and file.is_relative_to(root.resolve()):
+                if path in WEB_APP_FILES:
+                    media_type, cache = WEB_APP_FILES[path]
+                    headers = {"Cache-Control": cache}
+                    return FileResponse(file, media_type=media_type, headers=headers)
                 return FileResponse(file)
             return FileResponse(root / "index.html", headers={"Cache-Control": "no-cache"})
     else:
