@@ -13,6 +13,17 @@ export type SauceStatus = {
   upload_size: number;
   quota: { short_limit?: number; long_limit?: number; short_remaining?: number; long_remaining?: number; at?: string } | null;
   cooldown: { kind: string; message: string; until: string } | null;
+  queued: number;
+};
+
+type SelectionPlan = {
+  send: number;
+  queued: number;
+  skipped: { not_allowed: number; searched: number; queued: number; over_limit: number; missing: number };
+  already_searched: number;
+  searches_left: number | null;
+  queued_before: number;
+  estimate_seconds: number;
 };
 
 export type SauceMatch = {
@@ -38,6 +49,12 @@ export const useSauceStatus = () =>
 export function quotaText(quota: SauceStatus["quota"]): string | null {
   if (quota?.long_remaining == null || quota.long_limit == null) return null;
   return `${quota.long_remaining} of ${quota.long_limit} searches left today`;
+}
+
+export function durationText(seconds: number): string {
+  if (seconds < 60) return "under a minute";
+  const minutes = Math.round(seconds / 60);
+  return minutes < 90 ? `about ${minutes} min` : `about ${Math.round(minutes / 6) / 10} h`;
 }
 
 const host = (link: string) => {
@@ -180,6 +197,119 @@ function SourceMatch({ match, weak = false }: { match: SauceMatch; weak?: boolea
         )}
       </div>
     </div>
+  );
+}
+
+/** Selection bar: queue a SauceNAO search for each selected picture, confirmed every time. */
+export function SelectionSearchDialog({ ids, onDone, onCancel }: { ids: number[]; onDone: () => void; onCancel: () => void }) {
+  const qc = useQueryClient();
+  const notice = useNotice();
+  const status = useSauceStatus();
+  const [refresh, setRefresh] = useState(false);
+  const [understood, setUnderstood] = useState(false);
+  const plan = useQuery({
+    queryKey: ["saucenao-plan", ids, refresh],
+    queryFn: () => post<SelectionPlan>("/api/bulk/saucenao", { image_ids: ids, refresh, confirm: false }),
+    staleTime: 0,
+  });
+  const send = useMutation({
+    mutationFn: () => post<SelectionPlan>("/api/bulk/saucenao", { image_ids: ids, refresh, confirm: true }),
+    onSuccess: (r) => {
+      void qc.invalidateQueries({ queryKey: ["saucenao-status"] });
+      notice(
+        r.queued
+          ? `Queued ${r.queued} SauceNAO search${r.queued === 1 ? "" : "es"} (${durationText(r.estimate_seconds)}). ` +
+              "Results show in each picture's detail view; search source:found to list the matches."
+          : "Nothing was queued.",
+      );
+      onDone();
+    },
+    onError: (e) => notice(e.message),
+  });
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (["Escape", "Delete"].includes(event.key)) event.stopPropagation();
+      if (event.key === "Escape") onCancel();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [onCancel]);
+
+  const p = plan.data;
+  const s = status.data;
+  const count = p?.send ?? 0;
+  const pictures = (n: number) => `${n} picture${n === 1 ? "" : "s"}`;
+  const skipped = p
+    ? [
+        p.skipped.searched && `${p.skipped.searched} searched before`,
+        p.skipped.queued && `${p.skipped.queued} already queued`,
+        p.skipped.not_allowed && `${p.skipped.not_allowed} not allowed (rated above “${s?.max_rating ?? "sensitive"}”, not tagged yet, or a video)`,
+        p.skipped.over_limit && `${p.skipped.over_limit} over today's limit`,
+        p.skipped.missing && `${p.skipped.missing} gone`,
+      ].filter(Boolean)
+    : [];
+  // portalled to <body>: the bulk bar's transform would otherwise trap this fixed overlay
+  return createPortal(
+    <div
+      className="modal-backdrop delete-backdrop"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onCancel();
+      }}
+    >
+      <section className="delete-dialog" role="dialog" aria-modal="true" aria-label="Find sources on SauceNAO">
+        <h2>{p ? `Send ${pictures(count)} to SauceNAO?` : "Find sources on SauceNAO"}</h2>
+        {plan.isError && <p className="warning-box">{plan.error.message}</p>}
+        {p && (
+          <>
+            <p>
+              The board uploads each picture's {s?.upload_size ?? 256} px thumbnail to <b>saucenao.com</b>, an outside service, one
+              after another within SauceNAO's limits. The originals never leave the NAS.
+            </p>
+            <ul className="muted consent-points">
+              {count > 0 && (
+                <li>
+                  Takes {durationText(p.estimate_seconds)}
+                  {p.queued_before ? `, after the ${p.queued_before} searches already queued` : ""}. You can close the board meanwhile.
+                </li>
+              )}
+              <li>
+                {p.searches_left == null ? "A free account allows 100 searches a day." : `${p.searches_left} searches left today.`}
+              </li>
+              {skipped.length > 0 && <li>Skipped: {skipped.join(", ")}.</li>}
+            </ul>
+            {p.already_searched > 0 && (
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={refresh}
+                  onChange={(e) => {
+                    setRefresh(e.target.checked);
+                    setUnderstood(false); // the count changes: confirm it again
+                  }}
+                />{" "}
+                Search the{" "}
+                {pictures(p.already_searched)} searched before again
+              </label>
+            )}
+            {count > 0 && (
+              <label className="check-row">
+                <input type="checkbox" checked={understood} onChange={(e) => setUnderstood(e.target.checked)} /> I understand these{" "}
+                {pictures(count)} will be sent to saucenao.com
+              </label>
+            )}
+          </>
+        )}
+        <div className="button-row">
+          <button className="primary" disabled={!understood || !count || send.isPending || plan.isFetching} onClick={() => send.mutate()}>
+            {send.isPending ? "Queuing…" : `Send ${count} to SauceNAO`}
+          </button>
+          <button className="secondary" onClick={onCancel} autoFocus>
+            Cancel
+          </button>
+        </div>
+      </section>
+    </div>,
+    document.body,
   );
 }
 

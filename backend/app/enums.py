@@ -62,6 +62,7 @@ class JobType(str, enum.Enum):
     calibrate = "calibrate"
     resolve_duplicates = "resolve_duplicates"  # keep the best version in every group
     series = "series"  # find picture series (comic pages, multi-page posts)
+    saucenao = "saucenao"  # reverse image search of one picture, queued from a selection
 
 
 class SeriesKind(str, enum.Enum):

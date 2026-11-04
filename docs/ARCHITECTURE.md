@@ -92,6 +92,10 @@ renames. Series are separate from duplicate groups, which hold versions of one p
   thumbnail to SauceNAO, stores the trimmed matches in `reverse_searches`, and keeps the
   user's one-time consent, the last quota and any cool-down (rate limit, Cloudflare
   refusal) in `settings_kv`. Unrated or too-explicit pictures and videos are never sent.
+  A grid selection becomes one `saucenao` job per picture (capped at the searches left
+  today), run by a worker loop of its own; a cool-down moves every queued search to its
+  end, and switching the feature off cancels them. `source:found|none|searched` searches
+  the results.
 
 ## Resource bounds
 

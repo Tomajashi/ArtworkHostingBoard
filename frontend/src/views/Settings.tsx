@@ -135,6 +135,14 @@ function ReverseSearchPanel() {
     },
     onError: (e) => notice(e.message),
   });
+  const cancel = useMutation({
+    mutationFn: () => del<{ cancelled: number }>("/api/saucenao/queue"),
+    onSuccess: (r) => {
+      notice(`Cancelled ${r.cancelled} queued search(es).`);
+      void qc.invalidateQueries({ queryKey: ["saucenao-status"] });
+    },
+    onError: (e) => notice(e.message),
+  });
   const s = status.data;
   if (!s) return null;
   return (
@@ -164,6 +172,15 @@ function ReverseSearchPanel() {
         <dd>{s.consented_at ? `given ${new Date(s.consented_at).toLocaleString()}` : "asked before the first search"}</dd>
         <dt>Searches</dt>
         <dd>{quotaText(s.quota) ?? "known after the first search"}</dd>
+        <dt>Queued</dt>
+        <dd>
+          {s.queued ? `${s.queued} picture(s) waiting to be searched ` : "nothing"}
+          {s.queued > 0 && (
+            <button className="link" disabled={cancel.isPending} onClick={() => cancel.mutate()}>
+              cancel them
+            </button>
+          )}
+        </dd>
         {s.cooldown && (
           <>
             <dt>Paused</dt>

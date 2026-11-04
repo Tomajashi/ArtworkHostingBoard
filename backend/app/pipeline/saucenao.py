@@ -8,6 +8,9 @@ turned down and error messages never include the request URL.
 Limits are per account (free: 4 searches per 30 s, 100 per day) and come back with every
 answer. The last ones seen, a cool-down after a limit or a Cloudflare refusal, and the
 user's one-time consent live in ``settings_kv``.
+
+A selection is searched by queueing one ``saucenao`` job per picture; the worker runs
+them on a loop of their own and a cool-down pushes every queued search back to its end.
 """
 
 from __future__ import annotations
@@ -15,18 +18,22 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import math
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from .. import __version__
-from ..models import Image, ReverseSearch, SettingKV, utcnow
+from ..enums import JobStatus, JobType
+from ..models import Image, Job, ReverseSearch, SettingKV, utcnow
 from ..search.query import RATING_LEVELS
 from ..settings import settings
+from . import queue
 
 log = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO line carries the key
@@ -43,6 +50,13 @@ TRANSPORT: httpx.BaseTransport | None = None
 
 # How long to stop searching after each kind of refusal (seconds).
 COOLDOWNS = {"rate_limited": 30, "daily_limit": 3600, "blocked": 300}
+# Refusals after which queued searches wait for the cool-down instead of failing.
+WAIT_KINDS = ("cooling_down", "rate_limited", "daily_limit", "blocked")
+# Assumed until the first answer reports the account's own limits.
+DEFAULT_SHORT_LIMIT = 4
+DEFAULT_DAILY_LIMIT = 100
+JOB_PRIORITY = 5
+OPEN_STATUSES = (JobStatus.pending, JobStatus.running, JobStatus.paused)
 
 # index_id -> display name (https://saucenao.com/tools/examples/api/index_details.txt).
 # The API's own index_name carries the matched file name ("Index #5: Pixiv Images - 1_s.jpg").
@@ -169,16 +183,44 @@ def cooldown(session: Session) -> dict[str, Any] | None:
     return value if until > utcnow() else None
 
 
-def start_cooldown(session: Session, error: SauceNaoError) -> None:
+def start_cooldown(session: Session, error: SauceNaoError) -> dt.datetime | None:
+    """Stop searching for a while; queued searches move to the end of the pause."""
     seconds = error.retry_after or COOLDOWNS.get(error.kind)
     if not seconds:
-        return
+        return None
     until = utcnow() + dt.timedelta(seconds=seconds)
     _set_json(
         session,
         COOLDOWN_KEY,
         {"kind": error.kind, "message": error.message, "until": until.isoformat()},
     )
+    defer_queued(session, until)
+    return until
+
+
+def defer_queued(session: Session, until: dt.datetime) -> None:
+    """Hold every waiting search until ``until`` (they keep their order)."""
+    session.execute(
+        update(Job)
+        .where(
+            Job.type == JobType.saucenao,
+            Job.status == JobStatus.pending,
+            Job.run_after < until,
+        )
+        .values(run_after=until)
+    )
+
+
+def pace(session: Session, quota: dict[str, int]) -> None:
+    """Wait out a limit the last answer says is used up, instead of being refused."""
+    if quota.get("long_remaining", 1) <= 0:
+        start_cooldown(
+            session, SauceNaoError("daily_limit", "Today's SauceNAO searches are used up.")
+        )
+    elif quota.get("short_remaining", 1) <= 0:
+        start_cooldown(
+            session, SauceNaoError("rate_limited", "Waiting for SauceNAO's 30-second limit.")
+        )
 
 
 # --------------------------------------------------------------------------- policy
@@ -200,14 +242,19 @@ def refusal(image: Image) -> str | None:
     return None
 
 
-def check_ready(session: Session) -> None:
-    """Raise unless the feature is switched on, has a key, and is not cooling down."""
+def check_enabled() -> None:
+    """Raise unless the feature is switched on and has a key."""
     if not settings.saucenao_enabled:
         raise SauceNaoError(
             "disabled", "SauceNAO search is switched off (Settings → Reverse search)."
         )
     if not settings.saucenao_api_key.strip():
         raise SauceNaoError("no_key", "No SauceNAO API key: set SAUCENAO_API_KEY in .env.")
+
+
+def check_ready(session: Session) -> None:
+    """Raise unless the feature is switched on, has a key, and is not cooling down."""
+    check_enabled()
     active = cooldown(session)
     if active:
         left = dt.datetime.fromisoformat(str(active["until"])) - utcnow()
@@ -381,6 +428,7 @@ def search_image(session: Session, image: Image) -> ReverseSearch:
         raise
     if answer.quota:
         _set_json(session, QUOTA_KEY, {**answer.quota, "at": utcnow().isoformat()})
+        pace(session, answer.quota)
     row = session.execute(
         select(ReverseSearch).where(
             ReverseSearch.image_id == image.id, ReverseSearch.provider == PROVIDER
@@ -415,15 +463,143 @@ def result_out(row: ReverseSearch | None) -> dict[str, Any]:
     }
 
 
+# --------------------------------------------------------------------------- selections
+
+
+def dedupe_key(image_id: int) -> str:
+    return f"saucenao:{image_id}"
+
+
+def queued_ids(session: Session) -> set[int]:
+    """Images with a search queued or running."""
+    payloads = session.execute(
+        select(Job.payload).where(Job.type == JobType.saucenao, Job.status.in_(OPEN_STATUSES))
+    ).scalars()
+    return {int(p.get("image_id", 0)) for p in payloads if isinstance(p, dict)}
+
+
+def searches_left(session: Session) -> int | None:
+    """Today's searches left by the last answer (a day-old answer means a full day again)."""
+    quota = last_quota(session)
+    if not quota:
+        return None
+    try:
+        at = dt.datetime.fromisoformat(str(quota.get("at")))
+    except ValueError:
+        at = None
+    if at is not None and utcnow() - at < dt.timedelta(days=1) and "long_remaining" in quota:
+        return max(0, int(quota["long_remaining"]))
+    return int(quota.get("long_limit", DEFAULT_DAILY_LIMIT))
+
+
+def plan_selection(
+    session: Session, image_ids: Iterable[int], *, refresh: bool = False
+) -> dict[str, Any]:
+    """Which of these images a bulk search would send, and why the others are skipped.
+
+    Never more than today's searches left (a free day's worth before the first answer),
+    minus searches already queued.
+    """
+    ids = list(dict.fromkeys(int(i) for i in image_ids))
+    images = {
+        img.id: img for img in session.execute(select(Image).where(Image.id.in_(ids))).scalars()
+    }
+    searched = set(
+        session.execute(
+            select(ReverseSearch.image_id).where(
+                ReverseSearch.image_id.in_(ids), ReverseSearch.provider == PROVIDER
+            )
+        ).scalars()
+    )
+    waiting = queued_ids(session)
+    left = searches_left(session)
+    room = max(0, (DEFAULT_DAILY_LIMIT if left is None else left) - len(waiting))
+    send: list[int] = []
+    skipped = {"not_allowed": 0, "searched": 0, "queued": 0, "over_limit": 0, "missing": 0}
+    for image_id in ids:
+        image = images.get(image_id)
+        if image is None:
+            skipped["missing"] += 1
+        elif refusal(image):
+            skipped["not_allowed"] += 1
+        elif image_id in waiting:
+            skipped["queued"] += 1
+        elif image_id in searched and not refresh:
+            skipped["searched"] += 1
+        elif len(send) >= room:
+            skipped["over_limit"] += 1
+        else:
+            send.append(image_id)
+    return {
+        "send": send,
+        "skipped": skipped,
+        "already_searched": len(searched),
+        "searches_left": left,
+        "queued_before": len(waiting),
+        "estimate_seconds": estimate_seconds(session, len(waiting) + len(send)),
+    }
+
+
+def estimate_seconds(session: Session, searches: int) -> int:
+    """Rough time for this many searches at the 30-second limit, after any cool-down."""
+    if searches <= 0:
+        return 0
+    quota = last_quota(session) or {}
+    per_window = max(1, int(quota.get("short_limit", DEFAULT_SHORT_LIMIT)))
+    seconds = math.ceil(searches / per_window) * 30
+    active = cooldown(session)
+    if active:
+        left = dt.datetime.fromisoformat(str(active["until"])) - utcnow()
+        seconds += max(0, int(left.total_seconds()))
+    return seconds
+
+
+def queue_selection(session: Session, image_ids: list[int], *, refresh: bool = False) -> int:
+    """One job per image, run in order by the worker's SauceNAO loop. Caller commits."""
+    active = cooldown(session)
+    start = dt.datetime.fromisoformat(str(active["until"])) if active else None
+    queued = 0
+    for image_id in image_ids:
+        job = queue.enqueue(
+            session,
+            JobType.saucenao,
+            {"image_id": image_id, "refresh": refresh},
+            priority=JOB_PRIORITY,
+            run_after=start,
+            dedupe_key=dedupe_key(image_id),
+            max_attempts=3,
+        )
+        queued += job is not None
+    return queued
+
+
+def cancel_queued(session: Session, reason: str = "cancelled") -> int:
+    """Drop every search still waiting in the queue. Caller commits."""
+    return session.execute(
+        update(Job)
+        .where(
+            Job.type == JobType.saucenao,
+            Job.status.in_([JobStatus.pending, JobStatus.paused]),
+        )
+        .values(status=JobStatus.cancelled, error=reason, finished_at=utcnow())
+    ).rowcount
+
+
 __all__ = [
     "Answer",
     "SauceNaoError",
+    "WAIT_KINDS",
     "cached",
+    "cancel_queued",
+    "check_enabled",
     "check_ready",
     "consented_at",
     "cooldown",
     "last_quota",
     "parse_result",
+    "plan_selection",
+    "queue_selection",
+    "queued_ids",
     "record_consent",
     "refusal",
     "result_out",

@@ -129,7 +129,7 @@ export async function mockApi(page: Page): Promise<MockState> {
     if (path === "/api/saucenao/status")
       return json(route, {
         enabled: false, key_configured: false, consented_at: null, max_rating: "sensitive", min_similarity: 80,
-        upload_size: 256, quota: null, cooldown: null,
+        upload_size: 256, quota: null, cooldown: null, queued: 0,
       });
     if (path === "/api/saved-searches") return json(route, []);
     if (path === "/api/collections") return json(route, []);

@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import json
 from types import SimpleNamespace
 
 import httpx
 import pytest
 from sqlalchemy import select
 
-from app.models import Image, ImagePath, ReverseSearch
+from app.enums import JobStatus, JobType
+from app.models import Image, ImagePath, Job, ReverseSearch, SettingKV
 from app.pipeline import saucenao, thumbs
 from app.settings import settings
+from app.tasks.worker import Worker, build_workers
 
 KEY = "test-key-0123456789abcdef"
 THUMB = b"\xff\xd8\xff\xe0 pretend jpeg"
@@ -332,3 +336,232 @@ def test_results_go_with_their_image(client, session, sauce):
     session.delete(session.get(Image, image_id))
     session.commit()
     assert session.execute(select(ReverseSearch)).scalars().all() == []
+
+
+# --------------------------------------------------------------------------- selections
+
+
+def searched_before(session, image_id: int, top: float | None = 93.5) -> None:
+    session.add(ReverseSearch(image_id=image_id, provider="saucenao", top_similarity=top))
+    session.commit()
+
+
+def jobs(session) -> list[Job]:
+    session.expire_all()
+    return (
+        session.execute(select(Job).where(Job.type == JobType.saucenao).order_by(Job.id))
+        .scalars()
+        .all()
+    )
+
+
+def run_saucenao_worker() -> bool:
+    return Worker(types=[JobType.saucenao]).run_once()
+
+
+def queue_pictures(client, session, n: int) -> list[int]:
+    ids = [picture(session, 100 + i) for i in range(n)]
+    resp = client.post("/api/bulk/saucenao", json={"image_ids": ids, "confirm": True})
+    assert resp.json()["queued"] == n
+    return ids
+
+
+def test_a_selection_preview_counts_without_queuing(client, session, sauce):
+    ok = [picture(session, n) for n in (1, 2, 3)]
+    explicit = picture(session, 4, rating="explicit")
+    done = picture(session, 5)
+    searched_before(session, done)
+    resp = client.post("/api/bulk/saucenao", json={"image_ids": [*ok, explicit, done, 9999, ok[0]]})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["send"] == 3
+    assert data["queued"] == 0
+    assert data["skipped"] == {
+        "not_allowed": 1,
+        "searched": 1,
+        "queued": 0,
+        "over_limit": 0,
+        "missing": 1,
+    }
+    assert data["already_searched"] == 1
+    assert data["estimate_seconds"] == 30  # 3 searches fit one 30-second window
+    assert jobs(session) == []
+    assert sauce.calls == []
+    assert client.get("/api/saucenao/status").json()["consented_at"] is None
+
+
+def test_confirming_a_selection_queues_one_search_per_picture(client, session, sauce):
+    ids = [picture(session, n) for n in (1, 2, 3)]
+    resp = client.post("/api/bulk/saucenao", json={"image_ids": ids, "confirm": True})
+    assert resp.json()["queued"] == 3
+    queued = jobs(session)
+    assert [j.payload["image_id"] for j in queued] == ids
+    assert {j.dedupe_key for j in queued} == {f"saucenao:{i}" for i in ids}
+    assert all(j.status == JobStatus.pending for j in queued)
+    status = client.get("/api/saucenao/status").json()
+    assert status["queued"] == 3
+    assert status["consented_at"]  # the confirmed dialog counts as consent
+    assert sauce.calls == []  # nothing is uploaded until the worker runs
+
+    again = client.post("/api/bulk/saucenao", json={"image_ids": ids, "confirm": True}).json()
+    assert again["queued"] == 0
+    assert again["skipped"]["queued"] == 3
+
+
+def test_refresh_also_queues_pictures_searched_before(client, session, sauce):
+    image_id = picture(session)
+    searched_before(session, image_id)
+    plain = client.post("/api/bulk/saucenao", json={"image_ids": [image_id]}).json()
+    assert plain["send"] == 0
+    again = client.post("/api/bulk/saucenao", json={"image_ids": [image_id], "refresh": True})
+    assert again.json()["send"] == 1
+
+
+def test_a_selection_never_exceeds_the_searches_left_today(client, session, sauce):
+    ids = [picture(session, n) for n in (1, 2, 3)]
+    now = dt.datetime.now(dt.UTC)
+    quota = {"short_limit": 4, "long_limit": 100, "long_remaining": 2, "at": now.isoformat()}
+    session.add(SettingKV(key="saucenao_quota", value=json.dumps(quota)))
+    session.commit()
+    data = client.post("/api/bulk/saucenao", json={"image_ids": ids}).json()
+    assert data["send"] == 2
+    assert data["skipped"]["over_limit"] == 1
+    assert data["searches_left"] == 2
+
+    # an answer from two days ago no longer counts: a full day again
+    quota["at"] = (now - dt.timedelta(days=2)).isoformat()
+    session.get(SettingKV, "saucenao_quota").value = json.dumps(quota)
+    session.commit()
+    assert client.post("/api/bulk/saucenao", json={"image_ids": ids}).json()["send"] == 3
+
+
+def test_a_selection_is_refused_while_switched_off(client, session, sauce, monkeypatch):
+    monkeypatch.setattr(settings, "saucenao_enabled", False)
+    image_id = picture(session)
+    resp = client.post("/api/bulk/saucenao", json={"image_ids": [image_id], "confirm": True})
+    assert resp.status_code == 409
+    assert resp.json()["kind"] == "disabled"
+    assert jobs(session) == []
+
+
+def test_the_worker_searches_queued_pictures_in_order(client, session, sauce):
+    ids = queue_pictures(client, session, 2)
+    assert run_saucenao_worker()
+    assert run_saucenao_worker()
+    assert len(sauce.calls) == 2
+    assert [j.status for j in jobs(session)] == [JobStatus.done, JobStatus.done]
+    for image_id in ids:
+        assert client.get(f"/api/images/{image_id}/saucenao").json()["top_similarity"] == 93.5
+    assert client.get("/api/saucenao/status").json()["queued"] == 0
+
+
+def test_a_used_up_30s_window_holds_the_rest_of_the_queue(client, session, sauce):
+    queue_pictures(client, session, 2)
+    sauce.reply.json = {**ANSWER, "header": {**ANSWER["header"], "short_remaining": 0}}
+    assert run_saucenao_worker()
+    first, second = jobs(session)
+    assert first.status == JobStatus.done
+    cooldown = client.get("/api/saucenao/status").json()["cooldown"]
+    assert cooldown["kind"] == "rate_limited"
+    assert second.run_after.replace(tzinfo=dt.UTC) > dt.datetime.now(dt.UTC)
+    assert not run_saucenao_worker()  # nothing runnable until the window has passed
+    assert len(sauce.calls) == 1
+
+
+def test_a_rate_limit_answer_puts_the_search_back_without_spending_an_attempt(
+    client, session, sauce
+):
+    queue_pictures(client, session, 2)
+    sauce.reply.status = 429
+    sauce.reply.json = {"header": {"user_id": "4242", "status": 2, "message": "Search Rate"}}
+    assert run_saucenao_worker()
+    first, second = jobs(session)
+    assert first.status == JobStatus.pending
+    assert first.attempts == 0
+    assert first.error.startswith("waiting:")
+    now = dt.datetime.now(dt.UTC)
+    assert first.run_after.replace(tzinfo=dt.UTC) > now
+    assert second.run_after.replace(tzinfo=dt.UTC) > now
+    assert not run_saucenao_worker()
+    assert len(sauce.calls) == 1
+
+
+def test_switching_off_cancels_the_searches_still_queued(client, session, sauce):
+    queue_pictures(client, session, 2)
+    put = client.put("/api/settings", json={"values": {"saucenao_enabled": False}})
+    assert put.json()["jobs"]["saucenao_cancelled"] == 2
+    assert [j.status for j in jobs(session)] == [JobStatus.cancelled] * 2
+    assert client.get("/api/saucenao/status").json()["queued"] == 0
+
+
+def test_a_queued_search_never_runs_once_switched_off(client, session, sauce, monkeypatch):
+    queue_pictures(client, session, 2)
+    monkeypatch.setattr(settings, "saucenao_enabled", False)
+    assert run_saucenao_worker()
+    assert [j.status for j in jobs(session)] == [JobStatus.cancelled] * 2
+    assert sauce.calls == []
+
+
+def test_a_rejected_key_cancels_the_rest_of_the_queue(client, session, sauce):
+    queue_pictures(client, session, 3)
+    sauce.reply.status = 403
+    sauce.reply.json = {"header": {"user_id": 0, "status": -2, "message": "Invalid API key"}}
+    assert run_saucenao_worker()
+    assert [j.status for j in jobs(session)] == [JobStatus.cancelled] * 3
+    assert "API key" in jobs(session)[0].error
+    assert len(sauce.calls) == 1
+
+
+def test_a_search_saucenao_could_not_answer_is_retried(client, session, sauce):
+    queue_pictures(client, session, 1)
+    sauce.reply.status = 500
+    sauce.reply.text = "oops"
+    assert run_saucenao_worker()
+    (job,) = jobs(session)
+    assert job.status == JobStatus.pending
+    assert job.attempts == 1
+    assert "HTTP 500" in job.error
+
+
+def test_the_worker_skips_pictures_searched_meanwhile(client, session, sauce):
+    (image_id,) = queue_pictures(client, session, 1)
+    searched_before(session, image_id)
+    assert run_saucenao_worker()
+    assert jobs(session)[0].status == JobStatus.done
+    assert sauce.calls == []
+
+
+def test_cancelling_the_queue_from_the_board(client, session, sauce):
+    queue_pictures(client, session, 2)
+    assert client.delete("/api/saucenao/queue").json() == {"cancelled": 2}
+    assert not run_saucenao_worker()
+    assert sauce.calls == []
+
+
+def test_saucenao_searches_get_a_worker_loop_of_their_own():
+    loops = build_workers(None, 2)
+    assert [w.name for w in loops] == ["worker-0", "worker-1", "worker-saucenao"]
+    assert loops[-1].types == [JobType.saucenao]
+    assert all(JobType.saucenao not in w.types for w in loops[:-1])
+    assert JobType.tag in loops[0].types
+    assert [w.types for w in build_workers([JobType.tag], 1)] == [[JobType.tag]]
+    assert [w.name for w in build_workers([JobType.saucenao], 2)] == ["worker-saucenao"]
+
+
+def test_search_finds_pictures_by_their_source_results(client, session, sauce):
+    strong = picture(session, 1)
+    weak = picture(session, 2)
+    never = picture(session, 3)
+    searched_before(session, strong, 93.5)
+    searched_before(session, weak, 61.0)
+
+    def ids(q: str) -> set[int]:
+        resp = client.get("/api/search", params={"q": q})
+        assert resp.status_code == 200, resp.text
+        return {item["id"] for item in resp.json()["items"]}
+
+    assert ids("source:found") == {strong}
+    assert ids("source:none") == {weak}
+    assert ids("source:searched") == {strong, weak}
+    assert ids("-source:searched") == {never}
+    assert client.get("/api/search", params={"q": "source:maybe"}).status_code == 400

@@ -45,7 +45,7 @@ async function setup(page: Page, state: MockState, sauce: Sauce) {
       contentType: "application/json",
       body: JSON.stringify({
         enabled: sauce.enabled, key_configured: true, consented_at: sauce.consented ? "2026-11-04T10:00:00Z" : null,
-        max_rating: "sensitive", min_similarity: 80, upload_size: 256, cooldown: null,
+        max_rating: "sensitive", min_similarity: 80, upload_size: 256, cooldown: null, queued: 0,
         quota: sauce.searched ? { short_limit: 4, long_limit: 100, short_remaining: 3, long_remaining: 99, at: "2026-11-04T10:01:00Z" } : null,
       }),
     }),
@@ -131,6 +131,69 @@ test("a refused search shows the board's reason", async ({ page }) => {
   await openThird(page);
   await page.locator(".sources").getByRole("button", { name: "Find source" }).click();
   await expect(page.getByRole("status")).toContainText("This picture is rated explicit");
+});
+
+test("find sources for a selection: preview what is sent, confirm, queue", async ({ page }) => {
+  const state = await mockApi(page);
+  await setup(page, state, { enabled: true, consented: true, searched: false });
+  await page.route("**/api/bulk/saucenao", (route) => {
+    const body = route.request().postDataJSON() as { image_ids: number[]; refresh: boolean; confirm: boolean };
+    state.calls.push({ method: "POST", path: "/api/bulk/saucenao", body });
+    const send = body.refresh ? 3 : 2;
+    return route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        send, queued: body.confirm ? send : 0, already_searched: 1, searches_left: 99, queued_before: 0,
+        estimate_seconds: 30,
+        skipped: { searched: body.refresh ? 0 : 1, not_allowed: 1, queued: 0, over_limit: 0, missing: 0 },
+      }),
+    });
+  });
+  await page.goto("/#/library");
+  const cards = page.locator(".art-card");
+  for (const n of [0, 1, 2, 3]) await cards.nth(n).click({ modifiers: ["Control"] });
+  const bar = page.getByRole("toolbar", { name: "Selection actions" });
+  await expect(bar).toContainText("4 selected");
+  await bar.getByRole("button", { name: "Find sources…" }).click();
+
+  const dialog = page.getByRole("dialog", { name: "Find sources on SauceNAO" });
+  await expect(dialog.getByRole("heading")).toHaveText("Send 2 pictures to SauceNAO?");
+  await expect(dialog).toContainText("256 px thumbnail");
+  await expect(dialog).toContainText("Takes under a minute");
+  await expect(dialog).toContainText("99 searches left today");
+  await expect(dialog).toContainText("Skipped: 1 searched before, 1 not allowed");
+  const sendButton = dialog.getByRole("button", { name: /^Send \d+ to SauceNAO$/ });
+  await expect(sendButton).toBeDisabled(); // not until the upload is acknowledged
+  await dialog.getByRole("checkbox", { name: /I understand these 2 pictures/ }).check();
+  await expect(sendButton).toBeEnabled();
+
+  // including the picture searched before changes the count, so it is confirmed again
+  await dialog.getByRole("checkbox", { name: /searched before again/ }).check();
+  await expect(dialog.getByRole("heading")).toHaveText("Send 3 pictures to SauceNAO?");
+  await expect(sendButton).toBeDisabled();
+  await dialog.getByRole("checkbox", { name: /I understand these 3 pictures/ }).check();
+  await sendButton.click();
+
+  await expect(page.getByRole("status")).toContainText("Queued 3 SauceNAO searches");
+  await expect(dialog).toBeHidden();
+  const confirmed = state.calls.filter((c) => c.path === "/api/bulk/saucenao").at(-1)?.body as {
+    image_ids: number[];
+    refresh: boolean;
+    confirm: boolean;
+  };
+  expect([...confirmed.image_ids].sort()).toEqual([1, 2, 3, 4]);
+  expect(confirmed).toMatchObject({ refresh: true, confirm: true });
+  expect(state.calls.filter((c) => c.path === "/api/bulk/saucenao" && (c.body as { confirm: boolean }).confirm)).toHaveLength(1);
+});
+
+test("the selection bar offers no SauceNAO search while it is switched off", async ({ page }) => {
+  const state = await mockApi(page);
+  await setup(page, state, { enabled: false, consented: false, searched: false });
+  await page.goto("/#/library");
+  await page.locator(".art-card").nth(0).click({ modifiers: ["Control"] });
+  const bar = page.getByRole("toolbar", { name: "Selection actions" });
+  await expect(bar).toContainText("1 selected");
+  await expect(bar.getByRole("button", { name: "Find sources…" })).toHaveCount(0);
 });
 
 test("nothing about SauceNAO shows while it is switched off", async ({ page }) => {

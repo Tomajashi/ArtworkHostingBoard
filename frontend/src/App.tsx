@@ -227,7 +227,7 @@ function Library({ query, onOpen }: { query: string; onOpen: (id: number, ids: n
         <span>
           Try <code>character:rem</code> <code>artist:foo</code> <code>series:re:zero</code> <code>(smile or laughing)</code>{" "}
           <code>characters:&gt;=2</code> <code>rating:safe</code> <code>folder:pixiv/2024</code> <code>date:&gt;2024-01-01</code>{" "}
-          <code>size:&gt;1920x1080</code> <code>fav:true</code> <code>dup:true</code> <code>type:video</code>
+          <code>size:&gt;1920x1080</code> <code>fav:true</code> <code>dup:true</code> <code>type:video</code> <code>source:found</code>
         </span>
         <span className="spacer" />
         <select value={SORT_LABELS[sort] ? sort : "newest"} onChange={(e) => setSort(e.target.value)} aria-label="Sort">

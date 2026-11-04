@@ -1,7 +1,8 @@
-"""Reverse image search on SauceNAO: status, one-time consent, search one image.
+"""Reverse image search on SauceNAO: status, consent, one image, or a whole selection.
 
 Every search uploads the image's grid thumbnail to saucenao.com, so the feature is off
-until switched on in Settings, and searching needs the user's recorded consent.
+until switched on in Settings, searching one image needs the user's recorded consent, and
+a selection is only queued when the request confirms it.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..db import get_session
@@ -59,7 +61,44 @@ def status(session: Db) -> dict[str, Any]:
         "upload_size": settings.thumb_size,
         "quota": saucenao.last_quota(session),
         "cooldown": saucenao.cooldown(session),
+        "queued": len(saucenao.queued_ids(session)),
     }
+
+
+class SelectionInput(BaseModel):
+    image_ids: list[int] = Field(default_factory=list, max_length=5000)
+    refresh: bool = Field(False, description="also search pictures searched before")
+    confirm: bool = Field(False, description="false: only report what would be sent")
+
+
+@router.post("/api/bulk/saucenao")
+def search_selection(session: Db, payload: SelectionInput):
+    """Queue a search for each picture of a grid selection, or (confirm=false) preview it.
+
+    The answer says how many pictures would be / were sent, why the rest are skipped, and
+    roughly how long the queue takes at SauceNAO's 30-second limit.
+    """
+    try:
+        saucenao.check_enabled()
+    except SauceNaoError as exc:
+        return error_response(exc)
+    plan = saucenao.plan_selection(session, payload.image_ids, refresh=payload.refresh)
+    send = plan.pop("send")
+    queued = 0
+    if payload.confirm and send:
+        if not saucenao.consented_at(session):
+            saucenao.record_consent(session)  # the confirmed selection dialog is consent
+        queued = saucenao.queue_selection(session, send, refresh=payload.refresh)
+        session.commit()
+    return {**plan, "send": len(send), "queued": queued}
+
+
+@router.delete("/api/saucenao/queue")
+def cancel_queue(session: Db) -> dict[str, Any]:
+    """Drop the searches still waiting; a search already running finishes."""
+    cancelled = saucenao.cancel_queued(session, "cancelled from the board")
+    session.commit()
+    return {"cancelled": cancelled}
 
 
 @router.post("/api/saucenao/consent")
