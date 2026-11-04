@@ -18,6 +18,7 @@ export type ImageItem = {
   format: string | null;
   media_kind?: "image" | "video";
   duration_ms?: number | null;
+  series?: SeriesRef | null; // set on grid pages: the card shows "📑 3/12"
 };
 
 export type SearchPage = {
@@ -66,6 +67,10 @@ export type ImageDetail = ImageItem & {
 
 /** The series a picture is in: its page (1-based) and how many pages there are. */
 export type SeriesRef = { id: number; title: string; position: number; size: number };
+
+/** One row of the series list: its first page is the cover. */
+export type SeriesSummary = { id: number; title: string; kind: "auto" | "manual"; size: number; cover: ImageItem | null };
+export type SeriesListPage = { total: number; offset: number; items: SeriesSummary[] };
 
 export type SeriesDetail = {
   id: number;

@@ -425,6 +425,8 @@ nav { height: 100%; display: flex; gap: 22px; overflow-x: auto; scrollbar-width:
   .character-grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
   .character-pictures { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
   .character-pictures .art-card img { height: 190px; }
+  .series-grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+  .series-grid .art-card img, .series-card-blank { height: 190px; }
   .series-arrange { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
   .series-arrange .art-card img { height: 190px; }
   .series-pages { gap: 14px; }
@@ -456,6 +458,21 @@ nav { height: 100%; display: flex; gap: 22px; overflow-x: auto; scrollbar-width:
 .file-location { font-size: 12px; margin: 0; overflow-wrap: anywhere; }
 
 /* Videos */
+.series-badge { position: absolute; top: 6px; right: 6px; background: #000b; color: #fff; font: 600 11px var(--mono); padding: 3px 7px; border-radius: 6px; pointer-events: none; }
+.series-grid { margin: 0 0 18px; }
+.series-card-link { display: block; text-decoration: none; color: inherit; }
+.series-card .check { top: 6px; left: 6px; }
+.check.inline { position: static; flex: 0 0 auto; width: 20px; height: 20px; }
+.series-page.picked { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+.series-picker { user-select: none; -webkit-user-select: none; margin-bottom: 72px; } /* room above the selection bar */
+.series-pick { cursor: pointer; }
+.series-pick .check { left: auto; right: 8px; pointer-events: none; }
+.series-pick:not(.selected) img { opacity: 0.92; }
+.series-pick.selected img { opacity: 1; }
+.series-card-blank { display: grid; place-items: center; height: 250px; font-size: 42px; background: #0c0f15; }
+.series-card-title { display: grid; gap: 2px; padding: 8px 10px 10px; }
+.series-card-title b { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.series-card-title small { color: var(--muted); font-size: 11px; }
 .video-badge { position: absolute; top: 6px; left: 6px; background: #000b; color: #fff; font: 600 11px var(--mono); padding: 3px 7px; border-radius: 6px; pointer-events: none; }
 /* videos: player on top, the people strip below it in the flow (not floating like the
    picture toolbar), so the player can never cover it */

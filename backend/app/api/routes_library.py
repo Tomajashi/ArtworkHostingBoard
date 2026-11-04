@@ -46,6 +46,7 @@ from .schemas import (
     ImageOut,
     SavedSearchInput,
     SearchResponse,
+    SeriesRef,
     TagBulkInput,
     TagInput,
     TagRef,
@@ -165,6 +166,18 @@ def rating_ceiling(request: Request, explicit: str | None) -> str | None:
 # --------------------------------------------------------------------------- search
 
 
+def with_series(session: Session, items: list[ImageOut]) -> list[ImageOut]:
+    """Mark the pictures of a grid page that belong to a series (for the card badge)."""
+    from ..pipeline.series import pages_of
+
+    pages = pages_of(session, [item.id for item in items])
+    for item in items:
+        found = pages.get(item.id)
+        if found is not None:
+            item.series = SeriesRef(**found)
+    return items
+
+
 @router.get("/api/search", response_model=SearchResponse)
 def search(
     request: Request,
@@ -201,7 +214,7 @@ def search(
         parsed_warnings=list(dict.fromkeys(parsed.warnings)),
         total=total,
         count_exact=want_total,
-        items=[image_out(row[0]) for row in page],
+        items=with_series(session, [image_out(row[0]) for row in page]),
         next_cursor=next_cursor,
         limit=page_size,
         seed=parsed.seed,

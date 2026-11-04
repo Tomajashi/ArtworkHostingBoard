@@ -98,6 +98,7 @@ class ImageOut(ORMModel):
     detect_model: str | None = None
     media_kind: str = "image"
     duration_ms: int | None = None
+    series: SeriesRef | None = None  # filled for grids and the detail view
 
 
 class SeriesRef(BaseModel):
@@ -118,7 +119,6 @@ class ImageDetail(ImageOut):
     similar: list[int] = Field(default_factory=list)
     exif: dict[str, str] = Field(default_factory=dict)
     paths: list[dict[str, Any]] = Field(default_factory=list)
-    series: SeriesRef | None = None
 
 
 class SearchResponse(BaseModel):
@@ -145,6 +145,29 @@ class SeriesOut(BaseModel):
     removed: list[ImageOut] = Field(default_factory=list)  # taken out by hand, kept out
     created_at: dt.datetime | None = None
     updated_at: dt.datetime | None = None
+
+
+class SeriesSummary(BaseModel):
+    """One row of the series list: its first page as the cover."""
+
+    id: int
+    title: str
+    kind: str
+    size: int
+    cover: ImageOut | None = None
+    updated_at: dt.datetime | None = None
+
+
+class SeriesListOut(BaseModel):
+    total: int
+    offset: int
+    items: list[SeriesSummary] = Field(default_factory=list)
+
+
+class SeriesBulkInput(BaseModel):
+    """A selection on the Series tab."""
+
+    series_ids: list[int] = Field(min_length=1, max_length=5000)
 
 
 class SeriesCreateInput(BaseModel):
