@@ -106,6 +106,16 @@ nav { height: 100%; display: flex; gap: 22px; overflow-x: auto; scrollbar-width:
 .image-meta { position: absolute; bottom: 0; left: 0; right: 0; padding: 24px 9px 7px; background: linear-gradient(transparent, rgba(7, 9, 13, 0.85)); display: flex; justify-content: space-between; color: #f3f2f9; font: 10px var(--mono); }
 .check { position: absolute; top: 8px; left: 8px; width: 22px; height: 22px; border-radius: 50%; border: 2px solid #fff9; background: #0006; display: grid; place-items: center; font-size: 12px; }
 .check.on { background: var(--accent); border-color: var(--accent); color: #17121f; }
+/* Library grid: the tick circle shows on hover (click it to start selecting), and a 🔎 to search the source */
+.art-card .check { cursor: pointer; z-index: 2; }
+.art-card .check.hover-only, .card-action { opacity: 0; transition: opacity 0.12s; }
+.art-card:hover .check.hover-only, .art-card:focus-visible .check.hover-only,
+.art-card:hover .card-action, .art-card:focus-visible .card-action { opacity: 1; }
+.card-action { position: absolute; right: 8px; bottom: 30px; width: 30px; height: 30px; border-radius: 50%; background: #000b; display: grid; place-items: center; font-size: 14px; cursor: pointer; z-index: 2; }
+.card-action:hover { background: var(--accent); }
+@media (hover: none) { .card-action { opacity: 1; } .art-card .check.hover-only { opacity: 0.6; } }
+.select-toggle { font-weight: 600; }
+.select-toggle.on { color: var(--ok); }
 .blur-cover { position: absolute; inset: 0; display: grid; place-items: center; font-size: 12px; color: #fff; text-transform: uppercase; letter-spacing: 0.1em; pointer-events: none; }
 .blur-cover.big { pointer-events: auto; cursor: pointer; font-size: 14px; }
 .sentinel { text-align: center; padding: 25px; color: var(--muted); font-size: 12px; min-height: 32px; }

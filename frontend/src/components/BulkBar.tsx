@@ -4,7 +4,7 @@ import { api, post, SeriesDetail } from "../api";
 import { useNotice } from "../notice";
 import { navigate } from "../router";
 import { DeleteDialog } from "./DeleteDialog";
-import { SelectionSearchDialog, useSauceStatus } from "./SauceNao";
+import { FindSourcesButton } from "./SauceNao";
 import { TagInput } from "./TagInput";
 
 type Collection = { id: number; name: string; image_count: number };
@@ -16,9 +16,7 @@ export function BulkBar({ ids, onClear, onSelectAll }: { ids: number[]; onClear:
   const [tag, setTag] = useState("");
   const [category, setCategory] = useState("general");
   const [deleting, setDeleting] = useState(false);
-  const [sourcing, setSourcing] = useState(false);
   const collections = useQuery({ queryKey: ["collections"], queryFn: () => api<Collection[]>("/api/collections") });
-  const sauce = useSauceStatus();
 
   const done = (message: string) => {
     notice(message);
@@ -139,11 +137,7 @@ export function BulkBar({ ids, onClear, onSelectAll }: { ids: number[]; onClear:
       >
         Make series
       </button>
-      {sauce.data?.enabled && sauce.data.key_configured && (
-        <button className="secondary" onClick={() => setSourcing(true)} title="Look up where the selected pictures were posted (SauceNAO)">
-          Find sources…
-        </button>
-      )}
+      <FindSourcesButton ids={ids} />
       <span className="sep" />
       <button className="secondary danger" onClick={() => setDeleting(true)} title="Delete the selected artwork from the NAS (Del)">
         🗑 Delete…
@@ -151,7 +145,6 @@ export function BulkBar({ ids, onClear, onSelectAll }: { ids: number[]; onClear:
       <button className="clear" onClick={onClear} aria-label="Clear selection">
         ✕
       </button>
-      {sourcing && <SelectionSearchDialog ids={ids} onCancel={() => setSourcing(false)} onDone={() => setSourcing(false)} />}
       {deleting && (
         <DeleteDialog
           ids={ids}

@@ -1,6 +1,11 @@
 import { expect, type Page, test } from "@playwright/test";
 import { mockApi, type MockState } from "./mock-api";
 
+const SAUCE_ON = {
+  enabled: true, key_configured: true, consented_at: null, max_rating: "sensitive", min_similarity: 80,
+  upload_size: 256, quota: null, cooldown: null, queued: 0,
+};
+
 const picture = (id: number, source = "cluster") => ({
   image: {
     id, path: `/library/art/${id}.png`, width: 800, height: 1200, rating: "general", favorite: false,
@@ -137,4 +142,15 @@ test("the move box's suggestions open upwards, fully on screen, and picking one 
   await list.getByRole("option", { name: /rem \(re:zero\)|rem_\(re:zero\)/ }).click();
   await expect(page.getByRole("status")).toContainText("Moved 1 picture to rem (re:zero).");
   expect(moves(state)).toEqual([{ image_ids: [15], name: "rem_(re:zero)" }]);
+});
+
+test("the picture bar offers 🔎 Find sources while SauceNAO is on", async ({ page }) => {
+  const state = await mockApi(page);
+  await alice(page, state);
+  await page.route("**/api/saucenao/status", (route) => route.fulfill({ contentType: "application/json", body: JSON.stringify(SAUCE_ON) }));
+  await page.goto("/#/character/7");
+  await page.getByRole("checkbox", { name: "Select picture 15" }).click();
+  const bar = page.getByRole("toolbar", { name: "Picture actions" });
+  await bar.getByRole("button", { name: "🔎 Find sources…" }).click();
+  await expect(page.getByRole("dialog", { name: "Find sources on SauceNAO" })).toBeVisible();
 });

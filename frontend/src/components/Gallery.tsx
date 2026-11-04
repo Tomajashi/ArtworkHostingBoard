@@ -4,6 +4,10 @@ import { MouseEvent, useEffect, useMemo, useRef, useState } from "react";
 import { api, formatDuration, ImageItem, ratingAbove, SearchPage, thumbUrl } from "../api";
 import { useSafeMode } from "../safe";
 import { BulkBar } from "./BulkBar";
+import { useSauceReady } from "./SauceNao";
+
+/** Opens the detail view; `findSource` starts a SauceNAO search there right away. */
+export type OpenImage = (id: number, ids: number[], opts?: { findSource?: boolean }) => void;
 
 function columnCount(width: number): number {
   if (width < 480) return 2;
@@ -16,11 +20,14 @@ function columnCount(width: number): number {
 }
 
 /** Virtualised, cursor-paginated grid. Only visible rows are in the DOM, so 100k+ is fine. */
-export function Gallery({ query, onOpen }: { query: string; onOpen: (id: number, ids: number[]) => void }) {
+export function Gallery({ query, onOpen }: { query: string; onOpen: OpenImage }) {
   const safe = useSafeMode();
   const sentinel = useRef<HTMLDivElement>(null);
   const [columns, setColumns] = useState(() => columnCount(window.innerWidth));
   const [selected, setSelected] = useState<Set<number>>(new Set());
+  // "Select" mode: plain clicks tick pictures, no Ctrl/Shift needed
+  const [selectMode, setSelectMode] = useState(false);
+  const sauceReady = useSauceReady();
   const [anchor, setAnchor] = useState<number | null>(null);
   const ratingParam = safe.enabled && safe.style === "hide" ? safe.ceiling : "all";
 
@@ -64,7 +71,11 @@ export function Gallery({ query, onOpen }: { query: string; onOpen: (id: number,
   const virtualizer = useWindowVirtualizer({ count: rows.length, estimateSize: () => 262, overscan: 6 });
   const virtualRows = virtualizer.getVirtualItems();
   const first = search.data?.pages[0];
-  const selecting = selected.size > 0;
+  const selecting = selectMode || selected.size > 0;
+  const stopSelecting = () => {
+    setSelected(new Set());
+    setSelectMode(false);
+  };
 
   const click = (event: MouseEvent, image: ImageItem, index: number) => {
     if (event.shiftKey && anchor !== null) {
@@ -72,7 +83,8 @@ export function Gallery({ query, onOpen }: { query: string; onOpen: (id: number,
       setSelected((prev) => new Set([...prev, ...ids.slice(a, b + 1)]));
       return;
     }
-    if (event.ctrlKey || event.metaKey || selecting) {
+    const onCheck = (event.target as HTMLElement).closest(".check") !== null;  // the tick circle
+    if (event.ctrlKey || event.metaKey || selecting || onCheck) {
       setSelected((prev) => {
         const next = new Set(prev);
         if (next.has(image.id)) next.delete(image.id);
@@ -94,6 +106,21 @@ export function Gallery({ query, onOpen }: { query: string; onOpen: (id: number,
             {warning}
           </span>
         ))}
+        <button
+          className={`link select-toggle${selectMode ? " on" : ""}`}
+          onClick={() => (selecting ? stopSelecting() : setSelectMode(true))}
+          title="Tick pictures with plain clicks"
+        >
+          {selecting ? "✓ Done selecting" : "☐ Select"}
+        </button>
+        {selectMode && !selected.size && (
+          <span>
+            Click pictures to tick them, or{" "}
+            <button className="link" onClick={() => setSelected(new Set(ids))}>
+              select all {ids.length} loaded
+            </button>
+          </span>
+        )}
         <span className="hint-inline">Ctrl/⌘-click or Shift-click to select</span>
       </div>
       {search.isError && <p className="error">{search.error.message}</p>}
@@ -145,7 +172,28 @@ export function Gallery({ query, onOpen }: { query: string; onOpen: (id: number,
                       ▶ {formatDuration(image.duration_ms)}
                     </span>
                   )}
-                  {selecting && <span className={`check${isSelected ? " on" : ""}`}>{isSelected ? "✓" : ""}</span>}
+                  <span
+                    className={`check${isSelected ? " on" : ""}${selecting ? "" : " hover-only"}`}
+                    role="checkbox"
+                    aria-checked={isSelected}
+                    aria-label={`Select picture ${image.id}`}
+                  >
+                    {isSelected ? "✓" : ""}
+                  </span>
+                  {sauceReady && !selecting && image.media_kind !== "video" && (
+                    <span
+                      className="card-action"
+                      role="button"
+                      aria-label={`Find the source of picture ${image.id}`}
+                      title="Find source on SauceNAO"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onOpen(image.id, ids, { findSource: true });
+                      }}
+                    >
+                      🔎
+                    </span>
+                  )}
                   {blurred && <span className="blur-cover">{image.rating}</span>}
                 </button>
               );
@@ -157,10 +205,10 @@ export function Gallery({ query, onOpen }: { query: string; onOpen: (id: number,
       <div ref={sentinel} className="sentinel">
         {search.isFetchingNextPage ? "Loading more…" : search.hasNextPage ? "" : images.length ? "You’re all caught up." : ""}
       </div>
-      {selecting && (
+      {selected.size > 0 && (
         <BulkBar
           ids={[...selected]}
-          onClear={() => setSelected(new Set())}
+          onClear={stopSelecting}
           onSelectAll={() => setSelected(new Set(ids))}
         />
       )}

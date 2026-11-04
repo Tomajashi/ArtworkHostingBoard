@@ -1,6 +1,11 @@
 import { expect, type Page, test } from "@playwright/test";
 import { mockApi, type MockState } from "./mock-api";
 
+const SAUCE_ON = {
+  enabled: true, key_configured: true, consented_at: null, max_rating: "sensitive", min_similarity: 80,
+  upload_size: 256, quota: null, cooldown: null, queued: 0,
+};
+
 const item = (id: number) => ({
   id, path: `/library/comic/page_${id}.png`, width: 800, height: 1200, rating: "general", favorite: false,
   person_count: 0, dup_group: null, missing: false, size_bytes: 1000, format: "png", series: null,
@@ -216,4 +221,15 @@ test("dragging to the bottom edge scrolls a long series and keeps ticking", asyn
   const ticked = Number((await bar.locator("b").innerText()).split(" ")[0]);
   expect(ticked).toBeGreaterThan(24); // one screen shows about 18 thumbnails; the rest were ticked while scrolling
   await expect(page.getByRole("checkbox", { name: "Page 1", exact: true })).toHaveAttribute("aria-checked", "true");
+});
+
+test("the page bar offers 🔎 Find sources while SauceNAO is on", async ({ page }) => {
+  const state = await mockApi(page);
+  await shelf(page, state);
+  await page.route("**/api/saucenao/status", (route) => route.fulfill({ contentType: "application/json", body: JSON.stringify(SAUCE_ON) }));
+  await page.goto("/#/series/5");
+  await page.getByRole("checkbox", { name: "Select page 1" }).click();
+  const bar = page.getByRole("toolbar", { name: "Page actions" });
+  await bar.getByRole("button", { name: "🔎 Find sources…" }).click();
+  await expect(page.getByRole("dialog", { name: "Find sources on SauceNAO" })).toBeVisible();
 });
