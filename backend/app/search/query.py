@@ -7,6 +7,7 @@ Supported (spec §7)::
     (smile or laughing) -rating:explicit
     characters:>=2  people:3  rating:safe  folder:pixiv/2024  date:>2024-01-01
     size:>1920x1080  size:>2mb  fav:true  dup:true  missing:true
+    source:found|none|searched   (SauceNAO reverse search results)
     sort:newest|oldest|added|added_asc|size|width|name|id|random|random_seed  seed:42
 
 Aliases and implications are honoured: a term that resolves to a series tag matches every
@@ -36,6 +37,7 @@ from app.models import (
     Image,
     ImagePath,
     ImageTag,
+    ReverseSearch,
     Tag,
     TagAlias,
     TagCount,
@@ -83,6 +85,7 @@ FIELDS = {
     "missing",
     "trashed",
     "type",
+    "source",
     "sort",
     "seed",
 }
@@ -614,6 +617,20 @@ def build_filters(session: Session, parsed: ParsedQuery, *, rating_max: str | No
         if term.field == "missing":
             ok = _path_exists(ImagePath.flag == PathFlag.ok)
             return ~ok if _truthy(term.value) else ok
+
+        if term.field == "source":  # source:found / source:none / source:searched
+            value = term.value.lower()
+            searched = select(ReverseSearch.id).where(ReverseSearch.image_id == Image.id)
+            found = searched.where(
+                ReverseSearch.top_similarity >= settings.saucenao_min_similarity
+            ).exists()
+            if value == "searched":
+                return searched.exists()
+            if value in ("found", "match") or _truthy(value):
+                return found
+            if value in ("none", "no", "false", "0"):
+                return and_(searched.exists(), ~found)
+            raise QueryError("source: must be found, none or searched")
 
         raise QueryError(f"Unsupported field '{term.field}'")
 

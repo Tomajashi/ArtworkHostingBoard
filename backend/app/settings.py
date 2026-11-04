@@ -195,6 +195,15 @@ class Settings(BaseSettings):
     page_size_default: int = 60
     page_size_max: int = 200
 
+    # --- reverse image search (SauceNAO) ---
+    # Opt-in: every search uploads the picture's small grid thumbnail to saucenao.com.
+    saucenao_api_key: str = ""
+    saucenao_enabled: bool = False
+    # Pictures WD14 rated above this are never uploaded.
+    saucenao_max_rating: str = "sensitive"  # general | sensitive | questionable | explicit
+    # Matches below this similarity (percent) are shown as weak.
+    saucenao_min_similarity: float = 80.0
+
     @field_validator("library_path", "data_path", "models_path", "video_path")
     @classmethod
     def _expand(cls, v: Path) -> Path:

@@ -312,6 +312,20 @@ def _write_heartbeat(workers: list[Worker]) -> None:
         session.commit()
 
 
+def build_workers(types: Sequence[JobType] | None, count: int) -> list[Worker]:
+    """``count`` claim loops for the pipeline, plus one of their own for SauceNAO searches.
+
+    SauceNAO jobs are network calls that wait on a rate limit: on their own loop they never
+    queue behind a tagging backlog, never hold an ONNX loop, and run one at a time.
+    """
+    wanted = list(types) if types else list(JobType)
+    pipeline = [t for t in wanted if t != JobType.saucenao]
+    workers = [Worker(types=pipeline, name=f"worker-{i}") for i in range(count)] if pipeline else []
+    if JobType.saucenao in wanted:
+        workers.append(Worker(types=[JobType.saucenao], name="worker-saucenao"))
+    return workers
+
+
 def run_worker(*, types: Sequence[JobType] | None = None, concurrency: int | None = None) -> int:
     """Entry point for the ``worker`` command (also used by ``docker compose``)."""
     logging.basicConfig(
@@ -321,8 +335,7 @@ def run_worker(*, types: Sequence[JobType] | None = None, concurrency: int | Non
     wait_for_database()
     _log_environment()
 
-    count = max(1, concurrency or settings.worker_concurrency)
-    workers = [Worker(types=types, name=f"worker-{i}") for i in range(count)]
+    workers = build_workers(types, max(1, concurrency or settings.worker_concurrency))
 
     def stop_all(*_args) -> None:
         for worker in workers:

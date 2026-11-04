@@ -126,6 +126,11 @@ export async function mockApi(page: Page): Promise<MockState> {
       const ids = m ? state.characterImages[m[1]] ?? [] : [1, 2, 3, 4, 5, 6];
       return json(route, { items: ids.map(image), total: ids.length, next_cursor: null, parsed_warnings: [], seed: null, limit: 90 });
     }
+    if (path === "/api/saucenao/status")
+      return json(route, {
+        enabled: false, key_configured: false, consented_at: null, max_rating: "sensitive", min_similarity: 80,
+        upload_size: 256, quota: null, cooldown: null, queued: 0,
+      });
     if (path === "/api/saved-searches") return json(route, []);
     if (path === "/api/collections") return json(route, []);
     return json(route, { detail: `unmocked ${path}` }, 404);
