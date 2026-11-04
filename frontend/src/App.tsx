@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { api, authEvents, Config, post } from "./api";
 import { DetailModal } from "./components/DetailModal";
-import { Gallery } from "./components/Gallery";
+import { Gallery, type OpenImage } from "./components/Gallery";
 import { TagInput } from "./components/TagInput";
 import { NoticeContext } from "./notice";
 import { href, navigate, useRoute } from "./router";
@@ -31,7 +31,7 @@ export default function App() {
   const route = useRoute();
   const [notice, setNotice] = useState("");
   const [unauthorized, setUnauthorized] = useState(false);
-  const [modal, setModal] = useState<{ id: number; ids: number[] } | null>(null);
+  const [modal, setModal] = useState<{ id: number; ids: number[]; findSource?: boolean } | null>(null);
   const config = useQuery({ queryKey: ["config"], queryFn: () => api<Config>("/api/config"), staleTime: 60_000 });
   const [safePrefs, setSafePrefs] = useState<{ enabled: boolean; style: "hide" | "blur" } | null>(null);
 
@@ -65,7 +65,10 @@ export default function App() {
     [safePrefs, config.data],
   );
 
-  const openImage = useCallback((id: number, ids: number[] = []) => setModal({ id, ids }), []);
+  const openImage = useCallback(
+    (id: number, ids: number[] = [], opts: { findSource?: boolean } = {}) => setModal({ id, ids, ...opts }),
+    [],
+  );
 
   if (config.isLoading) return <main className="center">Connecting to library…</main>;
   if (config.isError) return <main className="center error">API unavailable: {config.error.message}</main>;
@@ -127,6 +130,7 @@ export default function App() {
             <DetailModal
               id={modal.id}
               ids={modal.ids}
+              findSource={modal.findSource}
               onClose={() => setModal(null)}
               onNavigate={(id) => setModal({ id, ids: modal.ids })}
               onDeleted={(gone) => {
@@ -187,7 +191,7 @@ const SORT_LABELS: Record<string, string> = {
   random: "Random",
 };
 
-function Library({ query, onOpen }: { query: string; onOpen: (id: number, ids: number[]) => void }) {
+function Library({ query, onOpen }: { query: string; onOpen: OpenImage }) {
   const qc = useQueryClient();
   const [text, setText] = useState(query);
   useEffect(() => setText(query), [query]);

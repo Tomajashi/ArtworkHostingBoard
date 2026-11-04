@@ -2,6 +2,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import { useEffect, useRef, useState } from "react";
 import { api, del, ImageItem, patch, post, put, ratingAbove, SeriesDetail, SeriesListPage, thumbUrl } from "../api";
 import { DeleteDialog } from "../components/DeleteDialog";
+import { FindSourcesButton } from "../components/SauceNao";
 import { useNotice } from "../notice";
 import { href, navigate } from "../router";
 import { useSafeMode } from "../safe";
@@ -404,6 +405,7 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
           >
             Take out {picked.size}
           </button>
+          <FindSourcesButton ids={ids.filter((i) => picked.has(i))} />
           <button className="secondary danger" disabled={!picked.size} onClick={() => setDeleting(ids.filter((i) => picked.has(i)))} title="Delete the files from the NAS">
             🗑 Delete {picked.size}…
           </button>
