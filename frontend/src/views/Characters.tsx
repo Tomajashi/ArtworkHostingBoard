@@ -1,6 +1,6 @@
 import { InfiniteData, QueryClient, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
-import { api, Character, ClusterDetail, ClusterItem, cropUrl, ImageItem, InboxItem, post, pretty, ratingAbove, thumbUrl } from "../api";
+import { useEffect, useState } from "react";
+import { api, Character, ClusterDetail, ClusterItem, cropUrl, ImageItem, InboxItem, Job, post, pretty, ratingAbove, thumbUrl } from "../api";
 import { DeleteDialog } from "../components/DeleteDialog";
 import { FindSourcesButton } from "../components/SauceNao";
 import { TagInput } from "../components/TagInput";
@@ -336,6 +336,68 @@ function ClusterModal({ id, onClose, onOpenImage }: { id: number; onClose: () =>
 
 // --------------------------------------------------------------------------- review queue
 
+const JOB_FINISHED = ["done", "failed", "cancelled"];
+
+/** What a re-check changed, from the number of suggestions before and after it. */
+export function recheckSummary(before: number, after: number): string {
+  if (after < before) return `Re-checked: ${before - after} left the queue (now certain, or no longer a match); ${after} still need review.`;
+  if (after > before) return `Re-checked: ${after - before} more now need review (${after} in all).`;
+  return `Re-checked: the same ${after} still need review, with up-to-date characters and confidence.`;
+}
+
+/**
+ * "↻ Re-check": match every suggestion again against the characters as they are now (after
+ * confirming, naming or merging), then refresh the queue and say what changed.
+ */
+function RecheckButton() {
+  const qc = useQueryClient();
+  const notice = useNotice();
+  const [running, setRunning] = useState<{ jobId: number; before: number } | null>(null);
+  const job = useQuery({
+    queryKey: ["recheck-job", running?.jobId],
+    queryFn: () => api<Job>(`/api/jobs/${running!.jobId}`),
+    enabled: running !== null,
+    refetchInterval: (query) => (query.state.data && JOB_FINISHED.includes(query.state.data.status) ? false : 1500),
+  });
+  const start = useMutation({
+    mutationFn: () => post<{ job_id: number | null; suggested: number }>("/api/inbox/recheck"),
+    onSuccess: (r) => (r.job_id ? setRunning({ jobId: r.job_id, before: r.suggested }) : notice("Nothing to re-check.")),
+    onError: (e) => notice(e.message),
+  });
+  useEffect(() => {
+    const done = job.data;
+    if (!running || !done || done.id !== running.jobId || !JOB_FINISHED.includes(done.status)) return;
+    const { before } = running;
+    setRunning(null);
+    if (done.status !== "done") {
+      notice(`The re-check did not finish: ${done.error || done.status}`);
+      return;
+    }
+    void (async () => {
+      await qc.invalidateQueries({ queryKey: REVIEW_KEY }); // waits for the fresh list
+      invalidateAll(qc);
+      notice(recheckSummary(before, qc.getQueryData<ReviewPage>(REVIEW_KEY)?.total ?? 0));
+    })();
+  }, [job.data, running, qc, notice]);
+
+  const state = job.data?.id === running?.jobId ? job.data?.status : undefined;
+  const label = !running ? "↻ Re-check" : state === "running" ? "Re-checking…" : "Queued…";
+  return (
+    <button
+      className="secondary"
+      disabled={start.isPending || running !== null}
+      onClick={() => start.mutate()}
+      title={
+        running && state !== "running"
+          ? "Waiting for the worker to pick it up"
+          : "Match every suggestion again against your characters as they are now, e.g. after confirming or naming more. Reads no pictures."
+      }
+    >
+      {label}
+    </button>
+  );
+}
+
 function ReviewQueue({ onOpen }: { onOpen: (id: number) => void }) {
   const qc = useQueryClient();
   const notice = useNotice();
@@ -369,6 +431,7 @@ function ReviewQueue({ onOpen }: { onOpen: (id: number) => void }) {
       <div className="toolbar">
         <span className="muted">Most ambiguous first. Suggestions are not searchable until accepted.</span>
         <span className="spacer" />
+        <RecheckButton />
         <label className="muted">
           accept all ≥{" "}
           <input type="number" className="num" min={0.5} max={1} step={0.01} value={threshold} onChange={(e) => setThreshold(Number(e.target.value))} />
