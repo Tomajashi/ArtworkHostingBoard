@@ -95,3 +95,47 @@ test("the review card's delete button trashes the picture and drops all its card
   await expect(cards).toHaveCount(2); // both people in picture 2 are gone
   expect(state.calls.some((c) => c.path.endsWith("/decision"))).toBeFalsy();
 });
+
+test("Re-check matches the queue again, waits for the job, then refreshes and says what changed", async ({ page }) => {
+  const state = await mockApi(page);
+  let items = [suggestion(11, 1, 0.5), suggestion(12, 2, 0.55), suggestion(13, 2, 0.6), suggestion(14, 3, 0.7)];
+  await page.route(/\/api\/inbox\?/, (route) =>
+    route.fulfill({ contentType: "application/json", body: JSON.stringify({ total: items.length, offset: 0, items }) }),
+  );
+  let polls = 0;
+  await page.route("**/api/inbox/recheck", (route) => {
+    state.calls.push({ method: "POST", path: "/api/inbox/recheck", body: null });
+    return route.fulfill({ contentType: "application/json", body: JSON.stringify({ job_id: 77, suggested: items.length }) });
+  });
+  await page.route("**/api/jobs/77", (route) => {
+    polls++;
+    const status = polls === 1 ? "pending" : polls === 2 ? "running" : "done";
+    // the pass confirmed the two most certain suggestions; they leave the queue
+    if (status === "done") items = items.filter((i) => i.detection.confidence < 0.6);
+    return route.fulfill({ contentType: "application/json", body: JSON.stringify({ id: 77, type: "assign", status, error: null }) });
+  });
+
+  await page.goto("/#/characters/review");
+  await expect(page.getByTestId("review-card")).toHaveCount(4);
+  const button = page.getByRole("button", { name: "↻ Re-check" });
+  await button.click();
+  await expect(page.getByRole("button", { name: /Queued…|Re-checking…/ })).toBeDisabled();
+  await expect(page.getByRole("status")).toContainText("Re-checked: 2 left the queue (now certain, or no longer a match); 2 still need review.");
+  await expect(page.getByTestId("review-card")).toHaveCount(2);
+  await expect(button).toBeEnabled();
+  expect(state.calls.filter((c) => c.path === "/api/inbox/recheck")).toHaveLength(1);
+});
+
+test("Re-check explains when there is no character to match against", async ({ page }) => {
+  await mockApi(page);
+  await page.route(/\/api\/inbox\?/, (route) =>
+    route.fulfill({ contentType: "application/json", body: JSON.stringify({ total: 0, offset: 0, items: [] }) }),
+  );
+  await page.route("**/api/inbox/recheck", (route) =>
+    route.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ detail: "Name a character first; there is nothing to match against." }) }),
+  );
+  await page.goto("/#/characters/review");
+  await page.getByRole("button", { name: "↻ Re-check" }).click();
+  await expect(page.getByRole("status")).toContainText("Name a character first");
+  await expect(page.getByRole("button", { name: "↻ Re-check" })).toBeEnabled();
+});

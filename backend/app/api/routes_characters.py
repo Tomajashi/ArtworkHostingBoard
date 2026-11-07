@@ -6,6 +6,7 @@ tags of the affected images in the same transaction, so search results follow at
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import logging
 from typing import Annotated, Any
@@ -15,7 +16,15 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from ..db import get_session
-from ..enums import ClusterState, DetectionStatus, JobType, TagCategory, TagSource, TagStatus
+from ..enums import (
+    ClusterState,
+    DetectionStatus,
+    JobStatus,
+    JobType,
+    TagCategory,
+    TagSource,
+    TagStatus,
+)
 from ..ml.assign import (
     apply_cluster_name,
     bulk_accept,
@@ -24,7 +33,7 @@ from ..ml.assign import (
     spot_check,
 )
 from ..ml.cluster import FROZEN_STATES, pending_count, recompute_centroid
-from ..models import Cluster, Detection, Image, ImageTag, SettingKV, Tag, TagAlias, TagCount
+from ..models import Cluster, Detection, Image, ImageTag, Job, SettingKV, Tag, TagAlias, TagCount
 from ..pipeline import thumbs
 from ..pipeline.queue import enqueue
 from ..pipeline.tags import add_alias, get_tag, reject_tag, set_manual_tag, sync_character_tags
@@ -262,6 +271,54 @@ def accept_suggestions(session: Db, payload: BulkAcceptInput):
     """Bulk-accept confident suggestions (spec section 6)."""
     accepted = bulk_accept(session, min_confidence=payload.min_confidence)
     return {"accepted": accepted}
+
+
+RECHECK_PRIORITY = 30  # ahead of tagging: the person is waiting on the review tab
+
+
+@router.post("/api/inbox/recheck")
+def recheck_suggestions(session: Db) -> dict[str, Any]:
+    """Match every open suggestion again against the characters as they are now.
+
+    Confirming, naming and merging change the characters, so older suggestions can be stale.
+    One assignment pass re-scores them: certain ones are confirmed and leave the queue, weak
+    ones drop out, the rest get a fresh character and confidence. Reads no pictures. An
+    assignment pass already waiting (e.g. debounced after new detections) is run now
+    instead of queueing a second one.
+    """
+    from ..ml.assign import has_named_characters
+
+    if not has_named_characters(session):
+        raise HTTPException(
+            status_code=409, detail="Name a character first; there is nothing to match against."
+        )
+    job = session.execute(
+        select(Job)
+        .where(
+            Job.dedupe_key == "assign",
+            Job.status.in_([JobStatus.pending, JobStatus.running]),
+        )
+        .order_by(Job.id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    if job is None:
+        job = enqueue(
+            session,
+            JobType.assign,
+            {"reason": "re-check from the review tab"},
+            dedupe_key="assign",
+            priority=RECHECK_PRIORITY,
+        )
+    elif job.status == JobStatus.pending:
+        job.run_after = dt.datetime.now(dt.UTC)
+        job.priority = min(job.priority, RECHECK_PRIORITY)
+    session.commit()
+    suggested = session.execute(
+        select(func.count())
+        .select_from(Detection)
+        .where(Detection.status == DetectionStatus.suggested)
+    ).scalar_one()
+    return {"job_id": job.id if job else None, "suggested": int(suggested)}
 
 
 @router.post("/api/inbox/weak-labels")

@@ -383,3 +383,78 @@ def test_review_queue_skips_pictures_in_the_trash(client, session):
     trashed.trashed_at = None  # restored from the trash
     session.commit()
     assert client.get("/api/inbox?status=review&limit=60").json()["total"] == 2
+
+
+def _name_all_clusters(session, library) -> None:
+    run_clustering(session, FallbackEmbedder())
+    for cluster in session.execute(select(Cluster)).scalars().all():
+        member = session.execute(
+            select(Detection.id).where(Detection.cluster_id == cluster.id).limit(1)
+        ).scalar_one()
+        apply_cluster_name(
+            session, cluster, get_tag(session, library[member], TagCategory.character)
+        )
+    session.commit()
+
+
+def test_recheck_needs_a_named_character(client):
+    response = client.post("/api/inbox/recheck")
+    assert response.status_code == 409 and "Name a character first" in response.json()["detail"]
+
+
+def test_recheck_rematches_stale_suggestions_against_the_characters_now(
+    client, session, library, monkeypatch
+):
+    from app.enums import JobStatus, JobType
+    from app.models import Job
+    from app.pipeline import queue
+    from app.tasks import handlers
+
+    _name_all_clusters(session, library)
+    # a suggestion made when only bob was known: the crop is really alice
+    stale = detection(
+        session,
+        make_image(session, 500),
+        "alice",
+        status=DetectionStatus.suggested,
+        character_tag_id=get_tag(session, "bob", TagCategory.character).id,
+        confidence=0.51,
+    )
+    session.commit()
+
+    body = client.post("/api/inbox/recheck").json()
+    assert body["suggested"] == 1
+    job = session.get(Job, body["job_id"])
+    assert job.type == JobType.assign and job.priority == 30
+
+    monkeypatch.setattr(handlers, "get_embedder", lambda: FallbackEmbedder())
+    claimed = queue.claim(session, [JobType.assign])
+    assert claimed is not None and claimed.id == job.id
+    handlers.handle_assign(session, claimed)
+    session.refresh(stale)
+    assert session.get(Tag, stale.character_tag_id).name == "alice"
+    assert stale.status in (DetectionStatus.confirmed, DetectionStatus.suggested)
+    assert session.get(Job, job.id).status == JobStatus.done
+
+
+def test_recheck_runs_a_waiting_assignment_now_instead_of_queueing_another(
+    client, session, library
+):
+    from app.enums import JobType
+    from app.models import Job
+    from app.pipeline import queue
+
+    _name_all_clusters(session, library)
+    later = dt.datetime.now(dt.UTC) + dt.timedelta(minutes=5)
+    waiting = queue.enqueue(
+        session, JobType.assign, {"reason": "new detections"}, dedupe_key="assign",
+        priority=60, run_after=later,
+    )  # fmt: skip
+    session.commit()
+    body = client.post("/api/inbox/recheck").json()
+    assert body["job_id"] == waiting.id
+    session.expire_all()
+    assert session.query(Job).filter(Job.type == JobType.assign).count() == 1
+    job = session.get(Job, waiting.id)
+    assert job.priority == 30
+    assert job.run_after.replace(tzinfo=dt.UTC) <= dt.datetime.now(dt.UTC)
