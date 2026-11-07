@@ -310,6 +310,17 @@ def migrate_command() -> None:
 # --------------------------------------------------------------------------- processing
 
 
+@app.command("serve")
+def serve_command(
+    host: str = typer.Option("0.0.0.0", help="Address to listen on."),
+    port: int = typer.Option(8000, help="Plain HTTP port."),
+) -> None:
+    """Run the web app: HTTP on PORT and, for the phone app, HTTPS on HTTPS_LISTEN_PORT."""
+    from .server import serve
+
+    serve(host=host, port=port)
+
+
 @app.command("worker")
 def worker_command(
     types: list[str] = typer.Option(  # noqa: B008

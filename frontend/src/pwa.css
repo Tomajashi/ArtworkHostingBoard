@@ -1,0 +1,13 @@
+/* Phone / installed-app additions, loaded after style.css (main.tsx). */
+
+/* Viewer: DetailModal handles horizontal swipes, pinch and double-tap itself; vertical scrolling stays
+   native until the picture is zoomed in, then every drag pans it. */
+.detail-image-wrap.touch-viewer { touch-action: pan-y; }
+.detail-image-wrap.touch-viewer.zoomed { touch-action: none; }
+.touch-viewer .img-frame { transform-origin: 0 0; }
+/* Scrolling inside the viewer never scrolls the page behind it or pulls to refresh. */
+.modal-backdrop, .detail-modal { overscroll-behavior: contain; }
+
+/* InstallApp (Settings → Phone app) */
+.install-app { display: grid; gap: 10px; justify-items: start; max-width: 64ch; }
+.install-app p { margin: 0; line-height: 1.5; }

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, post, pretty } from "../api";
 import { useNotice } from "../notice";
@@ -84,7 +84,18 @@ const host = (link: string) => {
 };
 
 /** Detail view: find where a picture was posted, via SauceNAO (opt-in, consent asked once). */
-export function SourcesPanel({ imageId }: { imageId: number }) {
+/** True when searching is switched on and has a key: the only time search buttons show. */
+export function useSauceReady(): boolean {
+  const status = useSauceStatus();
+  return Boolean(status.data?.enabled && status.data.key_configured);
+}
+
+/**
+ * Detail view: find where a picture was posted, via SauceNAO (opt-in, consent asked once).
+ * Each change of `trigger` (the "Find source" buttons elsewhere) scrolls here and searches,
+ * or just shows the cached result when there is one.
+ */
+export function SourcesPanel({ imageId, trigger = 0 }: { imageId: number; trigger?: number }) {
   const qc = useQueryClient();
   const notice = useNotice();
   const status = useSauceStatus();
@@ -116,6 +127,18 @@ export function SourcesPanel({ imageId }: { imageId: number }) {
     onError: (e) => notice(e.message),
   });
   useEffect(() => setAsking(false), [imageId]);
+  const box = useRef<HTMLDivElement>(null);
+  const handled = useRef(0);
+  const s0 = status.data;
+  const ready = Boolean(s0?.enabled && s0.key_configured) && result.isSuccess;
+  useEffect(() => {
+    if (!trigger || trigger === handled.current || !ready || !s0) return;
+    handled.current = trigger;
+    box.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    if (result.data?.status === "ok" || search.isPending) return; // already searched: show it
+    if (s0.consented_at) search.mutate(false);
+    else setAsking(true);
+  }, [trigger, ready, s0, result.data, search]);
 
   const s = status.data;
   if (!s?.enabled) return null;
@@ -126,7 +149,7 @@ export function SourcesPanel({ imageId }: { imageId: number }) {
   const weak = data?.results.filter((m) => m.similarity < s.min_similarity) ?? [];
 
   return (
-    <div className="strip sources">
+    <div className="strip sources" ref={box}>
       <div className="sources-head">
         <h3>Source (SauceNAO)</h3>
         {s.key_configured && (
@@ -251,6 +274,26 @@ function SourceMatch({ match, weak = false }: { match: SauceMatch; weak?: boolea
         )}
       </div>
     </div>
+  );
+}
+
+/** "Find sources…" for any selection bar; shows only while searching is switched on. */
+export function FindSourcesButton({ ids }: { ids: number[] }) {
+  const ready = useSauceReady();
+  const [open, setOpen] = useState(false);
+  if (!ready) return null;
+  return (
+    <>
+      <button
+        className="secondary"
+        disabled={!ids.length}
+        onClick={() => setOpen(true)}
+        title="Look up where the selected pictures were posted (SauceNAO)"
+      >
+        🔎 Find sources…
+      </button>
+      {open && <SelectionSearchDialog ids={ids} onCancel={() => setOpen(false)} onDone={() => setOpen(false)} />}
+    </>
   );
 }
 

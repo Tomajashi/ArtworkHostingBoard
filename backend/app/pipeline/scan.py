@@ -42,6 +42,10 @@ class ScanAborted(RuntimeError):
     """The library does not look safely mounted; nothing was changed."""
 
 
+class ScanOffline(ScanAborted):
+    """The NAS is offline right now; the scan waits for it (it is not a failure)."""
+
+
 @dataclass(slots=True)
 class ScanStats:
     walked: int = 0
@@ -106,6 +110,12 @@ def iter_files(
 
 def check_library(root: Path) -> None:
     """Raise ScanAborted unless ``root`` looks like a mounted, populated library."""
+    library = settings.library_path
+    if root == library or library in root.parents:
+        from .location import library_online, offline_message
+
+        if not library_online():
+            raise ScanOffline(offline_message())
     if not root.exists():
         raise ScanAborted(f"library path {root} does not exist (is the share mounted?)")
     if not root.is_dir():

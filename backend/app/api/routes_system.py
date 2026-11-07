@@ -90,6 +90,8 @@ def public_config(session: Db) -> dict[str, Any]:
         "version": VERSION,
         "auth_mode": settings.auth_mode,
         "needs_setup": settings.auth_mode == "password" and not stored_password_hash(session),
+        # only the state: where the share is and why it fails is for signed-in users
+        "library": _library_brief(session),
         "safe_mode_default": settings.safe_mode_default,
         "safe_rating_ceiling": settings.safe_rating_ceiling,
         "page_size_default": settings.page_size_default,
@@ -103,6 +105,19 @@ def public_config(session: Db) -> dict[str, Any]:
         "preview_size": settings.preview_size,
         "inbox_min_size": settings.inbox_min_size,
         "tagger_models": sorted(k for k, s in REGISTRY.items() if s.kind == "tagger"),
+    }
+
+
+def _library_brief(session: Session) -> dict[str, Any]:
+    from ..pipeline.location import library_state
+    from .routes_location import needs_library_setup
+
+    state = library_state()
+    return {
+        "state": state.get("state"),
+        "managed": bool(state.get("managed")),
+        "since": state.get("since"),
+        "needs_setup": needs_library_setup(session),
     }
 
 

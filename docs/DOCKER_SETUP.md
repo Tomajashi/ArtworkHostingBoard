@@ -3,6 +3,7 @@
 This guide gets Artwork Hosting Board running in Docker with your art living on a NAS.
 It covers the two common layouts, every way of reaching the NAS, GPUs, and day-2 tasks.
 
+- [0. The short way: install, open the page, answer the setup](#0-the-short-way)
 - [1. What runs](#1-what-runs)
 - [2. Pick a layout](#2-pick-a-layout)
 - [3. Quick start (any Linux host)](#3-quick-start-any-linux-host)
@@ -10,12 +11,32 @@ It covers the two common layouts, every way of reaching the NAS, GPUs, and day-2
 - [5. Platform recipes](#5-platform-recipes): TrueNAS SCALE · Synology · Unraid · Proxmox · Windows/macOS
 - [6. GPU acceleration](#6-gpu-acceleration)
 - [7. Reverse proxy and login](#7-reverse-proxy-and-login)
+- [7b. Phone app (HTTPS)](#7b-phone-app-https)
 - [8. Keeping the NAS responsive](#8-keeping-the-nas-responsive)
 - [9. Operations: updates, backups, offline models](#9-operations)
 - [9b. Deleting artwork and duplicates](#9b-deleting-artwork-and-duplicates)
 - [10. Troubleshooting](#10-troubleshooting)
 
 ---
+
+## 0. The short way
+
+Ready-made files for the two common homes:
+
+- **TrueNAS SCALE**: paste [`deploy/truenas/docker-compose.yaml`](../deploy/truenas/docker-compose.yaml)
+  into *Apps → Install via YAML* (see [section 5](#truenas-scale-2410-electric-eel-or-newer)).
+- **Proxmox** (a Debian VM with Docker) or any Linux box:
+  [`deploy/proxmox/`](../deploy/proxmox/README.md) — `cp .env.example .env`, set the database
+  password, `docker compose up -d`.
+
+Then open the page, choose a password, and answer **Where are your pictures?**: an SMB share, an
+NFS export, a folder on the server, or what Docker already mounts at `/library`. **Test** shows
+what is inside before you save. The board mounts the location itself and keeps it mounted
+([4.0](#40-let-the-board-mount-it-recommended)), so it starts and stays usable while the NAS is
+off. Settings → Library changes it later; Settings → Phone app sets up the Android app
+([7b](#7b-phone-app-https)).
+
+The rest of this guide is the long way: every setting, layout and platform.
 
 ## 1. What runs
 
@@ -107,6 +128,40 @@ in `.env` and run `docker compose pull && docker compose up -d` (images are publ
 the CI workflow on every push to `main`; `:latest-cuda` and `:latest-openvino` variants too).
 
 ## 4. Connecting the library on a NAS
+
+### 4.0 Let the board mount it (recommended)
+
+With [`docker-compose.managed.yml`](../docker-compose.managed.yml) (already part of the files
+in `deploy/`), a small keeper process in the app and worker containers mounts the library from
+the location chosen on the setup screen:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.managed.yml up -d
+# or COMPOSE_FILE=docker-compose.yml:docker-compose.managed.yml in .env
+```
+
+- The containers **always start**, also while the NAS is off. A banner says *NAS offline*;
+  settings and cached thumbnails work, full-size pictures answer "NAS offline", and scans and
+  tagging wait instead of treating the pictures as deleted. The keeper checks the share every
+  20 s and mounts it again on its own when the NAS returns (retrying after 20 s, growing to 2 min).
+- **Setup screen** after the first password, and **Settings → Library** later: SMB (address,
+  share and folder, user, password, version), NFS (address, export, version), *Folder on this
+  server* (a folder browser over `HOST_BROWSE_PATH`, bound read-only at `/host`), or *Already
+  mounted by Docker*. **Test** trial-mounts and explains failures in words ("wrong user or
+  password", "share not found", "NAS not reachable").
+- The password is stored in the data volume (`/data/library.secret`, mode 0600) and never sent
+  back to the browser; the location is in `/data/library.json`.
+- **Coming from the SMB/NFS overlays**: drop `docker-compose.smb.yml`/`nfs.yml` from
+  `COMPOSE_FILE` and add the managed overlay. On the first start the keeper copies `NAS_HOST`,
+  `SMB_SHARE`, `SMB_USERNAME`, `SMB_PASSWORD` (or `NFS_EXPORT`) from `.env`, so nothing has to be
+  typed again; afterwards `SMB_PASSWORD` can go from `.env`.
+
+It needs `cap_add: [SYS_ADMIN, DAC_READ_SEARCH]` (mounting; `mount.cifs` insists on the second)
+and, on hosts with AppArmor (Ubuntu, Debian, TrueNAS SCALE, Proxmox VMs), `security_opt:
+["apparmor:unconfined"]`. The app and worker still run as `PUID:PGID`; only the keeper runs as
+root. If you'd rather not grant that, use one of the ways below, where Docker or the host mounts
+the share (then the board cannot start while the share is unreachable, and an unmounted share
+looks like an empty folder — use `LIBRARY_SENTINEL`).
 
 ### 4a. Bind mount (Docker on the NAS, or a share already mounted on the host)
 
@@ -329,8 +384,11 @@ Synology `@eaDir` thumbnail folders, `#recycle`, `#snapshot`, `.zfs`, `.snapshot
    [`deploy/truenas/docker-compose.yaml`](../deploy/truenas/docker-compose.yaml) and
    replace every `CHANGE_ME` and path. It uses the prebuilt image from GHCR (the YAML
    installer cannot build images).
-4. Open `http://truenas:30880`, set the password, run a scan.
-5. GPU: Apps → Configuration → Settings → *Install NVIDIA Drivers*, switch both images to
+4. Open `http://truenas:30880`, set the password, and on **Where are your pictures?** choose
+   *Folder on this server* and browse to the art dataset (`/host` is the NAS's `/mnt`). Then
+   start the first scan from the same screen.
+5. Phone: Settings → Phone app (HTTPS on port 30443).
+6. GPU: Apps → Configuration → Settings → *Install NVIDIA Drivers*, switch both images to
    `:latest-cuda` and uncomment the worker `deploy:` block.
 
 Using the shell instead of the UI also works: put the repo on a dataset and follow
@@ -356,8 +414,11 @@ cache pool (`/mnt/cache/appdata/artwork-board/...`), not the array.
 
 ### Proxmox VE
 
-- **VM (recommended)**: Debian 12 VM, 4+ vCPU, 8 GB RAM, Docker per section 3, library over
-  **NFS** (section 4b). GPU: PCIe passthrough of the card to the VM, install the NVIDIA
+Ready-made: [`deploy/proxmox/`](../deploy/proxmox/README.md) (compose file, `.env.example` and a
+walk-through). The notes below are the background.
+
+- **VM (recommended)**: Debian 12 VM, 4+ vCPU, 8 GB RAM, Docker per section 3, the board mounting
+  the NAS share itself (section 4.0), or the library over **NFS** (section 4b). GPU: PCIe passthrough of the card to the VM, install the NVIDIA
   driver + Container Toolkit inside, then section 6.
 - **LXC**: an *unprivileged* container cannot mount NFS/SMB itself. Mount the share on the
   Proxmox host (fstab, section 4d) and bind it in: `pct set <id> -mp0 /mnt/art,mp=/mnt/art,ro=1`.
@@ -478,6 +539,28 @@ Do not publish port 8000 to the LAN in that case (`PORT=127.0.0.1:8000`).
 
 `AUTH_MODE=none` is only for a trusted, single-user LAN; the Settings page warns about it.
 
+## 7b. Phone app (HTTPS)
+
+The board installs on Android as an app (a PWA: home-screen icon, full screen, opens even when
+the server is unreachable), but Android only installs web apps from an `https://` address.
+`board serve` (the image's default command) therefore also listens on **8443** with a
+certificate from the board's own private certificate authority (made once, kept in
+`/data/tls`). **Settings → Phone app** walks through it:
+
+1. Enter the address(es) the phone uses (`192.168.1.20`, `truenas.local`, a Tailscale name).
+   The certificate is issued for them at once; no restart.
+2. Scan the QR code to download the CA certificate, then on the phone: Settings → Security &
+   privacy → More security settings → Encryption & credentials → Install a certificate → CA
+   certificate. The page shows the fingerprint to compare.
+3. Open the `https://…:8443` address (second QR code), sign in, and choose **Install app**.
+
+Ports: `HTTPS_PORT` in `.env` is the host port (default 8443); `HTTPS_LISTEN_PORT=0` turns the
+listener off. Certificates renew themselves 30 days before they expire.
+
+Without installing a certificate: `tailscale serve --bg 8000` gives the board a trusted
+`https://<machine>.<tailnet>.ts.net` address that also works away from home, or put a reverse
+proxy with your own domain in front of port 8000 (below).
+
 ## 8. Keeping the NAS responsive
 
 Indexing is CPU-heavy and reads every file a few times. On a NAS that also serves files:
@@ -588,6 +671,10 @@ those are a second safety net for anything removed with Empty trash.
 
 | Symptom | Cause / fix |
 | --- | --- |
+| Setup / Test: *mount.cifs needs the DAC_READ_SEARCH capability* (`Unable to apply new capability set`) | Add `DAC_READ_SEARCH` next to `SYS_ADMIN` under `cap_add` (section 4.0). |
+| Setup / Test: *the server's security profile blocks mounting* | AppArmor: add `security_opt: ["apparmor:unconfined"]` to app and worker. |
+| Setup offers only *Already mounted by Docker* | The container lacks `SYS_ADMIN`, so the keeper did not start. Use the managed overlay (section 4.0). |
+| Banner *NAS offline* although the NAS is on | Settings → Library shows the keeper's last error. Wrong address after a NAS IP change is the usual cause; the keeper retries every 20 s – 2 min. |
 | `exec /usr/local/bin/docker-entrypoint: no such file or directory` | Repo checked out with CRLF on Windows and an old image. Rebuild (`--build`); the Dockerfile strips CRs and `.gitattributes` keeps LF. |
 | Worker log: `/library is not readable by uid …` | `PUID`/`PGID` cannot read the share. Use the files' owner from `ls -ln`, add the group to `EXTRA_GIDS`, or for SMB check the overlay's uid/gid. |
 | Scan job fails: `library … is empty … probably not mounted` | Share not mounted (NFS/SMB down, wrong path). Nothing was changed. Fix the mount; `board doctor` shows what the container sees. |

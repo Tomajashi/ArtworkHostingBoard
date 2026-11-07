@@ -12,6 +12,16 @@
 # Your art dataset (e.g. tank/media/art) only needs to be READABLE by uid/gid 568 or by a
 # group listed in EXTRA_GIDS - give "apps" read access in its ACL; never write access.
 #
+# Then open http://<truenas>:30880, choose a password, and answer "Where are your pictures?":
+# pick "Folder on this server" and browse to your art dataset (/host is the NAS's /mnt). The
+# board mounts it itself, keeps it mounted, and starts even when a share is unreachable; an
+# SMB or NFS share on another NAS works the same way. Change it later in Settings -> Library.
+# That is what SYS_ADMIN (+ DAC_READ_SEARCH for SMB) and the unconfined AppArmor profile
+# below are for; the app itself still runs as 568:568.
+#
+# Phone app: Settings -> Phone app sets up HTTPS on port 30443 (Android installs web apps
+# only over HTTPS) with the board's own certificate.
+#
 # GPU: TrueNAS > Apps > Configuration > Settings > "Install NVIDIA Drivers", then switch
 # both images to :latest-cuda and uncomment the worker's deploy block.
 services:
@@ -47,19 +57,24 @@ services:
       TZ: Europe/Berlin
       AUTH_MODE: password
       EXPORT_PATH: /export
+      HTTPS_PUBLIC_PORT: "30443"
       TAGGER_MODEL: wd-eva02-large-tagger-v3
       ONNX_THREADS: "4"
       WORKER_CONCURRENCY: "1"
       SCAN_INTERVAL_MINUTES: "60"
-      LIBRARY_SENTINEL: ""
-      EXPORT_SYMLINK_ROOT: /mnt/tank/media/art
+      # Host path of the art folder, so exported symlinks resolve outside Docker (optional)
+      EXPORT_SYMLINK_ROOT: ""
+    # the library is mounted by the board itself (see above)
+    cap_add: &caps [SYS_ADMIN, DAC_READ_SEARCH]
+    security_opt: &security ["apparmor:unconfined"]
     volumes: &vols
-      - /mnt/tank/media/art:/library:ro
+      - /mnt:/host:ro
       - /mnt/tank/apps/artwork-board/data:/data
       - /mnt/tank/apps/artwork-board/models:/models
       - /mnt/tank/apps/artwork-board/export:/export
     ports:
       - "30880:8000"
+      - "30443:8443"
     depends_on:
       db:
         condition: service_healthy
@@ -69,6 +84,8 @@ services:
     image: ghcr.io/tomajashi/artworkhostingboard:latest
     command: ["board", "worker"]
     environment: *env
+    cap_add: *caps
+    security_opt: *security
     volumes: *vols
     depends_on:
       app:

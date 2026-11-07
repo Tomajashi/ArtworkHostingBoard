@@ -161,6 +161,12 @@ class Settings(BaseSettings):
     # Optional file that must exist in the library root (e.g. ".artwork-board") before a
     # scan is trusted. Protects against an NFS/SMB mount that silently failed.
     library_sentinel: str = ""
+    # Socket and status file of the mount keeper (app/mountd.py), private to each container.
+    mountd_run_dir: Path = Path("/run/board")
+    # HTTPS listener for the phone app (`board serve`; 0 = off) and the port the phone uses
+    # to reach it (the host side of the compose port mapping, when that differs).
+    https_listen_port: int = 8443
+    https_public_port: int = 0
     scan_io_pause_ms: int = 0  # sleep between scan batches to go easy on the NAS
     scan_threads: int = 4  # parallel file reads while hashing (hides NFS/SMB latency)
 

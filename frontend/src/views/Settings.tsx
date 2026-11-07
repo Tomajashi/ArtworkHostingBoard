@@ -6,6 +6,7 @@ import { quotaText, useSauceStatus } from "../components/SauceNao";
 import { searchFor } from "../router";
 import { useSafeMode } from "../safe";
 import { LibraryPanel } from "./LibrarySettings";
+import { PhonePanel } from "./PhoneApp";
 
 type Field = { key: string; kind: "int" | "float" | "choice" | "bool"; min?: number; max?: number; choices?: string[]; default: unknown };
 type SettingsPage = { values: Record<string, unknown>; overrides: Record<string, unknown>; defaults: Record<string, unknown>; schema: Field[] };
@@ -68,6 +69,7 @@ export function Settings() {
       </div>
       <SystemPanel />
       <LibraryPanel />
+      <PhonePanel />
       <DisplayPanel />
       <ReverseSearchPanel />
       <CalibrationPanel />

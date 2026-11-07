@@ -23,6 +23,7 @@ os.environ["MODELS_PATH"] = str(TMP / "models")
 os.environ["EXPORT_PATH"] = str(TMP / "export")
 # not created here: tests that need a video library make it (see test_videos.py)
 os.environ["VIDEO_PATH"] = str(TMP / "videos")
+os.environ["MOUNTD_RUN_DIR"] = str(TMP / "run")  # no mount keeper unless a test fakes one
 os.environ["AUTH_MODE"] = "none"
 os.environ["SCAN_INTERVAL_MINUTES"] = "0"
 
@@ -47,6 +48,16 @@ def settings_isolation():
     yield
     for key, value in _BASE_SETTINGS.items():
         setattr(settings, key, value)
+
+
+@pytest.fixture(autouse=True)
+def fresh_library_state():
+    """The library state is cached for a moment; every test starts from a fresh look."""
+    from app.pipeline import location
+
+    location.forget_state()
+    yield
+    location.forget_state()
 
 
 @pytest.fixture(autouse=True)

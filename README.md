@@ -35,6 +35,13 @@ browse and search booru-style. Originals are never moved or modified.
 **→ [docs/DOCKER_SETUP.md](docs/DOCKER_SETUP.md)** — full guide: TrueNAS SCALE, Synology,
 Unraid, Proxmox, Docker Desktop, NFS/SMB, GPUs, reverse proxy, backups, troubleshooting.
 
+Ready-made: **TrueNAS SCALE** — paste [`deploy/truenas/docker-compose.yaml`](deploy/truenas/docker-compose.yaml)
+into *Apps → Install via YAML*; **Proxmox** or any Linux box with Docker —
+[`deploy/proxmox/`](deploy/proxmox/README.md). Open the page, choose a password, and the board
+asks **where your pictures are** (SMB share, NFS export, or a folder on the server), mounts the
+location itself and starts even while the NAS is off. Settings → **Phone app** installs it on
+Android.
+
 The short version on a Linux host where the art is at `/mnt/art`:
 
 ```bash
@@ -47,8 +54,9 @@ docker compose exec worker board doctor     # checks mounts, permissions, models
 
 Open `http://<host>:8000`, choose a password, then **Processing → Scan library now**.
 
-Library on another machine? Add `-f docker-compose.nfs.yml` or `-f docker-compose.smb.yml`
-(see the guide). NVIDIA GPU: add `-f docker-compose.gpu.yml`.
+Library on another machine? Add `-f docker-compose.managed.yml` and pick the share on the setup
+screen (or let Docker mount it with `-f docker-compose.nfs.yml` / `-f docker-compose.smb.yml`;
+see the guide). NVIDIA GPU: add `-f docker-compose.gpu.yml`.
 
 ## First run
 

@@ -154,6 +154,50 @@ test("a strong match offers its tags; one click adds one to the picture", async 
   expect(state.calls.filter((c) => c.path === "/api/images/3/tags")).toHaveLength(1); // nothing else was added
 });
 
+test("the 🔎 on a grid card opens the picture and searches it right away", async ({ page }) => {
+  const state = await mockApi(page);
+  await setup(page, state, { enabled: true, consented: true, searched: false });
+  await page.goto("/#/library");
+  const card = page.locator(".art-card").nth(2);
+  await card.hover();
+  await card.getByRole("button", { name: "Find the source of picture 3" }).click();
+
+  await expect(page.getByRole("dialog", { name: "Image 3" })).toBeVisible();
+  await expect(page.locator(".sources")).toContainText("93.5% re:zero");
+  expect(state.calls.filter((c) => c.method === "POST").map((c) => c.path)).toEqual(["/api/images/3/saucenao"]);
+});
+
+test("🔎 Find source at the top of the detail view asks consent once, then shows the result", async ({ page }) => {
+  const state = await mockApi(page);
+  await setup(page, state, { enabled: true, consented: false, searched: false });
+  await openThird(page);
+  const detail = page.getByRole("dialog", { name: "Image 3" });
+  await detail.getByRole("button", { name: "🔎 Find source", exact: true }).click();
+
+  const consent = page.getByRole("dialog", { name: "Send pictures to SauceNAO" });
+  await consent.getByRole("button", { name: "Send and search" }).click();
+  await expect(page.locator(".sources")).toContainText("93.5% re:zero");
+
+  // already searched: the button only brings the result into view, it does not search again
+  await detail.getByRole("button", { name: "🔎 Find source", exact: true }).click();
+  await expect(page.locator(".sources")).toBeInViewport();
+  expect(state.calls.filter((c) => c.method === "POST").map((c) => c.path)).toEqual([
+    "/api/saucenao/consent",
+    "/api/images/3/saucenao",
+  ]);
+});
+
+test("cards and the detail view show no 🔎 while SauceNAO is switched off", async ({ page }) => {
+  const state = await mockApi(page);
+  await setup(page, state, { enabled: false, consented: false, searched: false });
+  await page.goto("/#/library");
+  await page.locator(".art-card").nth(2).hover();
+  await expect(page.getByRole("button", { name: /Find the source/ })).toHaveCount(0);
+  await page.locator(".art-card").nth(2).click();
+  await expect(page.getByRole("dialog", { name: "Image 3" })).toContainText("Original");
+  await expect(page.getByRole("button", { name: /Find source/ })).toHaveCount(0);
+});
+
 test("cancelling the consent dialog sends nothing", async ({ page }) => {
   const state = await mockApi(page);
   await setup(page, state, { enabled: true, consented: false, searched: false });

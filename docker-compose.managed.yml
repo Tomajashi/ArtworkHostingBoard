@@ -1,0 +1,38 @@
+# The board mounts the library itself: an SMB share, an NFS export or a folder on this server.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.managed.yml up -d
+#   (or add it to COMPOSE_FILE in .env, in place of docker-compose.smb.yml / nfs.yml)
+#
+# With this overlay the containers always start, also while the NAS is off, and the location
+# is chosen on the first-run screen (later: Settings -> Library). A small keeper process in
+# each container (root, app/mountd.py) mounts it, checks it every 20 s and mounts it again
+# when the NAS comes back. Meanwhile the board stays usable: settings, cached thumbnails;
+# scans and tagging wait instead of treating the pictures as gone. Without this overlay
+# Docker mounts the share, and the board cannot start at all while the share is unreachable.
+#
+# Mounting needs the SYS_ADMIN capability (plus DAC_READ_SEARCH, which mount.cifs insists
+# on) and, on hosts with AppArmor (Ubuntu, Debian,
+# TrueNAS SCALE, Proxmox), an unconfined profile: Docker's default profile forbids mount.
+# The app and worker themselves still run as PUID:PGID; only the keeper runs as root. If
+# you'd rather not grant that, mount the share on the host and bind it at /library instead
+# (see docs/DOCKER_SETUP.md, "Library on a NAS").
+#
+# "Folder on this server": HOST_BROWSE_PATH (e.g. /mnt on TrueNAS, /srv on a Linux box) is
+# bound read-only at /host so the setup screen can browse it. Default: an empty ./host.
+#
+# Coming from docker-compose.smb.yml or nfs.yml: on the first start the keeper copies
+# NAS_HOST, SMB_SHARE, SMB_USERNAME, SMB_PASSWORD (or NFS_EXPORT) from .env, so nothing has
+# to be typed again. SMB_PASSWORD is only read that once; after that it lives (mode 0600) in
+# the data volume and can be removed from .env.
+x-managed: &managed
+  # SYS_ADMIN to mount; DAC_READ_SEARCH because mount.cifs refuses to run without it
+  cap_add: [SYS_ADMIN, DAC_READ_SEARCH]
+  security_opt: ["apparmor:unconfined"]
+  environment:
+    SMB_PASSWORD: ${SMB_PASSWORD:-}
+  volumes:
+    - ${HOST_BROWSE_PATH:-./host}:/host:ro
+
+services:
+  app: *managed
+  worker: *managed

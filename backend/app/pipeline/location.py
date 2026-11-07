@@ -1,10 +1,18 @@
 """Where the library lives: the share behind /library, how a PC reaches it, and moving it.
 
-Docker mounts the library (a bind mount, or an SMB/NFS volume from the compose overlays),
-so the app cannot switch shares by itself. The settings page stores the wanted location as
-a *pending* change; ``scripts/set-library.ps1`` / ``set-library.sh`` on the Docker host read
-it with ``board library-target``, test-mount it, update ``.env`` and recreate the mount.
-Passwords never pass through the app: they stay in ``.env`` (the scripts can prompt).
+Two set-ups:
+
+* **Managed** (the container has CAP_SYS_ADMIN): the mount keeper (``app/mountd.py``) mounts
+  the location chosen on the setup screen and keeps it mounted; the board starts and stays
+  usable while the NAS is off. See :mod:`app.library_config`.
+* **Docker** (no keeper): Docker mounts the library (a bind mount, or an SMB/NFS volume from
+  the compose overlays), so the app cannot switch shares by itself. The settings page stores
+  the wanted location as a *pending* change; ``scripts/set-library.ps1`` / ``set-library.sh``
+  on the Docker host read it with ``board library-target``, test-mount it, update ``.env``
+  and recreate the mount.
+
+Either way :func:`library_state` says whether the pictures can be read right now; scans,
+jobs and the file endpoints wait while it says offline instead of treating files as gone.
 """
 
 from __future__ import annotations
@@ -12,10 +20,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 from typing import Any
 
 from sqlalchemy.orm import Session
 
+from .. import library_config as lc
 from ..models import SettingKV
 from ..settings import settings
 
@@ -58,6 +69,60 @@ def _access(mode: int) -> bool:
         return settings.library_path.is_dir() and os.access(settings.library_path, mode)
     except OSError:
         return False
+
+
+_STATE_TTL = 2.0  # seconds; file requests ask often, the keeper writes every few seconds
+_state_lock = threading.Lock()
+_state_cache: tuple[float, dict[str, Any]] | None = None
+
+
+def forget_state() -> None:
+    """Drop the cached library state (tests, and right after applying a new location)."""
+    global _state_cache
+    with _state_lock:
+        _state_cache = None
+
+
+def library_state() -> dict[str, Any]:
+    """Whether the pictures can be read right now, and why not.
+
+    ``state`` is ``online``, ``offline``, ``connecting`` (the keeper is mounting) or
+    ``unconfigured`` (managed, before setup). ``managed`` says whether the keeper runs here.
+    """
+    global _state_cache
+    now = time.monotonic()
+    with _state_lock:
+        if _state_cache and now - _state_cache[0] < _STATE_TTL:
+            return _state_cache[1]
+    status = lc.read_status()
+    if status is None:
+        readable = _access(os.R_OK | os.X_OK)
+        managed = lc.managed()
+        if managed:
+            error = "the mount keeper stopped reporting; restart the container"
+        else:
+            error = f"{settings.library_path} isn't readable; is the share mounted?"
+        status = {
+            "state": "online" if readable else "offline",
+            "managed": managed,
+            "kind": "docker",
+            "source": settings.library_url,
+            "since": None,
+            "error": None if readable else error,
+        }
+    with _state_lock:
+        _state_cache = (now, status)
+    return status
+
+
+def library_online() -> bool:
+    return library_state().get("state") == "online"
+
+
+def offline_message() -> str:
+    state = library_state()
+    detail = state.get("error")
+    return "The NAS is offline" + (f" ({detail})" if detail else "") + "; waiting for it to return."
 
 
 def current() -> dict[str, Any]:

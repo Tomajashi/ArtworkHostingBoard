@@ -2,6 +2,7 @@ import { InfiniteData, QueryClient, useInfiniteQuery, useMutation, useQuery, use
 import { useState } from "react";
 import { api, Character, ClusterDetail, ClusterItem, cropUrl, ImageItem, InboxItem, post, pretty, ratingAbove, thumbUrl } from "../api";
 import { DeleteDialog } from "../components/DeleteDialog";
+import { FindSourcesButton } from "../components/SauceNao";
 import { TagInput } from "../components/TagInput";
 import { useNotice } from "../notice";
 import { useSafeMode } from "../safe";
@@ -793,6 +794,7 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
           <button className="primary" disabled={!target.trim() || move.isPending} onClick={() => moveTo(target)}>
             Move {selected.size}
           </button>
+          <FindSourcesButton ids={ids} />
           <span className="sep" />
           <button className="secondary danger" disabled={move.isPending} onClick={() => move.mutate({ ids, to: null })}>
             Remove {selected.size} from {name}
