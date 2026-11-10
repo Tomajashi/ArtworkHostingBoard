@@ -49,10 +49,30 @@ React/Vite SPA is built into the API image and served from the same origin.
 recomputed by the `dedup` job (`pipeline/dedup.py`): pHash candidates (Hamming distance ≤
 `dedup_max_distance`) verified on the 256 px thumbnails, complete linkage for same-image
 groups. Groups a human dismissed with "Not duplicates" are marked `dup_keep` and stay
-dismissed. Byte-identical copies are simply
+dismissed. Finding the candidates and comparing the thumbnails runs in Rust on every
+core (see "Native code" below). Byte-identical copies are simply
 several `image_paths` rows of one image. Optional deletion (ADR 0006) moves files into
 `<library>/.artwork-board-trash/` and flags the path `trashed`; an image whose every path is
 trashed gets `trashed_at` and drops out of search until restored or the trash is emptied.
+
+## Native code
+
+Nearly all the heavy work was native before any Rust: ONNX Runtime runs the models, Pillow,
+libvips and FFmpeg decode and resize, OpenSSL hashes, numpy and PostgreSQL do the maths.
+`backend/native` (the `board_native` wheel, PyO3 + rayon, built in the image's `native`
+stage) covers the three places where Python itself was the bottleneck:
+
+| Job | In Python | In Rust |
+| --- | --- | --- |
+| `dedup`: pHash candidates | numpy per bucket + a Python union-find | one sorted pass per band |
+| `dedup`: thumbnail verification | numpy, ~1 ms a pair, one core | every pair of a batch, all cores |
+| `cluster`: OPTICS | scikit-learn, a Python loop over the points | the same algorithm, same labels |
+
+`app/native.py` is the only importer. Each routine keeps its Python twin in place as the
+reference and the fallback (no Rust toolchain, or `NATIVE_ACCEL=false`), and
+`tests/test_native.py` holds the two to the same output: the bilinear resize is Pillow's
+bit for bit, the cluster labels are scikit-learn's. `ONNX_THREADS` caps the Rust thread
+pool as well.
 
 ## Series
 

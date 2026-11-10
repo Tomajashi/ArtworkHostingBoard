@@ -1,0 +1,24 @@
+[package]
+name = "board-native"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+description = "Rust routines for the CPU-bound loops of the artwork board (see app/native.py)"
+license = "MIT"
+publish = false
+
+[lib]
+name = "board_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+# abi3: one wheel for every CPython >= 3.12, so a Python patch release never needs a rebuild
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py312"] }
+numpy = "0.23"
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

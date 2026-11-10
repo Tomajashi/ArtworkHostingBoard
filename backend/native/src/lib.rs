@@ -1,0 +1,238 @@
+//! `board_native`: the artwork board's CPU-bound loops in Rust.
+//!
+//! Only work that Python itself was the bottleneck for lives here. Model inference (ONNX
+//! Runtime), image decoding (Pillow, libvips) and hashing (OpenSSL) were native already.
+//! Every function releases the GIL and has a pure-Python twin in `app/` that produces the
+//! same result and is used when this module is not installed (see `app/native.py`).
+
+use std::borrow::Cow;
+
+use numpy::ndarray::Array3;
+use numpy::{
+    IntoPyArray, PyArray1, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
+    PyUntypedArrayMethods,
+};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+
+mod dedup;
+mod optics;
+mod resize;
+
+use dedup::Thumb;
+
+type Ints<'py> = Bound<'py, PyArray1<i64>>;
+type Floats<'py> = Bound<'py, PyArray1<f64>>;
+
+/// Run `work` on `threads` rayon threads (0 = the shared pool, one thread per core).
+fn in_pool<R: Send>(threads: usize, work: impl FnOnce() -> R + Send) -> PyResult<R> {
+    if threads == 0 {
+        return Ok(work());
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(|exc| PyRuntimeError::new_err(exc.to_string()))?;
+    Ok(pool.install(work))
+}
+
+fn thumb<'a>(array: &'a PyReadonlyArray3<'_, u8>) -> PyResult<Thumb<'a>> {
+    let shape = array.shape();
+    if shape[2] != 3 || shape[0] == 0 || shape[1] == 0 {
+        return Err(PyValueError::new_err(format!(
+            "expected a non-empty (height, width, 3) uint8 array, got {shape:?}"
+        )));
+    }
+    let pixels = match array.as_slice() {
+        Ok(slice) => Cow::Borrowed(slice),
+        Err(_) => Cow::Owned(array.as_array().iter().copied().collect()),
+    };
+    Ok(Thumb {
+        pixels,
+        height: shape[0],
+        width: shape[1],
+    })
+}
+
+fn check_region(region: usize) -> PyResult<()> {
+    if region == 0 {
+        return Err(PyValueError::new_err("region must be at least 1"));
+    }
+    Ok(())
+}
+
+/// near_duplicate_groups(ids, hashes, max_distance, max_bucket=5000) -> (members, offsets)
+///
+/// Groups of ids whose 64-bit hashes are within `max_distance` bits, flattened: group `i`
+/// is `members[offsets[i]:offsets[i + 1]]`.
+#[pyfunction]
+#[pyo3(signature = (ids, hashes, max_distance, max_bucket=5000))]
+fn near_duplicate_groups<'py>(
+    py: Python<'py>,
+    ids: PyReadonlyArray1<'py, i64>,
+    hashes: PyReadonlyArray1<'py, u64>,
+    max_distance: u32,
+    max_bucket: usize,
+) -> PyResult<(Ints<'py>, Ints<'py>)> {
+    let ids = ids.as_array().to_vec();
+    let hashes = hashes.as_array().to_vec();
+    if ids.len() != hashes.len() {
+        return Err(PyValueError::new_err("ids and hashes differ in length"));
+    }
+    if max_distance > 63 {
+        return Err(PyValueError::new_err("max_distance must be below 64"));
+    }
+    if ids.len() > u32::MAX as usize {
+        return Err(PyValueError::new_err("too many hashes"));
+    }
+    let (members, offsets) =
+        py.allow_threads(|| dedup::near_duplicate_groups(&ids, &hashes, max_distance, max_bucket));
+    Ok((members.into_pyarray(py), offsets.into_pyarray(py)))
+}
+
+/// verify_pairs(thumbs, hashes, labels, max_distance, region=16, threads=0)
+///     -> (a, b, mean, worst)
+///
+/// Compares every pair of thumbnails that share a label and whose hashes are within
+/// `max_distance` bits. `a`/`b` index into `thumbs` (a < b, row-major order); `mean` and
+/// `worst` are the mean difference and the worst `region` px block on the 0-255 scale.
+#[pyfunction]
+#[pyo3(signature = (thumbs, hashes, labels, max_distance, region=16, threads=0))]
+fn verify_pairs<'py>(
+    py: Python<'py>,
+    thumbs: Vec<PyReadonlyArray3<'py, u8>>,
+    hashes: PyReadonlyArray1<'py, u64>,
+    labels: PyReadonlyArray1<'py, i64>,
+    max_distance: u32,
+    region: usize,
+    threads: usize,
+) -> PyResult<(Ints<'py>, Ints<'py>, Floats<'py>, Floats<'py>)> {
+    check_region(region)?;
+    let hashes = hashes.as_array().to_vec();
+    let labels = labels.as_array().to_vec();
+    if hashes.len() != thumbs.len() || labels.len() != thumbs.len() {
+        return Err(PyValueError::new_err(
+            "thumbs, hashes and labels differ in length",
+        ));
+    }
+    let decoded = thumbs.iter().map(thumb).collect::<PyResult<Vec<_>>>()?;
+    let (pairs, stats) = py.allow_threads(|| {
+        let pairs = dedup::close_pairs(&hashes, &labels, max_distance);
+        let stats = in_pool(threads, || dedup::diff_pairs(&decoded, &pairs, region));
+        (pairs, stats)
+    });
+    let stats = stats?;
+    let a: Vec<i64> = pairs.iter().map(|p| i64::from(p.0)).collect();
+    let b: Vec<i64> = pairs.iter().map(|p| i64::from(p.1)).collect();
+    let mean: Vec<f64> = stats.iter().map(|s| s.0).collect();
+    let worst: Vec<f64> = stats.iter().map(|s| s.1).collect();
+    Ok((
+        a.into_pyarray(py),
+        b.into_pyarray(py),
+        mean.into_pyarray(py),
+        worst.into_pyarray(py),
+    ))
+}
+
+/// region_diff(a, b, region=16) -> (mean, worst)
+///
+/// One pair of RGB thumbnails; `b` is resized to `a`'s size first when they differ.
+#[pyfunction]
+#[pyo3(signature = (a, b, region=16))]
+fn region_diff(
+    py: Python<'_>,
+    a: PyReadonlyArray3<'_, u8>,
+    b: PyReadonlyArray3<'_, u8>,
+    region: usize,
+) -> PyResult<(f64, f64)> {
+    check_region(region)?;
+    let (a, b) = (thumb(&a)?, thumb(&b)?);
+    Ok(py.allow_threads(|| dedup::thumb_diff(&a, &b, region)))
+}
+
+/// resize_bilinear(image, height, width) -> image
+///
+/// `PIL.Image.resize((width, height), BILINEAR)` for an RGB uint8 array, bit for bit.
+#[pyfunction]
+fn resize_bilinear<'py>(
+    py: Python<'py>,
+    image: PyReadonlyArray3<'py, u8>,
+    height: usize,
+    width: usize,
+) -> PyResult<Bound<'py, PyArray3<u8>>> {
+    if height == 0 || width == 0 {
+        return Err(PyValueError::new_err("height and width must be positive"));
+    }
+    let src = thumb(&image)?;
+    let out = py.allow_threads(|| {
+        resize::resize_bilinear(&src.pixels, src.height, src.width, height, width)
+    });
+    let out = Array3::from_shape_vec((height, width, 3), out)
+        .map_err(|exc| PyRuntimeError::new_err(exc.to_string()))?;
+    Ok(out.into_pyarray(py))
+}
+
+/// optics(dist, min_samples, max_eps, min_cluster_size, xi=0.05, threads=0) -> labels
+///
+/// scikit-learn's `OPTICS(metric="precomputed", cluster_method="xi").fit_predict(dist)`.
+#[pyfunction]
+#[pyo3(name = "optics", signature = (dist, min_samples, max_eps, min_cluster_size, xi=0.05, threads=0))]
+fn optics_py<'py>(
+    py: Python<'py>,
+    dist: PyReadonlyArray2<'py, f64>,
+    min_samples: usize,
+    max_eps: f64,
+    min_cluster_size: usize,
+    xi: f64,
+    threads: usize,
+) -> PyResult<Ints<'py>> {
+    let shape = dist.shape();
+    let n = shape[0];
+    if n == 0 || shape[1] != n {
+        return Err(PyValueError::new_err(format!(
+            "expected a square distance matrix, got {shape:?}"
+        )));
+    }
+    if min_samples < 2 || min_samples > n {
+        return Err(PyValueError::new_err(format!(
+            "min_samples must be between 2 and the number of samples ({n}), got {min_samples}"
+        )));
+    }
+    if min_cluster_size < 2 || min_cluster_size > n {
+        return Err(PyValueError::new_err(format!(
+            "min_cluster_size must be between 2 and the number of samples ({n}), \
+             got {min_cluster_size}"
+        )));
+    }
+    if !(0.0..=1.0).contains(&xi) || max_eps.is_nan() || max_eps < 0.0 {
+        return Err(PyValueError::new_err(
+            "xi must be within 0..1 and max_eps non-negative",
+        ));
+    }
+    let matrix: Cow<[f64]> = match dist.as_slice() {
+        Ok(slice) => Cow::Borrowed(slice),
+        Err(_) => Cow::Owned(dist.as_array().iter().copied().collect()),
+    };
+    if matrix.iter().any(|v| !v.is_finite() || *v < 0.0) {
+        return Err(PyValueError::new_err(
+            "distances must be finite and non-negative",
+        ));
+    }
+    let labels = py.allow_threads(|| {
+        in_pool(threads, || {
+            optics::optics_labels(&matrix, n, min_samples, max_eps, min_cluster_size, xi)
+        })
+    })?;
+    Ok(labels.into_pyarray(py))
+}
+
+#[pymodule]
+fn board_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    module.add_function(wrap_pyfunction!(near_duplicate_groups, module)?)?;
+    module.add_function(wrap_pyfunction!(verify_pairs, module)?)?;
+    module.add_function(wrap_pyfunction!(region_diff, module)?)?;
+    module.add_function(wrap_pyfunction!(resize_bilinear, module)?)?;
+    module.add_function(wrap_pyfunction!(optics_py, module)?)?;
+    Ok(())
+}

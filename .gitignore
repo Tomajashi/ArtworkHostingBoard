@@ -7,6 +7,9 @@ venv/
 .ruff_cache/
 *.egg-info/
 
+# Rust build output (backend/native)
+target/
+
 # Local runtime data (docker-compose.yml host-path defaults)
 /data/
 /models/

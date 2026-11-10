@@ -15,7 +15,8 @@ Licences below are what the upstream model cards / package metadata declared whe
 | ONNX Runtime (CPU / GPU / OpenVINO) | Microsoft | MIT | GPU builds pull NVIDIA CUDA/cuDNN wheels under NVIDIA's licence. |
 | pgvector | pgvector | PostgreSQL licence | Database image `pgvector/pgvector`. |
 | Pillow / pillow-heif / pyvips / libvips | — | HPND / BSD-3 / MIT / LGPL-2.1 | Decoding and thumbnails. |
-| scikit-learn / SciPy / NumPy | — | BSD-3-Clause | Clustering and numerics. |
+| scikit-learn / SciPy / NumPy | — | BSD-3-Clause | Clustering and numerics. `backend/native/src/optics.rs` is a port of scikit-learn's OPTICS. |
+| PyO3 / rust-numpy / rayon | crates.io | MIT or Apache-2.0 / BSD-2-Clause / MIT or Apache-2.0 | Compiled into the `board_native` wheel. |
 | FastAPI / SQLAlchemy / Alembic | — | MIT | API and persistence. |
 | React / TanStack Query & Virtual | — | MIT | Frontend. |
 
