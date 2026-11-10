@@ -1,6 +1,7 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { api, formatBytes, post, thumbUrl } from "../api";
+import { type QueuedDelete, trackDelete, usePendingPaths, workerHint } from "../deleteJobs";
 import { useNotice } from "../notice";
 import { href } from "../router";
 
@@ -123,26 +124,31 @@ function Groups({ kind, onOpen }: { kind: string; onOpen: (id: number, ids: numb
   const deleteSelected = async () => {
     if (!window.confirm(`Move ${versions} version(s) in ${selected.length} group(s) to the trash on the NAS? They can be restored from the Trash tab.`))
       return;
-    let moved = 0;
+    // each group becomes a worker job; the answers come back at once (see deleteJobs.tsx)
+    let moving = 0;
+    let hint = "";
     const problems: string[] = [];
     for (const [i, g] of selected.entries()) {
       setProgress(`Deleting… ${i + 1}/${selected.length}`);
       const c = choiceOf(g);
       try {
-        const r = await post<{ trashed_images: number; errors: string[] }>("/api/duplicates/resolve", {
+        const r = await post<QueuedDelete>("/api/duplicates/resolve", {
           keep: c.keep,
           trash_images: [...c.remove],
           merge_metadata: merge,
         });
-        moved += r.trashed_images;
-        problems.push(...r.errors);
+        trackDelete(r);
+        moving += c.remove.size;
+        hint = workerHint(r);
       } catch (e) {
         problems.push((e as Error).message);
       }
     }
     setProgress(null);
     setChoices({});
-    notice(`Moved ${moved} version(s) to the trash.${problems.length ? ` Problems: ${problems.slice(0, 3).join("; ")}` : ""}`);
+    notice(
+      `Moving ${moving} version(s) to the trash in the background.${hint}${problems.length ? ` Problems: ${problems.slice(0, 3).join("; ")}` : ""}`,
+    );
     refresh();
   };
 
@@ -350,14 +356,15 @@ const SimilarGroup = memo(function SimilarGroup({
     onChange({ keep, remove: next });
   };
   const resolve = useMutation({
-    mutationFn: () => post<{ trashed_images: number; merged_tags: number; errors: string[] }>("/api/duplicates/resolve", { keep, trash_images: [...remove], merge_metadata: merge }),
-    onSuccess: (r) => {
-      notice(
-        r.errors.length
-          ? `Problems: ${r.errors.join("; ")}`
-          : `Moved ${r.trashed_images} version(s) to the trash${r.merged_tags ? `, copied ${r.merged_tags} tag(s) to the kept one` : ""}.`,
-      );
-      refresh();
+    mutationFn: async () => {
+      const moving = remove.size;
+      const r = await post<QueuedDelete>("/api/duplicates/resolve", { keep, trash_images: [...remove], merge_metadata: merge });
+      return { r, moving };
+    },
+    onSuccess: ({ r, moving }) => {
+      trackDelete(r);
+      notice(`Moving ${moving} version(s) to the trash in the background.${workerHint(r)}`);
+      refresh(); // the server already hid them: the group leaves the list
     },
     onError: (e) => notice(e.message),
   });
@@ -417,16 +424,17 @@ const SimilarGroup = memo(function SimilarGroup({
 
 function ExactGroup({ group, status, onOpen }: { group: Group; status: DeleteStatus; onOpen: (id: number, ids: number[]) => void }) {
   const notice = useNotice();
-  const refresh = useRefresh();
   const m = group.items[0];
+  const pending = usePendingPaths();
   const drop = useMutation({
-    mutationFn: (pathIds: number[]) => post<{ trashed_paths: number; errors: string[] }>("/api/duplicates/resolve", { trash_paths: pathIds }),
-    onSuccess: (r) => {
-      notice(r.errors.length ? r.errors.join("; ") : `Moved ${r.trashed_paths} copy(ies) to the trash.`);
-      refresh();
+    mutationFn: async (pathIds: number[]) => ({ pathIds, r: await post<QueuedDelete>("/api/duplicates/resolve", { trash_paths: pathIds }) }),
+    onSuccess: ({ pathIds, r }) => {
+      trackDelete(r, pathIds); // the rows say "deleting…" until the worker is done
+      notice(`Moving ${pathIds.length} copy(ies) to the trash in the background.${workerHint(r)}`);
     },
     onError: (e) => notice(e.message),
   });
+  const busy = drop.isPending || m.paths.some((p) => pending.has(p.id));
   return (
     <article className="dup-group exact" data-testid="dup-group">
       <MemberCard m={m} onOpen={() => onOpen(m.id, [m.id])}>
@@ -436,6 +444,8 @@ function ExactGroup({ group, status, onOpen }: { group: Group; status: DeleteSta
               <code title={p.path}>{p.path}</code>
               {index === 0 ? (
                 <span className="muted">kept</span>
+              ) : pending.has(p.id) ? (
+                <span className="muted">deleting…</span>
               ) : (
                 <button className="link danger" disabled={!status.enabled || drop.isPending} onClick={() => drop.mutate([p.id])}>
                   delete this copy
@@ -444,7 +454,7 @@ function ExactGroup({ group, status, onOpen }: { group: Group; status: DeleteSta
             </div>
           ))}
           {m.paths.length > 2 && (
-            <button className="secondary" disabled={!status.enabled} onClick={() => drop.mutate(m.paths.slice(1).map((p) => p.id))}>
+            <button className="secondary" disabled={!status.enabled || busy} onClick={() => drop.mutate(m.paths.slice(1).map((p) => p.id))}>
               Keep only the first
             </button>
           )}

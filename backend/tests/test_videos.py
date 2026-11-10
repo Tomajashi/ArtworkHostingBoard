@@ -387,7 +387,7 @@ def deletable(monkeypatch):
 
 
 def test_deleting_a_video_takes_its_subtitles_into_the_video_trash(
-    client, session, clip, videos, deletable
+    client, session, clip, videos, deletable, finish_delete
 ):
     path, image_id = clip
     folder = path.parent
@@ -396,7 +396,7 @@ def test_deleting_a_video_takes_its_subtitles_into_the_video_trash(
     (folder / "ep02.en.ass").write_text("another episode's subtitles")
 
     r = client.post("/api/images/delete", json={"image_ids": [image_id]})
-    assert r.status_code == 200 and r.json()["trashed_files"] == 1, r.text
+    assert finish_delete(r)["result"]["trashed_files"] == 1
     trash = videos / settings.trash_dir / "season 1"
     assert sorted(p.name for p in trash.iterdir()) == ["ep01.en.ass", "ep01.mp4", "ep01.nfo"]
     assert sorted(p.name for p in folder.iterdir()) == ["ep02.en.ass"]  # not ep01's
@@ -415,19 +415,22 @@ def test_deleting_a_video_takes_its_subtitles_into_the_video_trash(
     ]
 
 
-def test_deleting_a_video_permanently(client, session, clip, videos, deletable):
+def test_deleting_a_video_permanently(client, session, clip, videos, deletable, finish_delete):
     path, image_id = clip
     (path.parent / "ep01.srt").write_text("1")
     r = client.post(
         "/api/images/delete", json={"image_ids": [image_id], "permanent": True, "confirm": True}
     )
-    assert r.json()["deleted_files"] == 1 and r.json()["removed_images"] == 1, r.text
+    result = finish_delete(r)["result"]
+    assert result["deleted_files"] == 1 and result["removed_images"] == 1
     assert not path.exists() and not (path.parent / "ep01.srt").exists()
     assert not (videos / settings.trash_dir / "season 1").exists()  # emptied folders pruned
     assert session.get(Image, image_id) is None
 
 
-def test_a_read_only_video_share_explains_itself(client, clip, deletable, monkeypatch):
+def test_a_read_only_video_share_explains_itself(
+    client, clip, deletable, monkeypatch, finish_delete
+):
     import os
 
     from app.pipeline import trash
@@ -439,9 +442,11 @@ def test_a_read_only_video_share_explains_itself(client, clip, deletable, monkey
         trash.os, "access", lambda p, mode: False if Path(p) == video_root else real(p, mode)
     )
     r = client.post("/api/images/delete", json={"image_ids": [image_id]})
-    assert r.status_code == 200
-    assert "VIDEO_MODE=rw" in r.json()["errors"][0]
+    report = finish_delete(r)
+    assert "VIDEO_MODE=rw" in report["result"]["errors"][0]
     assert path.is_file()
+    # it could not be deleted, so it is back in the library
+    assert client.get(f"/api/images/{image_id}").json()["trashed"] is False
 
 
 def test_videos_show_their_path_on_my_pc(client, clip, monkeypatch):

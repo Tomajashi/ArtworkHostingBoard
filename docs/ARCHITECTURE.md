@@ -108,6 +108,13 @@ renames. Series are separate from duplicate groups, which hold versions of one p
   UI shows worker status and the container healthcheck uses the file.
 - Scanning is polling (size + mtime) at `SCAN_INTERVAL_MINUTES`; see ADR 0005 for the
   NAS safety rails.
+- Deleting from the UI (`pipeline/trash_jobs.py`): `POST /api/images/delete` and
+  `POST /api/duplicates/resolve` refuse what they can without file access (409 while
+  deleting is off or the library is read-only), hide the pictures (`images.trashed_at`)
+  and queue a `delete` job; a worker loop of its own moves the files, also while the queue
+  is paused. What it could not delete still has a live path and is un-hidden; the UI polls
+  `GET /api/delete/jobs` and shows the problems. Restore and "Empty trash" still run in
+  the request.
 - Reverse search (`pipeline/saucenao.py`, opt-in): the API uploads the cached grid
   thumbnail to SauceNAO, stores the trimmed matches in `reverse_searches`, and keeps the
   user's one-time consent, the last quota and any cool-down (rate limit, Cloudflare

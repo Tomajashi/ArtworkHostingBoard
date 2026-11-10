@@ -541,9 +541,9 @@ def test_cancelling_the_queue_from_the_board(client, session, sauce):
 
 def test_saucenao_searches_get_a_worker_loop_of_their_own():
     loops = build_workers(None, 2)
-    assert [w.name for w in loops] == ["worker-0", "worker-1", "worker-saucenao"]
-    assert loops[-1].types == [JobType.saucenao]
-    assert all(JobType.saucenao not in w.types for w in loops[:-1])
+    assert [w.name for w in loops] == ["worker-0", "worker-1", "worker-saucenao", "worker-delete"]
+    assert loops[2].types == [JobType.saucenao]
+    assert all(JobType.saucenao not in w.types for w in loops[:2])
     assert JobType.tag in loops[0].types
     assert [w.types for w in build_workers([JobType.tag], 1)] == [[JobType.tag]]
     assert [w.name for w in build_workers([JobType.saucenao], 2)] == ["worker-saucenao"]

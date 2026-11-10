@@ -2,18 +2,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, post } from "../api";
+import { type QueuedDelete, trackDelete, workerHint } from "../deleteJobs";
 import { useNotice } from "../notice";
 import { href } from "../router";
 
 export type DeleteStatus = { enabled: boolean; allow_delete: boolean; library_writable: boolean; trash_dir: string; reason: string | null };
-type DeleteResult = {
-  requested: number;
-  trashed_files: number;
-  trashed_images: number;
-  deleted_files: number;
-  removed_images: number;
-  errors: string[];
-};
 
 const DELETE_BATCH = 5000;
 
@@ -29,25 +22,23 @@ export function DeleteDialog({ ids, onDone, onCancel }: { ids: number[]; onDone:
   const remove = useMutation({
     mutationFn: async () => {
       // the API takes up to DELETE_BATCH pictures per request (a whole series selection can be more)
-      const total: DeleteResult = { requested: 0, trashed_files: 0, trashed_images: 0, deleted_files: 0, removed_images: 0, errors: [] };
+      // The server hides the pictures and answers at once; a worker job moves the files and
+      // DeleteWatcher reports what it could not delete.
+      let last: QueuedDelete | undefined;
       for (let start = 0; start < ids.length; start += DELETE_BATCH) {
-        const r = await post<DeleteResult>("/api/images/delete", { image_ids: ids.slice(start, start + DELETE_BATCH), permanent, confirm: permanent });
-        total.requested += r.requested;
-        total.trashed_files += r.trashed_files;
-        total.trashed_images += r.trashed_images;
-        total.deleted_files += r.deleted_files;
-        total.removed_images += r.removed_images;
-        total.errors.push(...r.errors);
+        last = await post<QueuedDelete>("/api/images/delete", { image_ids: ids.slice(start, start + DELETE_BATCH), permanent, confirm: permanent });
+        trackDelete(last);
       }
-      return total;
+      return last;
     },
     onSuccess: (r) => {
-      for (const key of ["search", "image", "duplicates", "trash", "stats", "clusters", "inbox", "characters", "collections", "series", "series-list"])
+      for (const key of ["search", "image", "duplicates", "stats", "clusters", "inbox", "characters", "collections", "series", "series-list"])
         void qc.invalidateQueries({ queryKey: [key] });
-      const summary = permanent
-        ? `Deleted ${r.removed_images} artwork(s) from the NAS permanently (${r.deleted_files} file(s)).`
-        : `Moved ${r.trashed_images} artwork(s) to the NAS trash (${r.trashed_files} file(s)). Restore them from Duplicates → Trash.`;
-      notice(r.errors.length ? `${summary} Problems: ${r.errors.slice(0, 3).join("; ")}` : summary);
+      notice(
+        (permanent
+          ? `Deleting ${count} artwork(s) from the NAS permanently, in the background.`
+          : `Moving ${count} artwork(s) to the NAS trash in the background. Restore them from Duplicates → Trash.`) + (r ? workerHint(r) : ""),
+      );
       onDone();
     },
     onError: (e) => notice(e.message),

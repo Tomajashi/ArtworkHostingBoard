@@ -138,3 +138,20 @@ def client():
 
     with TestClient(main.app) as c:
         yield c
+
+
+@pytest.fixture
+def finish_delete(client):
+    """Run the worker's delete loop, then return the job report of a queued delete."""
+
+    def run(response) -> dict:
+        from app.enums import JobType
+        from app.tasks.worker import Worker
+
+        assert response.status_code == 200, response.text
+        job = response.json()["job"]
+        while Worker(types=[JobType.delete], ignore_pause=True).run_once():
+            pass
+        return client.get(f"/api/delete/jobs?ids={job}").json()["jobs"][0]
+
+    return run

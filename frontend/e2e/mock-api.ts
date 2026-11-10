@@ -133,6 +133,10 @@ export async function mockApi(page: Page): Promise<MockState> {
       });
     if (path === "/api/saved-searches") return json(route, []);
     if (path === "/api/collections") return json(route, []);
+    if (path === "/api/delete/jobs") // queued deletes: the worker is done with all of them
+      return json(route, {
+        jobs: (url.searchParams.get("ids") ?? "").split(",").filter(Boolean).map((id) => ({ id: Number(id), status: "done", finished: true, error: null, result: { errors: [] } })),
+      });
     return json(route, { detail: `unmocked ${path}` }, 404);
   });
   return state;

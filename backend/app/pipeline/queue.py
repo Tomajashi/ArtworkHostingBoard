@@ -190,9 +190,15 @@ def prune_finished(session: Session, *, keep_days: int = 7) -> int:
 
 
 def pause_all(session: Session) -> int:
-    """Park queued work. Jobs already running finish normally."""
+    """Park queued work. Jobs already running finish normally.
+
+    Deletes asked for in the UI are not backlog: their pictures are already hidden, so
+    pausing or cancelling the queue leaves them alone.
+    """
     return session.execute(
-        update(Job).where(Job.status == JobStatus.pending).values(status=JobStatus.paused)
+        update(Job)
+        .where(Job.status == JobStatus.pending, Job.type != JobType.delete)
+        .values(status=JobStatus.paused)
     ).rowcount
 
 
@@ -205,6 +211,6 @@ def resume_all(session: Session) -> int:
 def cancel_all(session: Session) -> int:
     return session.execute(
         update(Job)
-        .where(Job.status.in_([JobStatus.pending, JobStatus.paused]))
+        .where(Job.status.in_([JobStatus.pending, JobStatus.paused]), Job.type != JobType.delete)
         .values(status=JobStatus.cancelled)
     ).rowcount

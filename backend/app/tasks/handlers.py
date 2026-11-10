@@ -997,6 +997,13 @@ def handle_resolve_duplicates(session: Session, job: Job) -> None:
     )
 
 
+def handle_delete(session: Session, job: Job) -> None:
+    """A delete from the UI: move the files (the request already hid the pictures)."""
+    from ..pipeline import trash_jobs
+
+    trash_jobs.run(session, job)
+
+
 # --------------------------------------------------------------------- reverse search
 
 
@@ -1066,6 +1073,7 @@ HANDLERS: dict[str, Callable[[Session, Job], None]] = {
     JobType.resolve_duplicates.value: handle_resolve_duplicates,
     JobType.series.value: handle_series,
     JobType.saucenao.value: handle_saucenao,
+    JobType.delete.value: handle_delete,
 }
 
 

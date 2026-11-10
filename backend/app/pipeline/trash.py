@@ -287,6 +287,22 @@ def resolve_duplicates(
     return result
 
 
+def forget_resolved_group(session: Session, keep: int) -> None:
+    """After a resolve: a kept version with nothing left to compare it with leaves its group."""
+    from sqlalchemy import func
+
+    keeper = session.get(Image, keep)
+    if keeper is None or not keeper.dup_group:
+        return
+    remaining = session.execute(
+        select(func.count())
+        .select_from(Image)
+        .where(Image.dup_group == keeper.dup_group, Image.trashed_at.is_(None))
+    ).scalar_one()
+    if remaining <= 1:
+        keeper.dup_group = None
+
+
 def restore_image(session: Session, image: Image) -> int:
     """Move every trashed file of an image back to where it was."""
     ensure_enabled()

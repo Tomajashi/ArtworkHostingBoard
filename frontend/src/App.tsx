@@ -5,6 +5,7 @@ import { DetailModal } from "./components/DetailModal";
 import { Gallery, type OpenImage } from "./components/Gallery";
 import { LibraryBanner, Unreachable } from "./components/LibraryStatus";
 import { TagInput } from "./components/TagInput";
+import { DeleteWatcher } from "./deleteJobs";
 import { NoticeContext } from "./notice";
 import { href, navigate, useRoute } from "./router";
 import { loadSafePrefs, SafeContext, SafeMode, saveSafePrefs } from "./safe";
@@ -129,6 +130,7 @@ export default function App() {
           {route.view === "duplicates" && <Duplicates tab={route.sub} onOpen={openImage} />}
           {route.view === "processing" && <Processing />}
           {route.view === "settings" && <Settings />}
+          <DeleteWatcher />
           {notice && (
             <div className="toast" role="status" onClick={() => setNotice("")}>
               {notice} <b>×</b>

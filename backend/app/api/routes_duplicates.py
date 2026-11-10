@@ -25,14 +25,14 @@ from sqlalchemy.orm import Session, selectinload
 from ..db import get_session
 from ..enums import JobType, PathFlag, TagStatus
 from ..models import Image, ImagePath, ImageTag
-from ..pipeline import queue
+from ..pipeline import queue, trash_jobs
 from ..pipeline.dup_bulk import KINDS, group_column, groups_query, summary, visible_filters
 from ..pipeline.trash import (
     TrashError,
     delete_status,
     empty_trash,
+    ensure_enabled,
     recommend_keep,
-    resolve_duplicates,
     restore_image,
 )
 from ..settings import settings
@@ -189,13 +189,29 @@ def list_duplicates(
     return out
 
 
+def _queued(session: Session, job) -> dict[str, Any]:
+    """Answer of a delete that now runs in the worker (see pipeline/trash_jobs.py)."""
+    from ..tasks.worker import worker_status
+
+    return {
+        "queued": True,
+        "job": int(job.id),
+        "worker_online": bool(worker_status(session).get("online")),
+    }
+
+
 @router.post("/api/duplicates/resolve")
 def resolve(session: Db, body: ResolveInput):
-    """Keep one version; move the selected images / copies to the trash."""
+    """Keep one version; the selected images / copies move to the trash in a worker job.
+
+    What can be refused without touching the files is refused here (409); the pictures are
+    hidden at once, and ``GET /api/delete/jobs`` says how the job went.
+    """
     if not body.trash_images and not body.trash_paths:
         raise HTTPException(status_code=422, detail="nothing selected to delete")
     try:
-        result = resolve_duplicates(
+        ensure_enabled()
+        job = trash_jobs.queue_resolve(
             session,
             keep=body.keep,
             trash_images=body.trash_images,
@@ -204,21 +220,8 @@ def resolve(session: Db, body: ResolveInput):
         )
     except TrashError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if body.keep is not None and body.trash_images:
-        keeper = session.get(Image, body.keep)
-        remaining = (
-            session.execute(
-                select(func.count())
-                .select_from(Image)
-                .where(Image.dup_group == keeper.dup_group, Image.trashed_at.is_(None))
-            ).scalar_one()
-            if keeper is not None and keeper.dup_group
-            else 0
-        )
-        if keeper is not None and remaining <= 1:
-            keeper.dup_group = None  # nothing left to compare it with
     session.commit()
-    return result.as_dict()
+    return _queued(session, job)
 
 
 @router.get("/api/duplicates/summary")
@@ -354,19 +357,31 @@ def deletion_status():
 
 @router.post("/api/images/delete")
 def delete_selected(session: Db, body: DeleteInput):
-    """Delete the selected artwork from the NAS (to its trash, or permanently)."""
-    from ..pipeline.trash import delete_images
+    """Delete the selected artwork from the NAS (to its trash, or permanently).
 
+    The pictures leave the library view now; a worker job moves the files.
+    """
     if body.permanent and not body.confirm:
         raise HTTPException(
             status_code=422, detail="permanent deletion needs confirm=true: it cannot be undone"
         )
     try:
-        result = delete_images(session, body.image_ids, permanent=body.permanent)
+        ensure_enabled()
     except TrashError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    job = trash_jobs.queue_delete(session, body.image_ids, permanent=body.permanent)
     session.commit()
-    return result
+    return {**_queued(session, job), "requested": len(set(body.image_ids))}
+
+
+@router.get("/api/delete/jobs")
+def delete_jobs(session: Db, ids: Annotated[str, Query(description="job ids, comma separated")]):
+    """How queued deletes went: status, counts and problems per job."""
+    try:
+        wanted = [int(part) for part in ids.split(",") if part.strip()][:200]
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="ids must be numbers") from exc
+    return {"jobs": trash_jobs.report(session, wanted)}
 
 
 @router.post("/api/trash/empty")

@@ -67,7 +67,9 @@ def test_delete_is_refused_while_disabled(client, pair):
     assert jpg.is_file()
 
 
-def test_keep_one_trash_the_other_then_restore(client, session, library, pair, deletable):
+def test_keep_one_trash_the_other_then_restore(
+    client, session, library, pair, deletable, finish_delete
+):
     png, jpg, png_id, jpg_id = pair
     hat = get_tag(session, "hat", TagCategory.general)
     set_manual_tag(session, jpg_id, hat)
@@ -76,7 +78,10 @@ def test_keep_one_trash_the_other_then_restore(client, session, library, pair, d
 
     r = client.post("/api/duplicates/resolve", json={"keep": png_id, "trash_images": [jpg_id]})
     assert r.status_code == 200, r.text
-    assert r.json()["trashed_images"] == 1 and r.json()["merged_tags"] == 1
+    assert jpg.is_file()  # hidden now, moved by the worker
+    assert client.get("/api/duplicates").json()["total"] == 0
+    result = finish_delete(r)["result"]
+    assert result["trashed_images"] == 1 and result["merged_tags"] == 1
     trashed = library / settings.trash_dir / "b" / "art_copy.jpg"
     assert not jpg.exists() and trashed.is_file() and png.is_file()
 
@@ -99,9 +104,11 @@ def test_keep_one_trash_the_other_then_restore(client, session, library, pair, d
     assert {i["id"] for i in client.get("/api/search").json()["items"]} == {png_id, jpg_id}
 
 
-def test_empty_trash_deletes_for_good(client, session, library, pair, deletable):
+def test_empty_trash_deletes_for_good(client, session, library, pair, deletable, finish_delete):
     _png, jpg, png_id, jpg_id = pair
-    client.post("/api/duplicates/resolve", json={"keep": png_id, "trash_images": [jpg_id]})
+    finish_delete(
+        client.post("/api/duplicates/resolve", json={"keep": png_id, "trash_images": [jpg_id]})
+    )
     assert client.get("/api/trash").json()["total"] == 1
     assert client.post("/api/trash/empty", json={}).status_code == 422  # needs confirm
     r = client.post("/api/trash/empty", json={"confirm": True})
@@ -111,7 +118,9 @@ def test_empty_trash_deletes_for_good(client, session, library, pair, deletable)
     assert client.get("/api/trash").json()["total"] == 0
 
 
-def test_identical_copies_delete_one_path_but_never_the_last(client, session, library, deletable):
+def test_identical_copies_delete_one_path_but_never_the_last(
+    client, session, library, deletable, finish_delete
+):
     original = _artwork(library / "x" / "pic.png", "PNG")
     copy = library / "y" / "pic.png"
     copy.parent.mkdir()
@@ -127,12 +136,12 @@ def test_identical_copies_delete_one_path_but_never_the_last(client, session, li
     keeper = next(p for p in paths if p is not victim)
 
     r = client.post("/api/duplicates/resolve", json={"trash_paths": [victim["id"]]})
-    assert r.json()["trashed_paths"] == 1
+    assert finish_delete(r)["result"]["trashed_paths"] == 1
     assert not copy.exists() and original.exists()
     assert client.get("/api/search").json()["total"] == 1  # the artwork is still there
 
     r = client.post("/api/duplicates/resolve", json={"trash_paths": [keeper["id"]]})
-    assert "last copy" in r.json()["errors"][0]
+    assert "last copy" in finish_delete(r)["result"]["errors"][0]
     assert original.exists()
 
 

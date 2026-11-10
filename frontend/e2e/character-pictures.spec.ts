@@ -41,7 +41,7 @@ async function alice(page: Page, state: MockState) {
     ids = ids.filter((id) => !body.image_ids.includes(id));
     const n = body.image_ids.length;
     return route.fulfill(
-      json({ requested: n, trashed_files: n, trashed_images: n, deleted_files: 0, removed_images: 0, errors: [] }),
+      json({ queued: true, job: 41, worker_online: true, requested: n }),
     );
   });
   await page.route(/\/api\/characters\/7\/images\/move$/, (route) => {
@@ -117,7 +117,7 @@ test("ticked pictures can be deleted from the NAS in one go", async ({ page }) =
   await expect(dialog).toContainText("Delete 2 artworks?");
   await dialog.getByRole("button", { name: "Move 2 to trash" }).click();
 
-  await expect(page.getByRole("status")).toContainText("Moved 2 artwork(s) to the NAS trash");
+  await expect(page.getByRole("status")).toContainText("Moving 2 artwork(s) to the NAS trash");
   expect(state.calls.find((c) => c.path === "/api/images/delete")?.body).toEqual({ image_ids: [14, 12], permanent: false, confirm: false });
   await expect(dialog).toBeHidden();
   await expect(pictures).toHaveCount(3);
