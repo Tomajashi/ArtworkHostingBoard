@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.enums import TagCategory, TagSource, TagStatus
+from app.enums import DetectionStatus, TagCategory, TagSource, TagStatus
 from app.models import Image, ImagePath, ImageTag, PathFlag, Tag, TagAlias
 from app.search.query import (
     OrGroup,
@@ -83,8 +83,8 @@ def test_unbalanced_parens_rejected():
 def test_unknown_field_becomes_a_literal_tag():
     parsed = parse_query("foo:bar")
     assert parsed.terms[0].field is None
-    assert parsed.terms[0].value == "foo_bar"
-    assert parsed.warnings
+    # kept verbatim: "re:zero" is a real tag name; resolve_tag also tries "foo_bar"
+    assert parsed.terms[0].value == "foo:bar"
 
 
 def test_sort_and_seed_are_extracted():
@@ -344,3 +344,83 @@ def test_same_name_in_two_categories_does_not_crash(session):
     _link(session, img, general)
     ids = [r.id for r in session.execute(search_statement(session, parse_query("dual"))).scalars()]
     assert ids == [img.id]
+
+
+# --------------------------------------------------------------------------- names with ( ) and :
+
+
+def test_parentheses_inside_a_name_are_not_a_group():
+    """Danbooru character tags are ``name_(series)``: the brackets belong to the name."""
+    assert tokenize("character:rem_(re:zero)") == ["character:rem_(re:zero)"]
+    assert tokenize("-(rem_(re:zero) or ram_(re:zero)) smile") == [
+        "-",
+        "(",
+        "rem_(re:zero)",
+        "or",
+        "ram_(re:zero)",
+        ")",
+        "smile",
+    ]
+    assert tokenize("((a or b) c)") == ["(", "(", "a", "or", "b", ")", "c", ")"]
+    assert tokenize("(saber_(fate))") == ["(", "saber_(fate)", ")"]
+
+
+def _search(client, q: str) -> tuple[set[int], list[str]]:
+    r = client.get("/api/search", params={"q": q})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    return {item["id"] for item in body["items"]}, body["parsed_warnings"]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "character:rem_(re:zero)",  # what "Show pictures" and the Tags page send
+        "character:Rem_(Re:Zero)",
+        "rem_(re:zero)",  # typed bare / picked from autocomplete as a plain tag
+        "tag:rem_(re:zero)",
+        "character:rem_(re:zero) -character:ram_(re:zero)",
+        "(character:rem_(re:zero) or character:nobody)",
+        "character:old_rem_(re:zero)",  # merged away into rem
+        "character:rem_rin",  # alias
+        "series:re:zero",
+        "re:zero",
+    ],
+)
+def test_character_with_a_series_suffix_is_searchable(client, session, query):
+    from app.pipeline.tags import add_alias, get_tag, sync_character_tags
+    from tests.test_characters import detection, make_image
+
+    rem = get_tag(session, "Rem (Re:Zero)", TagCategory.character)
+    assert rem.name == "rem_(re:zero)"
+    ram = get_tag(session, "ram_(re:zero)", TagCategory.character)
+    old = Tag(name="old_rem_(re:zero)", category=TagCategory.character, merged_into_id=rem.id)
+    session.add(old)
+    add_alias(session, rem, "rem_rin")
+    with_rem, with_ram, _empty = (make_image(session, n) for n in (1, 2, 3))
+    for image, tag, face in ((with_rem, rem, "alice"), (with_ram, ram, "bob")):
+        detection(
+            session,
+            image,
+            face,
+            character_tag_id=tag.id,
+            status=DetectionStatus.confirmed,
+        )
+    for image in (with_rem, with_ram):
+        sync_character_tags(session, image.id)
+    session.commit()
+
+    ids, warnings = _search(client, query)
+    if query in ("series:re:zero", "re:zero"):
+        assert ids == {with_rem.id, with_ram.id}, warnings  # the series: both characters
+    else:
+        assert ids == {with_rem.id}, warnings
+    if "nobody" not in query:
+        assert not warnings
+
+
+def test_emoticon_tags_with_a_leading_colon_are_tags(session):
+    img = _image(session, "a.png")
+    _link(session, img, _tag(session, ":d"))
+    rows = session.execute(search_statement(session, parse_query(":d"))).scalars()
+    assert [row.id for row in rows] == [img.id]
