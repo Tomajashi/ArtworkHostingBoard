@@ -40,7 +40,7 @@ export function Collections({ id, onOpen }: { id: string; onOpen: (id: number, i
               <div key={c.id} className="list-row">
                 <a href={href("collections", String(c.id))}>{c.name}</a>
                 <span className="muted">{c.image_count}</span>
-                <button className="link" onClick={() => window.confirm(`Delete collection "${c.name}"? Images are not touched.`) && removeCollection.mutate(c.id)}>
+                <button className="link danger" onClick={() => window.confirm(`Delete collection "${c.name}"? Images are not touched.`) && removeCollection.mutate(c.id)}>
                   delete
                 </button>
               </div>
@@ -55,7 +55,7 @@ export function Collections({ id, onOpen }: { id: string; onOpen: (id: number, i
                   {s.name}
                 </a>
                 <code className="muted">{s.query}</code>
-                <button className="link" onClick={() => removeSaved.mutate(s.id)}>
+                <button className="link danger" onClick={() => removeSaved.mutate(s.id)}>
                   delete
                 </button>
               </div>

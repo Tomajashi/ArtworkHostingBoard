@@ -389,7 +389,7 @@ function RulesPanel() {
               <td>{r.kind}</td>
               <td><code>{r.pattern}</code></td>
               <td>group {r.group}</td>
-              <td><button className="link" onClick={() => remove.mutate(r.id)}>delete</button></td>
+              <td><button className="link danger" onClick={() => remove.mutate(r.id)}>delete</button></td>
             </tr>
           ))}
         </tbody>

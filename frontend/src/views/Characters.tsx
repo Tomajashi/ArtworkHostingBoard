@@ -5,6 +5,7 @@ import { DeleteDialog } from "../components/DeleteDialog";
 import { FindSourcesButton } from "../components/SauceNao";
 import { TagInput } from "../components/TagInput";
 import { useNotice } from "../notice";
+import { noShiftTextSelect, useRangeSelect } from "../rangeSelect";
 import { useSafeMode } from "../safe";
 import { href, navigate, searchFor } from "../router";
 
@@ -275,14 +276,8 @@ function ClusterModal({ id, onClose, onOpenImage }: { id: number; onClose: () =>
     },
     onError: (e) => notice(e.message),
   });
-  const toggle = (d: number) =>
-    setPicked((prev) => {
-      const next = new Set(prev);
-      if (next.has(d)) next.delete(d);
-      else next.add(d);
-      return next;
-    });
   const live = detail.data?.detections.filter((d) => d.status !== "rejected" && d.status !== "ignored") ?? [];
+  const pick = useRangeSelect(live.map((d) => d.id), picked, setPicked);
   return (
     <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
       <section className="panel-modal" role="dialog" aria-label={`Cluster ${id}`}>
@@ -292,13 +287,13 @@ function ClusterModal({ id, onClose, onOpenImage }: { id: number; onClose: () =>
         <h2>
           Cluster {id} {detail.data?.named_tag ? `· ${pretty(detail.data.named_tag)}` : ""}
         </h2>
-        <p className="muted">Select the crops that do not belong, then move or reject them. Double-click a crop to open its image.</p>
-        <div className="crop-grid">
+        <p className="muted">Select the crops that do not belong (Shift-click selects everything in between), then move or reject them. Double-click a crop to open its image.</p>
+        <div className="crop-grid" onMouseDown={noShiftTextSelect}>
           {live.map((d) => (
             <button
               key={d.id}
               className={`crop${picked.has(d.id) ? " picked" : ""} s-${d.status}`}
-              onClick={() => toggle(d.id)}
+              onClick={(e) => pick(d.id, e.shiftKey)}
               onDoubleClick={() => onOpenImage(d.image_id)}
               title={`${d.status}${d.confidence ? ` · ${(d.confidence * 100).toFixed(0)}%` : ""}`}
             >
@@ -542,7 +537,7 @@ export function CharacterPage({ id, onOpen }: { id: number; onOpen: (id: number)
     },
   });
   const d = detail.data;
-  if (!d) return <section className="content">{detail.isError ? <p className="error">{detail.error.message}</p> : "Loading…"}</section>;
+  if (!d) return <section className="content">{detail.isError ? <p className="error">{detail.error.message}</p> : <p className="muted">Loading…</p>}</section>;
   return (
     <section className="content">
       <a href={href("characters", "named")} className="back">
@@ -692,13 +687,7 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
       void qc.invalidateQueries({ queryKey: [k] });
   };
 
-  const toggle = (imageId: number) =>
-    setSelected((now) => {
-      const next = new Set(now);
-      if (next.has(imageId)) next.delete(imageId);
-      else next.add(imageId);
-      return next;
-    });
+  const pick = useRangeSelect(shown.map((p) => p.image.id), selected, setSelected);
   const ids = [...selected];
   const moveTo = (to: string) => {
     if (to.trim() && ids.length) move.mutate({ ids, to: to.trim() });
@@ -710,12 +699,12 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
         <div>
           <h2>Pictures ({total.toLocaleString()})</h2>
           <p className="muted">
-            Click a picture to open it. Tick pictures (or Ctrl-click) to move them to another character or remove them from {name}.
+            Click a picture to open it. Tick pictures (or Ctrl-click; Shift-click ticks everything in between) to move them to another character or remove them from {name}.
           </p>
         </div>
       </div>
       {!pictures.isLoading && !items.length && <p className="muted">No pictures are tagged as {name} yet.</p>}
-      <div className="simple-grid character-pictures">
+      <div className="simple-grid character-pictures" onMouseDown={noShiftTextSelect}>
         {shown.map(({ image, source, people }) => {
           const on = selected.has(image.id);
           const blurred = safe.enabled && safe.style === "blur" && ratingAbove(image.rating, safe.ceiling);
@@ -724,7 +713,7 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
               <button
                 className="char-pic-open"
                 title={image.path ?? `Image ${image.id}`}
-                onClick={(e) => (selected.size || e.ctrlKey || e.metaKey ? toggle(image.id) : onOpen(image.id))}
+                onClick={(e) => (selected.size || e.ctrlKey || e.metaKey || e.shiftKey ? pick(image.id, e.shiftKey) : onOpen(image.id))}
               >
                 <img loading="lazy" src={thumbUrl(image.id)} alt="" className={blurred ? "blurred" : ""} />
               </button>
@@ -733,7 +722,7 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
                 role="checkbox"
                 aria-checked={on}
                 aria-label={`Select picture ${image.id}`}
-                onClick={() => toggle(image.id)}
+                onClick={(e) => pick(image.id, e.shiftKey)}
               >
                 {on ? "✓" : ""}
               </button>

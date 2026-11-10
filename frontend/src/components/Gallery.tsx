@@ -2,6 +2,7 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { useWindowVirtualizer } from "@tanstack/react-virtual";
 import { MouseEvent, useEffect, useMemo, useRef, useState } from "react";
 import { api, formatDuration, ImageItem, ratingAbove, SearchPage, thumbUrl } from "../api";
+import { noShiftTextSelect, useRangeSelect } from "../rangeSelect";
 import { useSafeMode } from "../safe";
 import { BulkBar } from "./BulkBar";
 import { useSauceReady } from "./SauceNao";
@@ -28,7 +29,6 @@ export function Gallery({ query, onOpen }: { query: string; onOpen: OpenImage })
   // "Select" mode: plain clicks tick pictures, no Ctrl/Shift needed
   const [selectMode, setSelectMode] = useState(false);
   const sauceReady = useSauceReady();
-  const [anchor, setAnchor] = useState<number | null>(null);
   const ratingParam = safe.enabled && safe.style === "hide" ? safe.ceiling : "all";
 
   const search = useInfiniteQuery({
@@ -77,21 +77,13 @@ export function Gallery({ query, onOpen }: { query: string; onOpen: OpenImage })
     setSelectMode(false);
   };
 
-  const click = (event: MouseEvent, image: ImageItem, index: number) => {
-    if (event.shiftKey && anchor !== null) {
-      const [a, b] = [Math.min(anchor, index), Math.max(anchor, index)];
-      setSelected((prev) => new Set([...prev, ...ids.slice(a, b + 1)]));
-      return;
-    }
+  // Shift-click ranges run over every loaded result (`ids`), not just the rows in the DOM
+  const pick = useRangeSelect(ids, selected, setSelected);
+
+  const click = (event: MouseEvent, image: ImageItem) => {
     const onCheck = (event.target as HTMLElement).closest(".check") !== null;  // the tick circle
-    if (event.ctrlKey || event.metaKey || selecting || onCheck) {
-      setSelected((prev) => {
-        const next = new Set(prev);
-        if (next.has(image.id)) next.delete(image.id);
-        else next.add(image.id);
-        return next;
-      });
-      setAnchor(index);
+    if (event.shiftKey || event.ctrlKey || event.metaKey || selecting || onCheck) {
+      pick(image.id, event.shiftKey);
       return;
     }
     onOpen(image.id, ids);
@@ -131,7 +123,7 @@ export function Gallery({ query, onOpen }: { query: string; onOpen: OpenImage })
           <p>{query ? "Try fewer terms, or check the warnings above." : "Open Processing and run a scan of your library."}</p>
         </div>
       )}
-      <div className="gallery-virtual">
+      <div className="gallery-virtual" onMouseDown={noShiftTextSelect}>
         <div style={{ height: virtualRows[0]?.start ?? 0 }} />
         {virtualRows.map((virtualRow) => (
           <div
@@ -141,15 +133,14 @@ export function Gallery({ query, onOpen }: { query: string; onOpen: OpenImage })
             ref={virtualizer.measureElement}
             data-index={virtualRow.index}
           >
-            {rows[virtualRow.index].map((image, col) => {
-              const index = virtualRow.index * columns + col;
+            {rows[virtualRow.index].map((image) => {
               const blurred = safe.enabled && safe.style === "blur" && ratingAbove(image.rating, safe.ceiling);
               const isSelected = selected.has(image.id);
               return (
                 <button
                   className={`art-card${isSelected ? " selected" : ""}`}
                   key={image.id}
-                  onClick={(event) => click(event, image, index)}
+                  onClick={(event) => click(event, image)}
                   title={image.path ?? `Image ${image.id}`}
                   data-testid="art-card"
                 >
