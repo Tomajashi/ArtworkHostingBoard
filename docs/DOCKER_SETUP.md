@@ -567,7 +567,7 @@ Indexing is CPU-heavy and reads every file a few times. On a NAS that also serve
 
 | Setting (`.env` or Settings page) | Effect |
 | --- | --- |
-| `ONNX_THREADS=2` (≈ half the cores) | caps CPU per inference |
+| `ONNX_THREADS=2` (≈ half the cores) | caps CPU per inference, and for the duplicate and clustering jobs |
 | `WORKER_CONCURRENCY=1` | one job at a time (default) |
 | `WORKER_THROTTLE_MS=200` | pause between jobs |
 | `SCAN_IO_PAUSE_MS=100`, `SCAN_THREADS=2` | gentler scans on slow disks |

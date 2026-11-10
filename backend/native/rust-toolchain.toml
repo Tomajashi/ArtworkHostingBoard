@@ -1,0 +1,5 @@
+# One pinned compiler for the Docker image, CI and local builds (rustup reads this file).
+[toolchain]
+channel = "1.83.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

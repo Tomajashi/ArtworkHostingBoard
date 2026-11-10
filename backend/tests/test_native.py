@@ -1,0 +1,221 @@
+"""The Rust routines (backend/native) against the Python code they stand in for.
+
+Every accelerated path has to give the same answer as its pure-Python twin: duplicate
+groups and character clusters must not depend on how the image was built. Skipped when
+``board_native`` is not installed; the rest of the suite then covers the fallbacks.
+"""
+
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pytest
+from PIL import Image as PILImage
+from PIL import ImageDraw
+
+from app import native
+from app.ml import cluster
+from app.pipeline import dedup
+from app.pipeline.hashing import to_signed64
+from app.pipeline.thumbs import write_thumb
+from app.settings import settings
+
+pytestmark = pytest.mark.skipif(not native.available(), reason="board_native is not installed")
+
+
+@pytest.fixture
+def python_only(monkeypatch):
+    """Switch to the fallbacks for the rest of a test: call ``python_only()``."""
+    return lambda: monkeypatch.setattr(settings, "native_accel", False)
+
+
+def test_the_switch_turns_the_rust_paths_off(python_only):
+    assert native.enabled()
+    python_only()
+    assert not native.enabled() and native.describe() == "off"
+
+
+def test_resize_matches_pillow_bit_for_bit():
+    rng = np.random.default_rng(1)
+    sizes = [((181, 256), (180, 256)), ((256, 181), (256, 180)), ((256, 256), (97, 143))]
+    sizes += [((7, 300), (300, 7)), ((1, 1), (5, 9)), ((64, 64), (64, 64)), ((3, 200), (1, 1))]
+    sizes += [
+        (tuple(rng.integers(1, 280, 2).tolist()), tuple(rng.integers(1, 280, 2).tolist()))
+        for _ in range(60)
+    ]
+    for (h, w), (out_h, out_w) in sizes:
+        image = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+        expected = np.asarray(
+            PILImage.fromarray(image).resize((out_w, out_h), PILImage.Resampling.BILINEAR)
+        )
+        got = native.resize_bilinear(image, out_h, out_w)
+        assert np.array_equal(got, expected), ((h, w), (out_h, out_w))
+
+
+def test_region_diff_matches_numpy():
+    rng = np.random.default_rng(2)
+    for case in range(80):
+        h, w = (int(v) for v in rng.integers(1, 260, 2))
+        a = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+        if case % 2:
+            b = np.clip(a.astype(int) + rng.integers(-25, 25, a.shape), 0, 255).astype(np.uint8)
+        else:  # another size: resized to a's first
+            b = rng.integers(0, 256, (*rng.integers(1, 260, 2).tolist(), 3), dtype=np.uint8)
+        assert native.region_diff(a, b, dedup.REGION) == pytest.approx(
+            dedup._region_diff_numpy(a, b), abs=1e-9
+        )
+    # int16 input (what load_thumb returns) and a non-contiguous view
+    a = rng.integers(0, 256, (40, 60, 3), dtype=np.uint8)
+    b = rng.integers(0, 256, (40, 60, 3), dtype=np.uint8)
+    assert dedup.region_diff_arrays(a.astype(np.int16), b[:, ::-1]) == pytest.approx(
+        dedup._region_diff_numpy(a, b[:, ::-1]), abs=1e-9
+    )
+
+
+def _hash_rows(rng, n: int, blanks: int = 0) -> list[tuple[int, int]]:
+    hashes: list[int] = []
+    while len(hashes) < n:
+        base = int(rng.integers(0, 2**63)) | (int(rng.integers(0, 2)) << 63)
+        for _ in range(int(rng.integers(1, 5))):
+            value = base
+            for bit in rng.choice(64, size=int(rng.integers(0, 4)), replace=False):
+                value ^= 1 << int(bit)
+            hashes.append(value)
+    hashes += [0] * blanks
+    ids = rng.permutation(len(hashes)) + 1
+    return [(int(i), to_signed64(h)) for i, h in zip(ids, hashes, strict=True)]
+
+
+@pytest.mark.parametrize(("distance", "blanks"), [(4, 0), (0, 0), (1, 0), (10, 0), (4, 5200)])
+def test_candidate_groups_match_the_numpy_version(python_only, distance, blanks):
+    """Also with a bucket over the 5000 limit (thousands of blank pictures): both skip it."""
+    rows = _hash_rows(np.random.default_rng(distance + 3), 4000, blanks)
+    fast = dedup.near_duplicate_groups(rows, distance)
+    python_only()
+    assert fast == dedup.near_duplicate_groups(rows, distance)
+    assert fast, "the test data should contain groups"
+
+
+def _artwork(seed: int, size: tuple[int, int]) -> PILImage.Image:
+    rng = np.random.default_rng(seed)
+    img = PILImage.new("RGB", size, tuple(int(v) for v in rng.integers(170, 255, 3)))
+    draw = ImageDraw.Draw(img)
+    for _ in range(10):
+        x, y = int(rng.integers(0, size[0] - 20)), int(rng.integers(0, size[1] - 20))
+        box = (x, y, x + int(rng.integers(15, 80)), y + int(rng.integers(15, 80)))
+        draw.ellipse(box, fill=tuple(int(v) for v in rng.integers(0, 255, 3)))
+    return img
+
+
+def test_components_split_the_same_way_as_in_python(python_only):
+    """Re-encodes, a one-pixel-off resize, edited variants and a missing thumbnail."""
+    rng = np.random.default_rng(5)
+    components: list[list[int]] = []
+    hashes: dict[int, int] = {}
+    aspects: dict[int, float] = {}
+    next_id, missing = 910_000, 0
+    for index, size in enumerate([2, 3, 2, 7, 12, 2, 40, 5]):
+        base = _artwork(index, (256, 181) if index % 2 else (200, 256))
+        members = []
+        for k in range(size):
+            img = base.copy()
+            if k % 3 == 1:  # the same picture, resized by a pixel
+                img = base.resize((base.width, base.height - 1), PILImage.Resampling.LANCZOS)
+            elif k % 3 == 2:  # an edit: one region repainted
+                x, y = int(rng.integers(0, 200)), int(rng.integers(0, 150))
+                ImageDraw.Draw(img).rectangle((x, y, x + 30, y + 30), fill=(k * 5 % 255, 20, 90))
+            if (index, k) == (3, 4):
+                missing = next_id  # one picture without a thumbnail
+            else:
+                write_thumb(img, next_id, settings.thumb_size)
+            hashes[next_id] = to_signed64(0xA5A5A5A5A5A5A5A5 ^ (index << 12) ^ (1 << (k % 3)))
+            aspects[next_id] = img.width / img.height
+            members.append(next_id)
+            next_id += 1
+        components.append(members)
+
+    fast = list(dedup.classify_components(components, hashes, aspects, 4))
+    single = [dedup.classify_component(c, hashes, aspects, 4) for c in components]
+    python_only()
+    slow = list(dedup.classify_components(components, hashes, aspects, 4))
+    assert fast == slow == single
+    assert any(same for same, _ in fast) and any(variants for _, variants in fast)
+    assert all(missing not in group for result in fast for groups in result for group in groups)
+
+
+def test_components_are_verified_in_batches(monkeypatch):
+    """More pictures than one batch holds: every component still gets its own answer."""
+    monkeypatch.setattr(dedup, "VERIFY_BATCH", 5)
+    components, hashes, aspects = [], {}, {}
+    next_id = 920_000
+    for index in range(6):
+        img = _artwork(100 + index, (120, 160))
+        members = [next_id, next_id + 1, next_id + 2]
+        for image_id in members:
+            write_thumb(img, image_id, settings.thumb_size)
+            hashes[image_id], aspects[image_id] = index, 0.75
+        components.append(members)
+        next_id += 3
+    results = list(dedup.classify_components(components, hashes, aspects, 4))
+    assert results == [([members], []) for members in components]
+
+
+def _distances(seed: int, n: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    centres = max(1, n // int(rng.integers(3, 15)))
+    feats = rng.normal(size=(centres, 24))[rng.integers(0, centres, n)]
+    feats = feats + rng.uniform(0.05, 0.9) * rng.normal(size=(n, 24))
+    if seed % 4 == 0:
+        feats[: n // 3] = feats[0]  # identical crops: ties in every comparison
+    unit = feats / np.linalg.norm(feats, axis=1, keepdims=True)
+    dist = np.clip(1.0 - unit @ unit.T, 0.0, None).astype(np.float32)
+    dist = np.clip((dist + dist.T) / 2.0, 0.0, None)
+    np.fill_diagonal(dist, 0.0)
+    return np.round(dist, 2) if seed % 5 == 0 else dist
+
+
+def test_optics_labels_match_scikit_learn():
+    from sklearn.cluster import OPTICS
+
+    checked = 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # "all reachability values are inf" on tiny eps
+        for seed in range(24):
+            dist = _distances(seed, int(np.random.default_rng(seed).integers(4, 260)))
+            for min_samples, eps, min_size in [(2, 0.1836, 3), (5, 0.5, 2), (3, 0.05, 6)]:
+                if max(min_samples, min_size) > len(dist):
+                    continue
+                expected = OPTICS(
+                    max_eps=eps,
+                    min_samples=min_samples,
+                    min_cluster_size=min_size,
+                    metric="precomputed",
+                ).fit_predict(dist)
+                got = native.optics(dist, min_samples, eps, min_size)
+                assert np.array_equal(got, expected), (seed, min_samples, eps, min_size)
+                checked += 1
+    assert checked > 60
+
+
+def test_cluster_labels_do_not_depend_on_the_backend(python_only):
+    class Embedder:
+        has_metric = True
+        optics_eps = 0.1836
+
+    dist = _distances(11, 300) * 0.5
+    fast = cluster._cluster_labels(dist, Embedder())
+    python_only()
+    slow = cluster._cluster_labels(dist, Embedder())
+    assert np.array_equal(fast, slow) and fast.max() > 0
+
+
+def test_bad_input_is_refused():
+    with pytest.raises(ValueError, match="square"):
+        native.optics(np.zeros((3, 4)), 2, 0.5, 2)
+    with pytest.raises(ValueError, match="finite"):
+        native.optics(np.full((4, 4), np.nan), 2, 0.5, 2)
+    with pytest.raises(ValueError, match="min_samples"):
+        native.optics(np.zeros((4, 4)), 9, 0.5, 2)
+    with pytest.raises(ValueError, match="uint8"):
+        native.region_diff(np.zeros((4, 4, 4), np.uint8), np.zeros((4, 4, 3), np.uint8), 16)

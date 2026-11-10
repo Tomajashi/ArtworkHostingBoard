@@ -104,6 +104,11 @@ $env:DATABASE_URL="sqlite:///./dev.db"; $env:LIBRARY_PATH="D:\art"; $env:DATA_PA
 `npm run dev` in `frontend/` serves the UI with hot reload and proxies the API to :8000.
 SQLite is for development; similarity search and concurrent workers need PostgreSQL.
 
+Duplicate grouping and clustering have Rust versions (`backend/native`, built into the
+Docker image). A local checkout runs their Python twins unless you build the module:
+`pip install maturin==1.7.8`, then `maturin develop --release -m backend/native/Cargo.toml`
+(needs [rustup](https://rustup.rs); details in `backend/native/README.md`).
+
 Checks (same as CI):
 
 ```bash

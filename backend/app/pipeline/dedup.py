@@ -10,6 +10,10 @@ set. So candidates are verified on the 256 px grid thumbnails (local disk, no NA
                 re-saved, recompressed, resized or format-changed copies. Safe to keep one.
 * **variant** - same composition, but some region differs clearly: edits of the same art.
                 Shown separately and never preselected for deletion.
+
+Finding the candidates and comparing the thumbnails pair by pair is the CPU-bound part; it
+runs in Rust on every core when ``board_native`` is installed (``app/native.py``). The
+numpy versions below are the reference and the fallback, and give the same groups.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from __future__ import annotations
 import io
 import logging
 import time
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 
 import numpy as np
@@ -25,6 +30,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from .. import native
 from ..models import Image
 from ..settings import settings
 from .thumbs import thumb_path
@@ -82,6 +88,8 @@ def near_duplicate_groups(rows: list[tuple[int, int]], max_distance: int) -> lis
         return []
     ids = np.asarray([r[0] for r in rows], dtype=np.int64)
     hashes = np.asarray([int(r[1]) & 0xFFFFFFFFFFFFFFFF for r in rows], dtype=np.uint64)
+    if native.enabled() and 0 <= max_distance < 64:
+        return native.near_duplicate_groups(ids, hashes, max_distance)
     uf = _UnionFind(len(ids))
     bands = max(1, max_distance + 1)
     width = 64 // bands
@@ -111,15 +119,31 @@ def near_duplicate_groups(rows: list[tuple[int, int]], max_distance: int) -> lis
 
 
 REGION = 16  # px of the 256 px thumbnail per compared region
+# Thumbnails decoded at a time (~50 MB of pixels): components are verified in batches of
+# about this many pictures; a bigger component goes alone, whatever its size.
+VERIFY_BATCH = 256
+
+
+def load_thumb_rgb(image_id: int) -> np.ndarray | None:
+    """The 256 px grid thumbnail as uint8 RGB (local disk, written at scan time).
+
+    Decoded by Pillow on purpose, also on the Rust path: the thresholds above were
+    calibrated on libjpeg-turbo's pixels, and the Rust JPEG decoders round differently.
+    One read of the file and a decode from memory skips most of Pillow's per-file overhead.
+    """
+    try:
+        with open(thumb_path(image_id, settings.thumb_size), "rb") as fh:
+            blob = fh.read()
+        with PILImage.open(io.BytesIO(blob)) as img:
+            return np.asarray(img if img.mode == "RGB" else img.convert("RGB"), dtype=np.uint8)
+    except (OSError, ValueError):
+        return None
 
 
 def load_thumb(image_id: int) -> np.ndarray | None:
-    """The 256 px grid thumbnail as int16 RGB (local disk, written at scan time)."""
-    try:
-        with PILImage.open(thumb_path(image_id, settings.thumb_size)) as img:
-            return np.asarray(img.convert("RGB"), dtype=np.int16)
-    except (OSError, ValueError):
-        return None
+    """The thumbnail as int16 RGB, ready for signed arithmetic."""
+    rgb = load_thumb_rgb(image_id)
+    return None if rgb is None else rgb.astype(np.int16)
 
 
 def region_diff_arrays(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
@@ -128,14 +152,20 @@ def region_diff_arrays(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
     Full thumbnail resolution keeps small edits (a changed expression is ~20 px wide here)
     visible; averaging per region keeps JPEG noise from looking like an edit.
     """
+    if native.enabled():
+        return native.region_diff(a, b, REGION)
+    return _region_diff_numpy(a, b)
+
+
+def _region_diff_numpy(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
+    a = np.asarray(a, dtype=np.int16)
     if a.shape != b.shape:
         b = np.asarray(
             PILImage.fromarray(b.astype(np.uint8)).resize(
                 (a.shape[1], a.shape[0]), PILImage.Resampling.BILINEAR
-            ),
-            dtype=np.int16,
+            )
         )
-    diff = np.abs(a - b).mean(axis=2)
+    diff = np.abs(a - np.asarray(b, dtype=np.int16)).mean(axis=2)
     h, w = diff.shape
     pad = np.pad(diff, ((0, (-h) % REGION), (0, (-w) % REGION)), mode="edge")
     blocks = pad.reshape(pad.shape[0] // REGION, REGION, pad.shape[1] // REGION, REGION)
@@ -143,7 +173,7 @@ def region_diff_arrays(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
 
 
 def region_diff(a_id: int, b_id: int) -> float | None:
-    a, b = load_thumb(a_id), load_thumb(b_id)
+    a, b = load_thumb_rgb(a_id), load_thumb_rgb(b_id)
     if a is None or b is None:
         return None
     return region_diff_arrays(a, b)[1]
@@ -156,14 +186,18 @@ class PairVerdict:
     worst_block: float
 
 
-def compare(a: np.ndarray, b: np.ndarray, aspect_a: float, aspect_b: float) -> PairVerdict:
-    mean, worst = region_diff_arrays(a, b)
+def _verdict(mean: float, worst: float, aspect_a: float, aspect_b: float) -> PairVerdict:
     same_shape = abs(aspect_a - aspect_b) / max(aspect_a, aspect_b) <= ASPECT_TOLERANCE
     if same_shape and worst <= SAME_MAX_REGION and mean <= SAME_MAX_MEAN:
         return PairVerdict("same", mean, worst)
     if mean <= VARIANT_MAX_MEAN:
         return PairVerdict("variant", mean, worst)
     return PairVerdict("unrelated", mean, worst)
+
+
+def compare(a: np.ndarray, b: np.ndarray, aspect_a: float, aspect_b: float) -> PairVerdict:
+    mean, worst = region_diff_arrays(a, b)
+    return _verdict(mean, worst, aspect_a, aspect_b)
 
 
 def _complete_linkage(members: list[int], same_pairs: set[tuple[int, int]]) -> list[list[int]]:
@@ -186,32 +220,109 @@ def _complete_linkage(members: list[int], same_pairs: set[tuple[int, int]]) -> l
     return groups
 
 
-def classify_component(
-    ids: list[int], hashes: dict[int, int], aspects: dict[int, float], max_distance: int
+def _pair_stats(
+    thumbs: list[np.ndarray], hashes: np.ndarray, labels: np.ndarray, max_distance: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """(a, b, mean, worst) for every pair of thumbnails of one component with close hashes.
+
+    ``a`` and ``b`` index into ``thumbs`` (a < b); ``labels`` says which component each
+    thumbnail belongs to.
+    """
+    if native.enabled() and 0 <= max_distance < 64:
+        return native.verify_pairs(thumbs, hashes, labels, max_distance, REGION)
+    close = popcount64(hashes[:, None] ^ hashes[None, :]) <= max_distance
+    close &= labels[:, None] == labels[None, :]
+    a_idx, b_idx = np.nonzero(np.triu(close, k=1))
+    stats = [_region_diff_numpy(thumbs[a], thumbs[b]) for a, b in zip(a_idx, b_idx, strict=True)]
+    return (
+        a_idx,
+        b_idx,
+        np.asarray([s[0] for s in stats], dtype=np.float64),
+        np.asarray([s[1] for s in stats], dtype=np.float64),
+    )
+
+
+def _split_component(
+    usable: list[int], pairs: list[tuple[int, int, float, float]], aspects: dict[int, float]
 ) -> tuple[list[list[int]], list[list[int]]]:
-    """Split one pHash candidate component into same-image groups and variant groups."""
-    thumbs = {i: load_thumb(i) for i in ids}
-    usable = [i for i in ids if thumbs[i] is not None]
-    if len(usable) < 2:
-        return [], []
-    h = np.asarray([hashes[i] & 0xFFFFFFFFFFFFFFFF for i in usable], dtype=np.uint64)
-    close = popcount64(h[:, None] ^ h[None, :]) <= max_distance
+    """Same-image and variant groups of one component from its compared pairs."""
+    position = {image_id: index for index, image_id in enumerate(usable)}
     same_uf, var_uf = _UnionFind(len(usable)), _UnionFind(len(usable))
     same_pairs: set[tuple[int, int]] = set()
-    for a, b in zip(*np.nonzero(np.triu(close, k=1)), strict=True):
-        ia, ib = usable[int(a)], usable[int(b)]
-        verdict = compare(thumbs[ia], thumbs[ib], aspects[ia], aspects[ib])
+    for ia, ib, mean, worst in pairs:
+        verdict = _verdict(mean, worst, aspects[ia], aspects[ib])
         if verdict.kind == "same":
-            same_uf.union(int(a), int(b))
-            var_uf.union(int(a), int(b))
+            same_uf.union(position[ia], position[ib])
+            var_uf.union(position[ia], position[ib])
             same_pairs.add((min(ia, ib), max(ia, ib)))
         elif verdict.kind == "variant":
-            var_uf.union(int(a), int(b))
+            var_uf.union(position[ia], position[ib])
     same = [g for chain in same_uf.groups(usable) for g in _complete_linkage(chain, same_pairs)]
     # a variant group that is exactly one same-image group adds no information
     same_sets = [set(g) for g in same]
     variants = [g for g in var_uf.groups(usable) if set(g) not in same_sets]
     return same, variants
+
+
+def _classify_batch(
+    components: list[list[int]],
+    hashes: dict[int, int],
+    aspects: dict[int, float],
+    max_distance: int,
+) -> list[tuple[list[list[int]], list[list[int]]]]:
+    ids: list[int] = []
+    thumbs: list[np.ndarray] = []
+    labels: list[int] = []
+    for label, component in enumerate(components):
+        for image_id in component:
+            thumb = load_thumb_rgb(image_id)
+            if thumb is not None:
+                ids.append(image_id)
+                thumbs.append(thumb)
+                labels.append(label)
+    usable: list[list[int]] = [[] for _ in components]
+    for image_id, label in zip(ids, labels, strict=True):
+        usable[label].append(image_id)
+    pairs: list[list[tuple[int, int, float, float]]] = [[] for _ in components]
+    if len(ids) > 1:
+        h = np.asarray([hashes[i] & 0xFFFFFFFFFFFFFFFF for i in ids], dtype=np.uint64)
+        a_idx, b_idx, means, worsts = _pair_stats(
+            thumbs, h, np.asarray(labels, dtype=np.int64), max_distance
+        )
+        for a, b, mean, worst in zip(
+            a_idx.tolist(), b_idx.tolist(), means.tolist(), worsts.tolist(), strict=True
+        ):
+            pairs[labels[a]].append((ids[a], ids[b], mean, worst))
+    return [
+        _split_component(members, found, aspects) if len(members) > 1 else ([], [])
+        for members, found in zip(usable, pairs, strict=True)
+    ]
+
+
+def classify_components(
+    components: Iterable[list[int]],
+    hashes: dict[int, int],
+    aspects: dict[int, float],
+    max_distance: int,
+) -> Iterator[tuple[list[list[int]], list[list[int]]]]:
+    """Same-image groups and variant groups of every pHash candidate component, in order."""
+    batch: list[list[int]] = []
+    size = 0
+    for component in components:
+        if batch and size + len(component) > VERIFY_BATCH:
+            yield from _classify_batch(batch, hashes, aspects, max_distance)
+            batch, size = [], 0
+        batch.append(component)
+        size += len(component)
+    if batch:
+        yield from _classify_batch(batch, hashes, aspects, max_distance)
+
+
+def classify_component(
+    ids: list[int], hashes: dict[int, int], aspects: dict[int, float], max_distance: int
+) -> tuple[list[list[int]], list[list[int]]]:
+    """Split one pHash candidate component into same-image groups and variant groups."""
+    return _classify_batch([ids], hashes, aspects, max_distance)[0]
 
 
 def regroup_duplicates(session: Session) -> dict[str, int]:
@@ -240,8 +351,9 @@ def regroup_duplicates(session: Session) -> dict[str, int]:
 
     same_groups: list[list[int]] = []
     variant_groups: list[list[int]] = []
-    for component in candidates:
-        same, variants = classify_component(component, hashes, aspects, settings.dedup_max_distance)
+    for same, variants in classify_components(
+        candidates, hashes, aspects, settings.dedup_max_distance
+    ):
         same_groups += [g for g in same if not set(g) <= kept]
         variant_groups += [g for g in variants if not set(g) <= kept]
 

@@ -18,7 +18,7 @@ from collections.abc import Sequence
 
 from sqlalchemy import select, update
 
-from .. import memory
+from .. import memory, native
 from ..db import SessionLocal, wait_for_database
 from ..enums import JobStatus, JobType
 from ..models import Job, SettingKV
@@ -418,13 +418,15 @@ def _log_environment() -> None:
     except OSError:
         readable = False
     log.info(
-        "library=%s (readable=%s) data=%s models=%s providers=%s threads=%s uid=%s gid=%s",
+        "library=%s (readable=%s) data=%s models=%s providers=%s threads=%s native=%s "
+        "uid=%s gid=%s",
         library,
         readable,
         settings.data_path,
         settings.models_path,
         settings.onnx_providers,
         settings.onnx_threads or "auto",
+        native.describe(),
         os.getuid() if hasattr(os, "getuid") else "-",
         os.getgid() if hasattr(os, "getgid") else "-",
     )

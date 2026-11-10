@@ -1,0 +1,100 @@
+"""Rust accelerators (``backend/native``, importable as ``board_native``).
+
+Most of the heavy lifting in this app was native code all along: ONNX Runtime runs the
+models, Pillow/libvips decode and resize, OpenSSL hashes, numpy does the matrix maths. The
+Rust module only replaces the places where Python itself was the bottleneck:
+
+* duplicate grouping - pHash candidates and the pixel-by-pixel thumbnail verification
+  (``pipeline/dedup.py``), which ran on one core at about a millisecond per pair;
+* OPTICS clustering of character crops (``ml/cluster.py``), where scikit-learn loops over
+  the points in Python.
+
+The module is optional. Without it (a plain ``pip install -e backend`` on a machine with no
+Rust toolchain, or ``NATIVE_ACCEL=false``) the callers use their pure-Python versions,
+which give the same results; ``tests/test_native.py`` holds the two to that.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from .settings import settings
+
+try:
+    import board_native as _mod
+except ImportError:  # not built: every caller has a Python fallback
+    _mod = None
+
+_MASK64 = 0xFFFFFFFFFFFFFFFF
+
+
+def available() -> bool:
+    return _mod is not None
+
+
+def enabled() -> bool:
+    return _mod is not None and settings.native_accel
+
+
+def describe() -> str:
+    """For the worker's start-up log line."""
+    if _mod is None:
+        return "not installed"
+    return f"board_native {_mod.__version__}" if settings.native_accel else "off"
+
+
+def threads() -> int:
+    """ONNX_THREADS caps these routines too (0 = every core): same reason, same knob."""
+    return max(0, int(settings.onnx_threads or 0))
+
+
+def near_duplicate_groups(
+    ids: np.ndarray, hashes: np.ndarray, max_distance: int
+) -> list[list[int]]:
+    members, offsets = _mod.near_duplicate_groups(
+        np.ascontiguousarray(ids, dtype=np.int64),
+        np.ascontiguousarray(hashes, dtype=np.uint64),
+        int(max_distance),
+    )
+    flat, bounds = members.tolist(), offsets.tolist()
+    return [flat[start:end] for start, end in zip(bounds[:-1], bounds[1:], strict=True)]
+
+
+def verify_pairs(
+    thumbs: list[np.ndarray],
+    hashes: np.ndarray,
+    labels: np.ndarray,
+    max_distance: int,
+    region: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """(a, b, mean, worst) for every close pair of thumbnails that share a label."""
+    return _mod.verify_pairs(
+        [np.ascontiguousarray(t, dtype=np.uint8) for t in thumbs],
+        np.ascontiguousarray(hashes, dtype=np.uint64),
+        np.ascontiguousarray(labels, dtype=np.int64),
+        int(max_distance),
+        int(region),
+        threads(),
+    )
+
+
+def region_diff(a: np.ndarray, b: np.ndarray, region: int) -> tuple[float, float]:
+    return _mod.region_diff(
+        np.ascontiguousarray(a, dtype=np.uint8), np.ascontiguousarray(b, dtype=np.uint8), region
+    )
+
+
+def resize_bilinear(image: np.ndarray, height: int, width: int) -> np.ndarray:
+    return _mod.resize_bilinear(np.ascontiguousarray(image, dtype=np.uint8), height, width)
+
+
+def optics(dist: np.ndarray, min_samples: int, max_eps: float, min_cluster_size: int) -> np.ndarray:
+    """``OPTICS(metric="precomputed").fit_predict(dist)`` with scikit-learn's defaults."""
+    return _mod.optics(
+        np.ascontiguousarray(dist, dtype=np.float64),
+        int(min_samples),
+        float(max_eps),
+        int(min_cluster_size),
+        0.05,
+        threads(),
+    )

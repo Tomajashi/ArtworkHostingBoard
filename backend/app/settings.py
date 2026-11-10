@@ -109,6 +109,9 @@ class Settings(BaseSettings):
     # Threads per ONNX inference; 0 lets ONNX Runtime use every core. On a NAS that also
     # serves files, half the cores keeps SMB/NFS responsive while indexing.
     onnx_threads: int = 0
+    # Rust routines for duplicate grouping and clustering (app/native.py), when the image
+    # was built with them. false = the pure-Python versions: same results, slower.
+    native_accel: bool = True
     # Set false for a fully offline box: drop the model files into /models/<key>/ yourself.
     allow_model_download: bool = True
     hf_token: str = ""

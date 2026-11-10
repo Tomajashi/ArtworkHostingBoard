@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "board-native"
+version = "0.1.0"
+description = "Rust routines for the CPU-bound loops of the artwork board"
+requires-python = ">=3.12"
+dependencies = ["numpy>=2"]
+
+[tool.maturin]
+module-name = "board_native"

@@ -19,6 +19,7 @@ from pgvector.sqlalchemy import Vector
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
+from app import native
 from app.enums import ClusterState, DetectionStatus, TagCategory, TagSource, TagStatus
 from app.ml.embed import Embedder, cosine_distance
 from app.models import EMBED_DIM, Cluster, Detection, ImageTag, Tag
@@ -96,13 +97,18 @@ def _cluster_labels(dist: np.ndarray, embedder: Embedder) -> np.ndarray:
 
         return DBSCAN(eps=eps, min_samples=min_samples, metric="precomputed").fit_predict(dist)
 
+    # max_eps (not eps): the default "xi" extraction ignores eps entirely.
+    min_cluster_size = max(2, min(settings.cluster_min_size, n))
+    if native.enabled():
+        # the same algorithm and labels; scikit-learn walks the points in a Python loop
+        return native.optics(dist, min_samples, eps, min_cluster_size)
+
     from sklearn.cluster import OPTICS
 
-    # max_eps (not eps): the default "xi" extraction ignores eps entirely.
     return OPTICS(
         max_eps=eps,
         min_samples=min_samples,
-        min_cluster_size=max(2, min(settings.cluster_min_size, n)),
+        min_cluster_size=min_cluster_size,
         metric="precomputed",
     ).fit_predict(dist)
 
