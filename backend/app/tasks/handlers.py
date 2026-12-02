@@ -457,9 +457,7 @@ def handle_tag(session: Session, job: Job) -> None:
 
 def _build_thumbs(path: Path, image: Image, decoded) -> None:
     try:
-        thumbs.build_thumbs(
-            path, image.id, (settings.thumb_size, settings.preview_size), decoded=decoded
-        )
+        thumbs.build_thumbs(path, image.id, (settings.thumb_size,), decoded=decoded)
     except Exception as exc:  # non-fatal: the API builds missing thumbnails lazily
         log.warning("thumbnail build failed for image %d: %s", image.id, exc)
 
