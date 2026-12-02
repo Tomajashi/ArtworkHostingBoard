@@ -298,13 +298,29 @@ def scan(
 
     for target, base in walked:
         _flag_missing(session, target, base, now, seen_top[base], stats, force=force_missing)
-    # A trashed file put back by hand on the NAS is seen again: un-trash its image.
-    revived = select(ImagePath.image_id).where(ImagePath.flag == PathFlag.ok)
-    session.execute(
-        update(Image)
-        .where(Image.trashed_at.isnot(None), Image.id.in_(revived))
-        .values(trashed_at=None)
+    # A trashed file put back by hand on the NAS is seen again: un-trash its image,
+    # unless a background delete job is still moving newly hidden files into trash.
+    from ..enums import JobStatus
+    from ..models import Job
+
+    delete_in_flight = (
+        session.execute(
+            select(Job.id)
+            .where(
+                Job.type == JobType.delete,
+                Job.status.in_([JobStatus.pending, JobStatus.running]),
+            )
+            .limit(1)
+        ).first()
+        is not None
     )
+    if not delete_in_flight:
+        revived = select(ImagePath.image_id).where(ImagePath.flag == PathFlag.ok)
+        session.execute(
+            update(Image)
+            .where(Image.trashed_at.isnot(None), Image.id.in_(revived))
+            .values(trashed_at=None)
+        )
     session.commit()
     return stats
 

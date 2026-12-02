@@ -1,0 +1,145 @@
+"""Regression tests for security hardening, clustering watermark, and scale fixes."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from app import library_config as lc
+from app import overrides
+from app.api import deps
+from app.enums import DetectionStatus, JobType
+from app.ml import cluster
+from app.ml.embed import FallbackEmbedder
+from app.ml.store import delete_model, model_dir
+from app.models import Detection, Image
+from app.pipeline import artist_rules, hashing, queue
+from app.settings import settings
+
+
+def test_delete_model_rejects_traversal_and_unknown_keys(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "models_path", tmp_path / "models")
+    settings.models_path.mkdir()
+    sentinel = tmp_path / "keep.txt"
+    sentinel.write_text("safe", encoding="utf-8")
+
+    for bad in ("..", ".", "../models", "a/b", "unregistered_model"):
+        assert delete_model(bad) is False
+    assert sentinel.is_file()
+
+    for invalid in ("", ".", "..", "a/b", "a\\b"):
+        with pytest.raises(ValueError):
+            model_dir(invalid)
+
+
+def test_overrides_rejects_unregistered_model_keys():
+    with pytest.raises(ValueError):
+        overrides.coerce("detector_model", "../../etc")
+    with pytest.raises(ValueError):
+        overrides.coerce("embed_model", "not-a-registered-model")
+    assert overrides.coerce("embed_model", "fallback-hist768") == "fallback-hist768"
+
+
+def test_reusable_password_requires_matching_host_and_user():
+    lc.save({"kind": "smb", "host": "nas", "share": "art", "username": "reader"}, "s3cr3t")
+    assert (
+        lc.reusable_password({"kind": "smb", "host": "nas", "share": "other", "username": "reader"})
+        == "s3cr3t"
+    )
+    assert (
+        lc.reusable_password(
+            {"kind": "smb", "host": "attacker.local", "share": "art", "username": "reader"}
+        )
+        == ""
+    )
+    assert (
+        lc.reusable_password({"kind": "smb", "host": "nas", "share": "art", "username": "other"})
+        == ""
+    )
+    # Saving a new host without a password clears the old secret.
+    lc.save({"kind": "smb", "host": "other-nas", "share": "art", "username": "reader"}, None)
+    assert lc.load_password() == ""
+    assert "1.0" not in lc.SMB_VERSIONS
+
+
+def test_validate_regex_blocks_nested_quantifiers():
+    assert artist_rules.validate_regex(r"^([^/]+)/\d+_p\d+").search("alice/12345_p0.png")
+    for evil in (r"(a+)+$", r"^(.+/)+artist$", r"([a-z]*)*x"):
+        with pytest.raises(ValueError):
+            artist_rules.validate_regex(evil)
+
+
+def test_session_token_password_binding_and_revocation():
+    h1 = deps.hash_password("first-password")
+    h2 = deps.hash_password("second-password")
+    tok = deps.make_token("owner", h1)
+    assert deps.read_token(tok, expected_pw_hash=h1) == "owner"
+    assert deps.read_token(tok, expected_pw_hash=h2) is None
+    deps.revoke_token(tok)
+    assert deps.read_token(tok, expected_pw_hash=h1) is None
+
+
+def test_clustering_advances_past_noise_detections(session):
+    rng = np.random.default_rng(7)
+    # Create 6 orthogonal-ish noise detections at the lowest IDs, then 4 tight detections.
+    for i in range(6):
+        img = Image(sha256=f"noise-{i}", width=100, height=100, format="png")
+        session.add(img)
+        session.flush()
+        vec = rng.normal(size=768).astype(np.float32)
+        vec /= np.linalg.norm(vec)
+        session.add(
+            Detection(
+                image_id=img.id,
+                x=0.1,
+                y=0.1,
+                w=0.5,
+                h=0.5,
+                embedding=vec.tolist(),
+                status=DetectionStatus.unassigned,
+            )
+        )
+    base = rng.normal(size=768).astype(np.float32)
+    base /= np.linalg.norm(base)
+    for i in range(4):
+        img = Image(sha256=f"char-{i}", width=100, height=100, format="png")
+        session.add(img)
+        session.flush()
+        vec = base + rng.normal(scale=0.005, size=768).astype(np.float32)
+        vec /= np.linalg.norm(vec)
+        session.add(
+            Detection(
+                image_id=img.id,
+                x=0.1,
+                y=0.1,
+                w=0.5,
+                h=0.5,
+                embedding=vec.tolist(),
+                status=DetectionStatus.unassigned,
+            )
+        )
+    session.commit()
+
+    embedder = FallbackEmbedder()
+    assert cluster.pending_count(session) == 10
+    # Pass 1 sees only the 6 noise detections (limit=6) and stamps clustered_at on them.
+    s1 = cluster.run_clustering(session, embedder, limit=6)
+    assert s1.detections == 6
+    assert s1.clusters == 0
+    assert cluster.pending_count(session) == 4
+    # Pass 2 MUST advance to the 4 tight detections instead of stalling on the first 6.
+    s2 = cluster.run_clustering(session, embedder, limit=6)
+    assert s2.detections == 4
+    assert s2.clusters == 1
+    assert cluster.pending_count(session) == 0
+
+
+def test_supported_extensions_include_heic_and_tiff():
+    assert {".heic", ".heif", ".tif", ".tiff"} <= hashing.SUPPORTED_EXTENSIONS
+
+
+def test_queue_enqueue_dedupe_is_conflict_safe(session):
+    j1 = queue.enqueue(session, JobType.scan, {}, dedupe_key="scan-test")
+    j2 = queue.enqueue(session, JobType.scan, {}, dedupe_key="scan-test")
+    assert j1 is not None
+    assert j2 is None

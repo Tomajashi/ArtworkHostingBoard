@@ -20,16 +20,20 @@ log = logging.getLogger(__name__)
 Image.MAX_IMAGE_PIXELS = settings.max_image_pixels
 
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
-    {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp"}
+    {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".heic", ".heif", ".tif", ".tiff"}
 )
 
 # Register extra decoders when available; failures are non-fatal.
-try:  # HEIF / HEIC
-    from pillow_heif import register_heif_opener
+try:  # HEIF / HEIC / AVIF
+    from pillow_heif import register_avif_opener, register_heif_opener
 
     register_heif_opener()
+    register_avif_opener()
 except Exception:  # pragma: no cover - optional dependency
-    pass
+    with suppress(Exception):
+        from pillow_heif import register_heif_opener
+
+        register_heif_opener()
 
 with suppress(Exception):  # AVIF on Pillow >= 11.3 ships built-in; older builds need this plugin
     import pillow_avif  # noqa: F401

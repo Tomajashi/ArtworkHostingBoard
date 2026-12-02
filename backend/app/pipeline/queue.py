@@ -8,6 +8,7 @@ from collections.abc import Iterable, Sequence
 from typing import Any
 
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..enums import JobStatus, JobType
@@ -39,6 +40,14 @@ def enqueue(
         run_after=run_after or dt.datetime.now(dt.UTC),
         max_attempts=max_attempts,
     )
+    if dedupe_key:
+        try:
+            with session.begin_nested():
+                session.add(job)
+                session.flush()
+        except IntegrityError:
+            return None
+        return job
     session.add(job)
     session.flush()
     return job

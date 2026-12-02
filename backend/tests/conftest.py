@@ -26,6 +26,9 @@ os.environ["VIDEO_PATH"] = str(TMP / "videos")
 os.environ["MOUNTD_RUN_DIR"] = str(TMP / "run")  # no mount keeper unless a test fakes one
 os.environ["AUTH_MODE"] = "none"
 os.environ["SCAN_INTERVAL_MINUTES"] = "0"
+os.environ["ALLOW_DELETE"] = "false"
+os.environ["VIDEO_CLIENT_PATH"] = ""
+os.environ["LIBRARY_CLIENT_PATH"] = ""
 
 from PIL import Image, ImageDraw  # noqa: E402
 
@@ -60,11 +63,18 @@ def fresh_library_state():
     location.forget_state()
 
 
+Base.metadata.create_all(engine)
+
+
 @pytest.fixture(autouse=True)
 def fresh_schema():
-    """Each test starts from an empty schema."""
-    Base.metadata.drop_all(engine)
-    Base.metadata.create_all(engine)
+    """Each test starts from an empty schema (fast table wipe instead of drop/create)."""
+    from app.api.deps import invalidate_password_cache
+
+    invalidate_password_cache()
+    with engine.begin() as conn:
+        for table in reversed(Base.metadata.sorted_tables):
+            conn.execute(table.delete())
     yield
 
 
