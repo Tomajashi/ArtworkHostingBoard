@@ -27,6 +27,7 @@ frontend/.vite/
 frontend/tsconfig.tsbuildinfo
 frontend/test-results/
 frontend/playwright-report/
+frontend/.shots/
 
 # Node
 node_modules/
@@ -37,7 +38,7 @@ node_modules/
 .env.bak
 
 # Local tooling
-.claude/launch.json
+.claude/
 
 # OS
 Thumbs.db

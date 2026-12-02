@@ -410,8 +410,13 @@ def list_clusters(
     floor = min_size if min_size is not None else default_floor
     stmt = stmt.where(Cluster.size >= floor)
     if q:
+        from .deps import like_escape
+
+        needle = f"%{like_escape(q.lower())}%"
         stmt = stmt.outerjoin(Tag, Tag.id == Cluster.named_tag_id).where(
-            func.lower(func.coalesce(Tag.name, Cluster.suggested_name, "")).like(f"%{q.lower()}%")
+            func.lower(func.coalesce(Tag.name, Cluster.suggested_name, "")).like(
+                needle, escape="\\"
+            )
         )
     total = session.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
     stmt = stmt.order_by(Cluster.size.desc(), Cluster.suggested_score.desc(), Cluster.id.desc())
@@ -720,35 +725,47 @@ def list_characters(
         .where(Tag.category == TagCategory.character, Tag.merged_into_id.is_(None))
     )
     if q:
-        stmt = stmt.where(Tag.name.ilike(f"%{q.replace(' ', '_')}%"))
+        from .deps import like_escape
+
+        needle = f"%{like_escape(q.replace(' ', '_').lower())}%"
+        stmt = stmt.where(func.lower(Tag.name).like(needle, escape="\\"))
     total = session.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
     if sort == "name":
         stmt = stmt.order_by(Tag.name)
     else:
         stmt = stmt.order_by(func.coalesce(TagCount.confirmed, 0).desc(), Tag.name)
     rows = session.execute(stmt.limit(limit).offset(offset)).all()
-    items = []
-    for tag, count in rows:
-        sample = (
-            session.execute(
-                select(ImageTag.image_id)
-                .where(ImageTag.tag_id == tag.id, ImageTag.status == TagStatus.confirmed)
-                .order_by(ImageTag.image_id.desc())
-                .limit(4)
+    tag_ids = [tag.id for tag, _count in rows]
+    samples: dict[int, list[int]] = {tid: [] for tid in tag_ids}
+    if tag_ids:
+        ranked = (
+            select(
+                ImageTag.tag_id.label("tag_id"),
+                ImageTag.image_id.label("image_id"),
+                func.row_number()
+                .over(partition_by=ImageTag.tag_id, order_by=ImageTag.image_id.desc())
+                .label("rn"),
             )
-            .scalars()
-            .all()
+            .where(ImageTag.tag_id.in_(tag_ids), ImageTag.status == TagStatus.confirmed)
+            .subquery()
         )
-        items.append(
-            {
-                "id": tag.id,
-                "name": tag.name,
-                "display_name": tag.display_name,
-                "count": int(count or 0),
-                "series": tag.series_tag_id,
-                "sample_image_ids": list(sample),
-            }
-        )
+        for tid, iid in session.execute(
+            select(ranked.c.tag_id, ranked.c.image_id)
+            .where(ranked.c.rn <= 4)
+            .order_by(ranked.c.tag_id, ranked.c.rn)
+        ).all():
+            samples[int(tid)].append(int(iid))
+    items = [
+        {
+            "id": tag.id,
+            "name": tag.name,
+            "display_name": tag.display_name,
+            "count": int(count or 0),
+            "series": tag.series_tag_id,
+            "sample_image_ids": samples[tag.id],
+        }
+        for tag, count in rows
+    ]
     return {"total": int(total), "offset": offset, "items": items}
 
 
@@ -1029,7 +1046,13 @@ def recluster(session: Db, full: Annotated[bool, Query()] = False):
             update(Detection)
             .where(Detection.cluster_id.in_(new_ids))
             .where(Detection.status.notin_(FROZEN_STATES))
-            .values(cluster_id=None)
+            .values(cluster_id=None, clustered_at=None)
+        )
+        session.execute(
+            update(Detection)
+            .where(Detection.cluster_id.is_(None))
+            .where(Detection.status == DetectionStatus.unassigned)
+            .values(clustered_at=None)
         )
         orphaned = select(Detection.cluster_id).where(Detection.cluster_id.isnot(None))
         session.execute(

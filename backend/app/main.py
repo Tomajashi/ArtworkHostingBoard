@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette._utils import get_route_path
 
-from .api.deps import current_user, needs_auth
+from .api.deps import current_user, needs_auth, verify_csrf
 from .api.routes_characters import router as characters_router
 from .api.routes_duplicates import router as duplicates_router
 from .api.routes_library import router as library_router
@@ -109,9 +109,12 @@ def create_app() -> FastAPI:
     async def authenticate(request: Request, call_next):
         """Gate the API and every route that returns library content."""
         path = get_route_path(request.scope)  # without BASE_PATH, exactly as routing sees it
-        if request.method != "OPTIONS" and needs_auth(path):
+        if request.method != "OPTIONS":
             try:
-                request.state.user = current_user(request)
+                if path.startswith("/api/"):
+                    verify_csrf(request)
+                if needs_auth(path):
+                    request.state.user = current_user(request)
             except HTTPException as exc:
                 return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
         response = await call_next(request)

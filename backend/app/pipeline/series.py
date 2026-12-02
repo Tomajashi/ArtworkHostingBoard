@@ -652,7 +652,10 @@ def series_ids(session: Session, *, q: str = "") -> list[int]:
     sizes = _sized()
     stmt = select(Series.id).join(sizes, sizes.c.series_id == Series.id)
     if q.strip():
-        stmt = stmt.where(func.lower(Series.title).like(f"%{q.strip().lower()}%"))
+        from ..api.deps import like_escape
+
+        needle = f"%{like_escape(q.strip().lower())}%"
+        stmt = stmt.where(func.lower(Series.title).like(needle, escape="\\"))
     return [int(i) for i in session.execute(stmt.order_by(Series.id)).scalars()]
 
 
@@ -676,7 +679,10 @@ def list_series(
     sizes = _sized()
     stmt = select(Series, sizes.c.size).join(sizes, sizes.c.series_id == Series.id)
     if q.strip():
-        stmt = stmt.where(func.lower(Series.title).like(f"%{q.strip().lower()}%"))
+        from ..api.deps import like_escape
+
+        needle = f"%{like_escape(q.strip().lower())}%"
+        stmt = stmt.where(func.lower(Series.title).like(needle, escape="\\"))
     total = session.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
     order = {
         "pages": (sizes.c.size.desc(), Series.id.desc()),

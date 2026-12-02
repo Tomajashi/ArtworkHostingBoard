@@ -46,7 +46,7 @@ _HOSTNAME = re.compile(
 )
 
 live_contexts: list[ssl.SSLContext] = []  # contexts of running HTTPS listeners
-_lock = threading.Lock()
+_lock = threading.RLock()
 
 
 class TlsError(RuntimeError):
@@ -138,29 +138,28 @@ def _private(path: Path) -> None:
 
 def ensure_ca() -> None:
     """Create the private certificate authority once (kept across restarts and updates)."""
-    if ca_cert().is_file() and ca_key().is_file():
-        return
-    folder = tls_dir()
-    folder.mkdir(parents=True, exist_ok=True)
-    tag = secrets.token_hex(3)
-    config = folder / "ca.cnf"
-    config.write_text(
-        "[req]\ndistinguished_name = dn\nprompt = no\n"
-        f"[dn]\nCN = Artwork Board private CA {tag}\nO = Artwork Board\n"
-        "[v3_ca]\nbasicConstraints = critical, CA:TRUE, pathlen:0\n"
-        "keyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\n",
-        encoding="utf-8",
-    )
-    try:
-        _openssl(
-            "req", "-x509", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-            "-nodes", "-keyout", "ca.key", "-out", "ca.crt", "-days", str(CA_DAYS),
-            "-config", "ca.cnf", "-extensions", "v3_ca", cwd=folder,
-        )  # fmt: skip
-    finally:
-        config.unlink(missing_ok=True)
-    _private(ca_key())
-    log.info("tls: created the board's private certificate authority")
+    with _lock:
+        if ca_cert().is_file() and ca_key().is_file():
+            return
+        folder = tls_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        tag = secrets.token_hex(3)
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            config = Path(tmp) / "ca.cnf"
+            config.write_text(
+                "[req]\ndistinguished_name = dn\nprompt = no\n"
+                f"[dn]\nCN = Artwork Board private CA {tag}\nO = Artwork Board\n"
+                "[v3_ca]\nbasicConstraints = critical, CA:TRUE, pathlen:0\n"
+                "keyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\n",
+                encoding="utf-8",
+            )
+            _openssl(
+                "req", "-x509", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                "-nodes", "-keyout", str(ca_key()), "-out", str(ca_cert()), "-days", str(CA_DAYS),
+                "-config", str(config), "-extensions", "v3_ca", cwd=folder,
+            )  # fmt: skip
+        _private(ca_key())
+        log.info("tls: created the board's private certificate authority")
 
 
 def issue(names: list[str] | None = None) -> None:

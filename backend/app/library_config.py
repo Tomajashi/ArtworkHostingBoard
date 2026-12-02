@@ -21,6 +21,7 @@ import json
 import os
 import re
 import socket
+import threading
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -28,7 +29,7 @@ from typing import Any
 from .settings import settings
 
 KINDS = ("smb", "nfs", "folder", "docker")
-SMB_VERSIONS = ("1.0", "2.0", "2.1", "3.0", "3.02", "3.1.1")
+SMB_VERSIONS = ("2.0", "2.1", "3.0", "3.02", "3.1.1")
 NFS_VERSIONS = ("3", "4", "4.0", "4.1", "4.2")
 MODES = ("ro", "rw")
 HOST_ROOT = Path("/host")  # where compose binds the server's own disks for "folder"
@@ -172,7 +173,7 @@ def public(cfg: dict[str, Any] | None) -> dict[str, Any] | None:
 def _write_private(path: Path, text: str, mode: int) -> None:
     """Write atomically, readable only as ``mode`` allows (no window with looser rights)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -213,12 +214,27 @@ def load_password() -> str:
         return ""
 
 
+def reusable_password(cfg: dict[str, Any]) -> str:
+    """Return the stored SMB password only when host and username match the saved location."""
+    if cfg.get("kind") != "smb":
+        return ""
+    saved = load()
+    if (
+        saved
+        and saved.get("kind") == "smb"
+        and str(saved.get("host") or "").lower() == str(cfg.get("host") or "").lower()
+        and str(saved.get("username") or "") == str(cfg.get("username") or "")
+    ):
+        return load_password()
+    return ""
+
+
 def save(cfg: dict[str, Any], password: str | None = None) -> dict[str, Any]:
-    """Store a location. ``password=None`` keeps the stored one (the form leaves it blank)."""
+    """Store a location. ``password=None`` keeps the stored one only for the same SMB host/user."""
     clean = validate(cfg)
     if password is not None:
         _write_private(secret_file(), check_password(password), 0o600)
-    elif clean["kind"] != "smb":
+    elif clean["kind"] != "smb" or not reusable_password(clean):
         secret_file().unlink(missing_ok=True)
     _write_private(config_file(), json.dumps(clean, indent=2), 0o600)
     return clean

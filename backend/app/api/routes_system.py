@@ -2,24 +2,28 @@
 
 from __future__ import annotations
 
+import collections
 import datetime as dt
 import logging
 import os
-import re
+import threading
 import time
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import delete, func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .. import overrides
-from ..db import engine, get_session
+from ..db import SessionLocal, engine, get_session
 from ..enums import JobStatus, JobType, TagCategory
 from ..ml.store import REGISTRY, delete_model, disk_usage, registry_summary
 from ..models import ArtistRule, Cluster, Detection, Image, Job, SettingKV, Stats, Tag
 from ..overrides import BOOL_KEYS, CHOICE_KEYS, DEFAULTS, NUMERIC_KEYS
 from ..pipeline import queue
+from ..pipeline.artist_rules import validate_regex
 from ..search.query import RATING_LEVELS, SORTS
 from ..settings import settings
 from ..tasks.handlers import compute_stats, reset_models
@@ -27,9 +31,12 @@ from ..tasks.worker import set_worker_paused, worker_paused, worker_status
 from .deps import (
     SESSION_COOKIE,
     SESSION_MAX_AGE,
+    cookie_secure_for,
     current_user,
     hash_password,
+    invalidate_password_cache,
     make_token,
+    revoke_token,
     verify_password,
 )
 from .schemas import (
@@ -57,11 +64,54 @@ def healthz() -> dict[str, str]:
         with engine.connect() as conn:
             conn.execute(text("select 1"))
     except Exception as exc:  # pragma: no cover - depends on infra
-        raise HTTPException(status_code=503, detail=f"database unavailable: {exc}") from exc
+        log.warning("healthz database check failed: %s", exc)
+        raise HTTPException(status_code=503, detail="database unavailable") from exc
     return {"status": "ok", "database": "ok"}
 
 
 PASSWORD_KEY = "password_hash"
+
+_auth_rate_lock = threading.Lock()
+_auth_failures: dict[str, collections.deque[float]] = {}
+_AUTH_WINDOW_SECONDS = 60.0
+_AUTH_MAX_FAILURES = 8
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _check_auth_rate(ip: str) -> None:
+    now = time.monotonic()
+    with _auth_rate_lock:
+        bucket = _auth_failures.get(ip)
+        if not bucket:
+            return
+        while bucket and now - bucket[0] > _AUTH_WINDOW_SECONDS:
+            bucket.popleft()
+        if len(bucket) >= _AUTH_MAX_FAILURES:
+            retry_after = max(1, int(_AUTH_WINDOW_SECONDS - (now - bucket[0])))
+            raise HTTPException(
+                status_code=429,
+                detail="too many failed attempts; try again shortly",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+
+def _record_auth_failure(ip: str) -> None:
+    now = time.monotonic()
+    with _auth_rate_lock:
+        bucket = _auth_failures.setdefault(ip, collections.deque())
+        while bucket and now - bucket[0] > _AUTH_WINDOW_SECONDS:
+            bucket.popleft()
+        bucket.append(now)
+        if len(_auth_failures) > 4096:
+            _auth_failures.clear()
+
+
+def _clear_auth_failures(ip: str) -> None:
+    with _auth_rate_lock:
+        _auth_failures.pop(ip, None)
 
 
 def stored_password_hash(session: Session) -> str:
@@ -72,20 +122,21 @@ def stored_password_hash(session: Session) -> str:
     return row.value if row else ""
 
 
-def _issue_session(response: Response) -> None:
+def _issue_session(request: Request, response: Response, pw_hash: str) -> None:
     response.set_cookie(
         SESSION_COOKIE,
-        make_token("owner"),
+        make_token("owner", pw_hash),
         max_age=SESSION_MAX_AGE,
         httponly=True,
         samesite="lax",
-        secure=settings.cookie_secure,
+        secure=cookie_secure_for(request),
     )
 
 
 @router.get("/api/config")
 def public_config(session: Db) -> dict[str, Any]:
     """Everything the SPA needs before it can authenticate."""
+    overrides.refresh_overrides_if_stale(session)
     return {
         "version": VERSION,
         "auth_mode": settings.auth_mode,
@@ -128,55 +179,84 @@ def whoami(request: Request) -> dict[str, Any]:
 
 
 @router.post("/api/login")
-def login(session: Db, body: LoginInput, response: Response) -> dict[str, Any]:
+def login(request: Request, body: LoginInput, response: Response) -> dict[str, Any]:
     if settings.auth_mode != "password":
         raise HTTPException(
             status_code=400,
             detail=f"auth_mode is {settings.auth_mode}; the password login is disabled",
         )
-    if not verify_password(body.password, stored_password_hash(session)):
-        log.warning("failed login attempt")
-        time.sleep(1.0)  # cheap brute-force brake; this is a single-household app
+    ip = _client_ip(request)
+    _check_auth_rate(ip)
+    with SessionLocal() as session:
+        pw_hash = stored_password_hash(session)
+    if not verify_password(body.password, pw_hash):
+        log.warning("failed login attempt from %s", ip)
+        _record_auth_failure(ip)
         raise HTTPException(status_code=401, detail="invalid password")
-    _issue_session(response)
+    _clear_auth_failures(ip)
+    invalidate_password_cache()
+    _issue_session(request, response, pw_hash)
     return {"ok": True, "user": "owner"}
 
 
 @router.post("/api/setup")
-def first_run_setup(session: Db, body: LoginInput, response: Response) -> dict[str, Any]:
+def first_run_setup(
+    request: Request, session: Db, body: LoginInput, response: Response
+) -> dict[str, Any]:
     """First visit with AUTH_MODE=password and no PASSWORD_HASH: choose the password."""
     if settings.auth_mode != "password" or stored_password_hash(session):
         raise HTTPException(status_code=409, detail="a password is already configured")
     if len(body.password) < 8:
         raise HTTPException(status_code=422, detail="use at least 8 characters")
-    session.add(SettingKV(key=PASSWORD_KEY, value=hash_password(body.password)))
-    session.commit()
-    _issue_session(response)
+    pw_hash = hash_password(body.password)
+    session.add(SettingKV(key=PASSWORD_KEY, value=pw_hash))
+    try:
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise HTTPException(status_code=409, detail="a password is already configured") from exc
+    invalidate_password_cache()
+    _issue_session(request, response, pw_hash)
     return {"ok": True, "user": "owner"}
 
 
 @router.post("/api/password")
-def change_password(session: Db, body: PasswordChange) -> dict[str, Any]:
+def change_password(request: Request, body: PasswordChange, response: Response) -> dict[str, Any]:
     """Change the UI-managed password (a PASSWORD_HASH from .env must be changed there)."""
     if settings.password_hash:
         raise HTTPException(status_code=409, detail="password is set by PASSWORD_HASH in .env")
-    if not verify_password(body.current, stored_password_hash(session)):
-        time.sleep(1.0)
+    ip = _client_ip(request)
+    _check_auth_rate(ip)
+    with SessionLocal() as session:
+        current_hash = stored_password_hash(session)
+    if not verify_password(body.current, current_hash):
+        _record_auth_failure(ip)
         raise HTTPException(status_code=401, detail="current password is wrong")
     if len(body.new) < 8:
         raise HTTPException(status_code=422, detail="use at least 8 characters")
-    row = session.get(SettingKV, PASSWORD_KEY)
-    if row is None:
-        session.add(SettingKV(key=PASSWORD_KEY, value=hash_password(body.new)))
-    else:
-        row.value = hash_password(body.new)
-    session.commit()
+    new_hash = hash_password(body.new)
+    with SessionLocal() as session:
+        row = session.get(SettingKV, PASSWORD_KEY)
+        if row is None:
+            session.add(SettingKV(key=PASSWORD_KEY, value=new_hash))
+        else:
+            row.value = new_hash
+        session.commit()
+    _clear_auth_failures(ip)
+    invalidate_password_cache()
+    _issue_session(request, response, new_hash)
     return {"ok": True}
 
 
 @router.post("/api/logout")
-def logout(response: Response) -> dict[str, bool]:
-    response.delete_cookie(SESSION_COOKIE, httponly=True, samesite="lax")
+def logout(request: Request, response: Response) -> dict[str, bool]:
+    revoke_token(request.cookies.get(SESSION_COOKIE))
+    response.delete_cookie(
+        SESSION_COOKIE,
+        httponly=True,
+        samesite="lax",
+        secure=cookie_secure_for(request),
+    )
     return {"ok": True}
 
 
@@ -335,13 +415,33 @@ def cancel_queue(session: Db) -> dict[str, Any]:
 @router.post("/api/queue/retry-failed")
 def retry_failed(session: Db) -> dict[str, int]:
     now = dt.datetime.now(dt.UTC)
-    result = session.execute(
-        update(Job)
-        .where(Job.status == JobStatus.failed)
-        .values(status=JobStatus.pending, attempts=0, error=None, run_after=now)
+    open_keys = set(
+        session.execute(
+            select(Job.dedupe_key).where(
+                Job.dedupe_key.isnot(None),
+                Job.status.in_([JobStatus.pending, JobStatus.running]),
+            )
+        ).scalars()
     )
+    failed_rows = (
+        session.execute(select(Job).where(Job.status == JobStatus.failed).order_by(Job.id.desc()))
+        .scalars()
+        .all()
+    )
+    retried = 0
+    seen_keys: set[str] = set()
+    for job in failed_rows:
+        if job.dedupe_key:
+            if job.dedupe_key in open_keys or job.dedupe_key in seen_keys:
+                continue
+            seen_keys.add(job.dedupe_key)
+        job.status = JobStatus.pending
+        job.attempts = 0
+        job.error = None
+        job.run_after = now
+        retried += 1
     session.commit()
-    return {"retried": int(result.rowcount or 0)}
+    return {"retried": retried}
 
 
 @router.delete("/api/queue/failed")
@@ -379,6 +479,8 @@ def retry_job(session: Db, job_id: int) -> Job:
         raise HTTPException(status_code=404, detail="job not found")
     if job.status not in (JobStatus.failed, JobStatus.cancelled):
         raise HTTPException(status_code=409, detail=f"job is {job.status.value}")
+    if job.dedupe_key and queue.has_open(session, job.dedupe_key):
+        raise HTTPException(status_code=409, detail="an equivalent job is already queued")
     job.status = JobStatus.pending
     job.attempts = 0
     job.error = None
@@ -441,9 +543,11 @@ def scan_now(
         from ..search.query import library_prefix
 
         root = library_prefix(folder)
-        if ".." in root.split("/"):
+        lib_root = settings.library_path.resolve()
+        resolved = Path(root).resolve()
+        if ".." in root.split("/") or not resolved.is_relative_to(lib_root):
             raise HTTPException(status_code=422, detail="folder must stay inside the library")
-        payload["root"] = root
+        payload["root"] = resolved.as_posix()
     job_type = JobType.rescan if rescan else JobType.scan
     key = "rescan" if rescan else ("scan" if not folder else f"scan:{folder}")
     # The scheduler keeps a future-dated scan queued; "scan now" just pulls it forward.
@@ -546,7 +650,7 @@ def _settings_schema() -> list[dict[str, Any]]:
 
 @router.get("/api/settings")
 def get_settings_page(session: Db) -> dict[str, Any]:
-    stored = overrides.load_overrides(session)
+    stored = overrides.apply_overrides(session)
     live = overrides.current_values()
     return {
         "values": live,
@@ -641,6 +745,8 @@ def list_models() -> dict[str, Any]:
 
 @router.delete("/api/models/{key}")
 def remove_model(key: str) -> dict[str, Any]:
+    if key not in REGISTRY:
+        raise HTTPException(status_code=404, detail="unknown model key")
     if not delete_model(key):
         raise HTTPException(status_code=404, detail="model directory not found")
     reset_models()
@@ -684,8 +790,8 @@ def _rule_out(rule: ArtistRule) -> dict[str, Any]:
 @router.post("/api/rules")
 def create_rule(session: Db, body: ArtistRuleInput) -> dict[str, Any]:
     try:
-        re.compile(body.pattern)
-    except re.error as exc:
+        validate_regex(body.pattern)
+    except ValueError as exc:
         raise HTTPException(status_code=422, detail=f"invalid regex: {exc}") from exc
     rule = ArtistRule(
         name=body.name,
@@ -706,8 +812,8 @@ def update_rule(session: Db, rule_id: int, body: ArtistRuleInput) -> dict[str, A
     if rule is None:
         raise HTTPException(status_code=404, detail="rule not found")
     try:
-        re.compile(body.pattern)
-    except re.error as exc:
+        validate_regex(body.pattern)
+    except ValueError as exc:
         raise HTTPException(status_code=422, detail=f"invalid regex: {exc}") from exc
     rule.name = body.name
     rule.kind = body.kind

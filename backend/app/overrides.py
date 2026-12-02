@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
+import time
 from typing import Any
 
 from sqlalchemy import select
@@ -137,9 +139,11 @@ def coerce(key: str, raw: Any) -> Any:
             return "\n".join(folders)
         return text.strip()
     if key in MODEL_KEYS:
+        from .ml.store import REGISTRY, SYNTHETIC
+
         text = str(raw).strip()
-        if not text or len(text) > 128:
-            raise ValueError(f"{key} must be a non-empty model key")
+        if text not in REGISTRY and text not in SYNTHETIC:
+            raise ValueError(f"{key} must be a registered model key")
         return text
     if key not in NUMERIC_KEYS:
         raise ValueError(f"{key} is not a runtime-tunable setting")
@@ -170,12 +174,26 @@ def load_overrides(session: Session) -> dict[str, Any]:
     return out
 
 
+_settings_lock = threading.Lock()
+_last_refresh = 0.0
+
+
 def apply_overrides(session: Session) -> dict[str, Any]:
     """Push DB overrides onto the live settings object. Returns what was applied."""
+    global _last_refresh
     applied = load_overrides(session)
-    for key, value in applied.items():
-        setattr(settings, key, value)
+    with _settings_lock:
+        for key, value in applied.items():
+            setattr(settings, key, value)
+        _last_refresh = time.monotonic()
     return applied
+
+
+def refresh_overrides_if_stale(session: Session, ttl: float = 5.0) -> None:
+    """Re-read DB overrides at most once every ``ttl`` seconds so API picks up worker changes."""
+    if time.monotonic() - _last_refresh < ttl:
+        return
+    apply_overrides(session)
 
 
 def set_overrides(
@@ -196,7 +214,8 @@ def set_overrides(
             session.add(SettingKV(key=key, value=rendered))
         else:
             row.value = rendered
-        setattr(settings, key, value)
+        with _settings_lock:
+            setattr(settings, key, value)
         applied[key] = value
     session.commit()
     return applied, rejected

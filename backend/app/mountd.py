@@ -395,7 +395,7 @@ class Keeper:
         """Try a location without saving it: mount it on a scratch folder and look inside."""
         try:
             cfg = lc.validate(data)
-            secret = lc.load_password() if password is None else lc.check_password(password)
+            secret = lc.reusable_password(cfg) if password is None else lc.check_password(password)
         except lc.ConfigError as exc:
             return {"ok": False, "error": str(exc)}
         if cfg["kind"] == "docker":
@@ -467,10 +467,15 @@ def browse_host(rel: str) -> dict[str, Any]:
 
 class _Handler(socketserver.StreamRequestHandler):
     keeper: Keeper
+    timeout = 10.0
 
     def handle(self) -> None:
         try:
-            request = json.loads(self.rfile.readline(1 << 20) or b"{}")
+            raw = self.rfile.readline(1 << 20)
+        except OSError:
+            return
+        try:
+            request = json.loads(raw or b"{}")
         except ValueError:
             request = {}
         op = request.get("op")
@@ -496,7 +501,11 @@ def serve(keeper: Keeper) -> socketserver.BaseServer:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.unlink(missing_ok=True)
     handler = type("Handler", (_Handler,), {"keeper": keeper})
-    server = Server(str(path), handler)
+    old_umask = os.umask(0o117)
+    try:
+        server = Server(str(path), handler)
+    finally:
+        os.umask(old_umask)
     _uid, gid = _ids()
     with contextlib.suppress(OSError):
         os.chown(path, 0, gid)

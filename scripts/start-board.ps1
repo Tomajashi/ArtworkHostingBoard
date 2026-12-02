@@ -30,10 +30,11 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
 }
 
 # the NAS address from .env (only NAS_HOST is read; nothing else is printed)
+$envFile = Join-Path $Root ".env"
+$envRaw = if (Test-Path -LiteralPath $envFile) { Get-Content -LiteralPath $envFile -Raw -Encoding UTF8 } else { "" }
 $nas = ""
-foreach ($line in Get-Content -LiteralPath (Join-Path $Root ".env") -Encoding UTF8) {
-    if ($line -match '^\s*NAS_HOST\s*=\s*(.+?)\s*$') { $nas = $Matches[1].Trim("'", '"') }
-}
+if ($envRaw -match '(?m)^\s*NAS_HOST\s*=\s*(.+?)\s*$') { $nas = $Matches[1].Trim("'", '"') }
+$managed = $envRaw -match '(?m)^\s*COMPOSE_FILE\s*=.*docker-compose\.managed\.yml'
 $deadline = (Get-Date).AddMinutes($WaitMinutes)
 
 Say "waiting for Docker"
@@ -44,9 +45,9 @@ while ($true) {
     Start-Sleep -Seconds 10
 }
 
-if ($nas) {
+if ($nas -and -not $managed) {
     $port = 445
-    if ((Get-Content -LiteralPath (Join-Path $Root ".env") -Raw) -match '(?m)^\s*COMPOSE_FILE\s*=.*docker-compose\.nfs\.yml') { $port = 2049 }
+    if ($envRaw -match '(?m)^\s*COMPOSE_FILE\s*=.*docker-compose\.nfs\.yml') { $port = 2049 }
     Say "waiting for the NAS ($nas, port $port)"
     while (-not (Test-NetConnection $nas -Port $port -WarningAction SilentlyContinue).TcpTestSucceeded) {
         if ((Get-Date) -gt $deadline) { Say "the NAS did not answer within $WaitMinutes minutes"; exit 1 }

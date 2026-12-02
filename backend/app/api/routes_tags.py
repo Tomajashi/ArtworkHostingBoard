@@ -81,7 +81,10 @@ def list_tags(
     ).outerjoin(TagCount, TagCount.tag_id == Tag.id)
     stmt = stmt.where(Tag.merged_into_id.is_(None))  # merged tags are redirect tombstones
     if q:
-        stmt = stmt.where(Tag.name.ilike(f"%{q.replace(' ', '_')}%"))
+        from .deps import like_escape
+
+        needle = f"%{like_escape(q.replace(' ', '_').lower())}%"
+        stmt = stmt.where(func.lower(Tag.name).like(needle, escape="\\"))
     if category:
         try:
             stmt = stmt.where(Tag.category == TagCategory(category))
@@ -97,7 +100,18 @@ def list_tags(
         "total": int(total),
         "offset": offset,
         "items": [
-            dict(tag_payload(session, tag), total=t, confirmed=c, suggested=s)
+            {
+                "id": tag.id,
+                "name": tag.name,
+                "category": tag.category.value,
+                "display_name": tag.display_name,
+                "description": tag.description,
+                "series_tag_id": tag.series_tag_id,
+                "merged_into_id": tag.merged_into_id,
+                "total": int(t),
+                "confirmed": int(c),
+                "suggested": int(s),
+            }
             for tag, t, c, s in rows
         ],
     }
