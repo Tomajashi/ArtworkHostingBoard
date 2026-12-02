@@ -20,6 +20,7 @@ import { useNotice } from "../notice";
 import { href } from "../router";
 import { useSafeMode } from "../safe";
 import { DeleteDialog } from "./DeleteDialog";
+import { useModalFocusTrap } from "./Modal";
 import { SourcesPanel, useSauceReady } from "./SauceNao";
 import { TagInput } from "./TagInput";
 
@@ -63,6 +64,8 @@ export function DetailModal({
   const player = useRef<HTMLVideoElement>(null);
   const start = useRef<{ x: number; y: number } | null>(null);
   const wrap = useRef<HTMLDivElement>(null);
+  const dialogRef = useRef<HTMLElement>(null);
+  useModalFocusTrap(dialogRef);
   const leaveTo = useBackCloses(onClose);
   /** In-viewer links to other pages: close, and let Back return to the page under the viewer. */
   const followOut = (event: ReactMouseEvent<HTMLAnchorElement>) => {
@@ -166,7 +169,7 @@ export function DetailModal({
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <section className="detail-modal" role="dialog" aria-modal="true" aria-label={`Image ${id}`}>
+      <section className="detail-modal" ref={dialogRef} role="dialog" aria-modal="true" aria-label={`Image ${id}`}>
         <button className="modal-close" onClick={onClose} aria-label="Close">
           ×
         </button>

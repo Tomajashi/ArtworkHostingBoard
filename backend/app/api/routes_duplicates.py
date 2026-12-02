@@ -307,6 +307,11 @@ def list_trash(
     total = session.execute(
         select(func.count()).select_from(ImagePath).where(ImagePath.flag == PathFlag.trashed)
     ).scalar_one()
+    total_bytes = session.execute(
+        select(func.coalesce(func.sum(ImagePath.size_bytes), 0)).where(
+            ImagePath.flag == PathFlag.trashed
+        )
+    ).scalar_one()
     rows = (
         session.execute(
             select(ImagePath)
@@ -320,6 +325,8 @@ def list_trash(
     )
     return {
         "total": int(total),
+        "total_bytes": int(total_bytes or 0),
+        "offset": offset,
         "delete": delete_status(),
         "items": [
             {

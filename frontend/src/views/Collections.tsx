@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, del, ImageItem, ratingAbove, thumbUrl } from "../api";
-import { href, searchFor } from "../router";
+import { href } from "../router";
 import { useSafeMode } from "../safe";
 
 type Collection = { id: number; name: string; description: string | null; image_count: number };
@@ -53,7 +53,7 @@ export function Collections({ id, onOpen }: { id: string; onOpen: (id: number, i
             <h2>Saved searches</h2>
             {saved.data?.map((s) => (
               <div key={s.id} className="list-row">
-                <a href="#" onClick={(e) => { e.preventDefault(); searchFor(s.query); }}>
+                <a href={href("library", "", { q: s.query })}>
                   {s.name}
                 </a>
                 <code className="muted">{s.query}</code>

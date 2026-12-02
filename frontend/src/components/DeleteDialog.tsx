@@ -1,10 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, post } from "../api";
 import { type QueuedDelete, trackDelete, workerHint } from "../deleteJobs";
 import { useNotice } from "../notice";
 import { href } from "../router";
+import { useModalFocusTrap } from "./Modal";
 
 export type DeleteStatus = { enabled: boolean; allow_delete: boolean; library_writable: boolean; trash_dir: string; reason: string | null };
 
@@ -55,6 +56,8 @@ export function DeleteDialog({ ids, onDone, onCancel }: { ids: number[]; onDone:
   }, [onCancel]);
 
   const enabled = status.data?.enabled ?? false;
+  const dialogRef = useRef<HTMLElement>(null);
+  useModalFocusTrap(dialogRef);
   // portalled to <body>: the bulk bar's transform would otherwise trap this fixed overlay
   return createPortal(
     <div
@@ -63,7 +66,7 @@ export function DeleteDialog({ ids, onDone, onCancel }: { ids: number[]; onDone:
         if (event.target === event.currentTarget) onCancel();
       }}
     >
-      <section className="delete-dialog" role="dialog" aria-modal="true" aria-label="Delete artwork">
+      <section className="delete-dialog" ref={dialogRef} role="dialog" aria-modal="true" aria-label="Delete artwork">
         <h2>Delete {what}?</h2>
         <p className="muted">
           Every copy of {count === 1 ? "it" : "them"} is removed from {count === 1 ? "its folder" : "their folders"} on the NAS,

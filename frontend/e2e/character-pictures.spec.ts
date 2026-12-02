@@ -81,7 +81,7 @@ test("tick pictures and move them all to another character", async ({ page }) =>
   await pictures.nth(2).locator(".char-pic-open").click(); // with a selection, a click ticks too
   const bar = page.getByRole("toolbar", { name: "Picture actions" });
   await expect(bar).toContainText("2 selected");
-  await bar.getByRole("textbox", { name: "Move to character" }).fill("Bob");
+  await bar.getByRole("combobox", { name: "Move to character" }).fill("Bob");
   await bar.getByRole("button", { name: "Move 2", exact: true }).click();
 
   await expect(page.getByRole("status")).toContainText("Moved 2 pictures to bob.");
@@ -95,7 +95,7 @@ test("Move… on one picture selects just it and puts the cursor in the move box
   await alice(page, state);
   await page.goto("/#/character/7");
   await page.getByTestId("character-picture").nth(1).getByRole("button", { name: "Move…" }).click();
-  const box = page.getByRole("toolbar", { name: "Picture actions" }).getByRole("textbox", { name: "Move to character" });
+  const box = page.getByRole("toolbar", { name: "Picture actions" }).getByRole("combobox", { name: "Move to character" });
   await expect(box).toBeFocused();
   await page.keyboard.type("Carol");
   await page.keyboard.press("Enter");
@@ -131,7 +131,7 @@ test("the move box's suggestions open upwards, fully on screen, and picking one 
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto("/#/character/7");
   await page.getByRole("checkbox", { name: "Select picture 15" }).click();
-  const box = page.getByRole("toolbar", { name: "Picture actions" }).getByRole("textbox", { name: "Move to character" });
+  const box = page.getByRole("toolbar", { name: "Picture actions" }).getByRole("combobox", { name: "Move to character" });
   await box.fill("r");
   const list = page.getByRole("listbox");
   await expect(list.getByRole("option")).toHaveCount(2);

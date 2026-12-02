@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { KeyboardEvent, useEffect, useRef, useState } from "react";
+import { KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { api, pretty, Suggestion } from "../api";
 
 type Props = {
@@ -37,6 +37,7 @@ export function TagInput({
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const listId = useId();
   const { head, word, negate } = single ? { head: "", word: value, negate: "" } : lastWord(value);
   const term = word.replace(/^(tag|general|character|artist|series):/, (m) => (category ? "" : m));
   const q = category ? `${category}:${term}` : term;
@@ -77,6 +78,10 @@ export function TagInput({
       <input
         ref={inputRef}
         value={value}
+        role="combobox"
+        aria-expanded={open && items.length > 0}
+        aria-controls={open && items.length > 0 ? listId : undefined}
+        aria-autocomplete="list"
         aria-label={ariaLabel ?? placeholder}
         placeholder={placeholder}
         autoFocus={autoFocus}
@@ -98,7 +103,7 @@ export function TagInput({
         }}
       />
       {open && items.length > 0 && (
-        <div className="suggestions" role="listbox">
+        <div id={listId} className="suggestions" role="listbox">
           {items.map((item, index) => (
             <button
               type="button"

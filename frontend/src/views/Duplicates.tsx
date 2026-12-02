@@ -1,6 +1,7 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { api, formatBytes, post, Rating, ratingAbove, thumbUrl, url } from "../api";
+import { useModalFocusTrap } from "../components/Modal";
 import { type QueuedDelete, trackDelete, usePendingPaths, workerHint } from "../deleteJobs";
 import { useNotice } from "../notice";
 import { href } from "../router";
@@ -248,17 +249,12 @@ function DeleteAllDialog({ kind, merge, onClose }: { kind: string; merge: boolea
     },
     onError: (e) => notice(e.message),
   });
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  const dialogRef = useRef<HTMLElement>(null);
+  useModalFocusTrap(dialogRef, onClose);
   const s = summary.data;
   return (
     <div className="modal-backdrop delete-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <section className="delete-dialog" role="dialog" aria-modal="true" aria-label="Delete in all groups">
+      <section className="delete-dialog" ref={dialogRef} role="dialog" aria-modal="true" aria-label="Delete in all groups">
         <h2>Delete in all {s ? s.groups.toLocaleString() : "…"} groups?</h2>
         <p>
           In every {kind === "similar" ? "same-image" : "variant"} group the <b>recommended version is kept</b> (most pixels, then a lossless
@@ -479,7 +475,21 @@ function ExactGroup({ group, status, onOpen }: { group: Group; status: DeleteSta
 function Trash({ onOpen }: { onOpen: (id: number, ids: number[]) => void }) {
   const notice = useNotice();
   const refresh = useRefresh();
-  const trash = useQuery({ queryKey: ["trash"], queryFn: () => api<{ total: number; delete: DeleteStatus; items: TrashItem[] }>("/api/trash?limit=200") });
+  const PAGE = 100;
+  const trash = useInfiniteQuery({
+    queryKey: ["trash"],
+    queryFn: ({ pageParam }) =>
+      api<{ total: number; total_bytes?: number; offset?: number; delete: DeleteStatus; items: TrashItem[] }>(
+        `/api/trash?limit=${PAGE}&offset=${pageParam}`,
+      ),
+    initialPageParam: 0,
+    getNextPageParam: (last) => {
+      const next = (last.offset ?? 0) + last.items.length;
+      return next < last.total ? next : undefined;
+    },
+  });
+  const firstPage = trash.data?.pages[0];
+  const items = trash.data?.pages.flatMap((p) => p.items) ?? [];
   const restore = useMutation({
     mutationFn: (imageId: number) => post<{ restored: number }>(`/api/trash/${imageId}/restore`),
     onSuccess: (r) => {
@@ -496,24 +506,23 @@ function Trash({ onOpen }: { onOpen: (id: number, ids: number[]) => void }) {
     },
     onError: (e) => notice(e.message),
   });
-  const items = trash.data?.items ?? [];
-  const bytes = items.reduce((sum, i) => sum + (i.size_bytes || 0), 0);
+  const bytes = firstPage?.total_bytes ?? items.reduce((sum, i) => sum + (i.size_bytes || 0), 0);
   return (
     <>
-      {trash.data && <DisabledBanner status={trash.data.delete} />}
+      {firstPage && <DisabledBanner status={firstPage.delete} />}
       <div className="toolbar">
         <span className="muted">
-          Files live in <code>{trash.data?.delete.trash_dir ?? ".artwork-board-trash"}</code> at the top of the library share until you empty the trash.
+          Files live in <code>{firstPage?.delete.trash_dir ?? ".artwork-board-trash"}</code> at the top of the library share until you empty the trash.
         </span>
         <span className="spacer" />
         <span className="count-pill">
-          {trash.data?.total ?? "…"} files · {formatBytes(bytes)}
+          {firstPage?.total ?? "…"} files · {formatBytes(bytes)}
         </span>
         <button
           className="primary danger-fill"
-          disabled={!items.length || !trash.data?.delete.enabled || empty.isPending}
+          disabled={!items.length || !firstPage?.delete.enabled || empty.isPending}
           onClick={() => {
-            if (window.confirm(`Permanently delete ${trash.data?.total} file(s) from the NAS? This cannot be undone.`)) empty.mutate();
+            if (window.confirm(`Permanently delete ${firstPage?.total} file(s) from the NAS? This cannot be undone.`)) empty.mutate();
           }}
         >
           Empty trash
@@ -538,12 +547,19 @@ function Trash({ onOpen }: { onOpen: (id: number, ids: number[]) => void }) {
                 {item.image_still_in_library ? " · another copy is still in the library" : ""}
               </span>
             </div>
-            <button className="secondary" disabled={!trash.data?.delete.enabled || restore.isPending} onClick={() => restore.mutate(item.image_id)}>
+            <button className="secondary" disabled={!firstPage?.delete.enabled || restore.isPending} onClick={() => restore.mutate(item.image_id)}>
               Restore
             </button>
           </div>
         ))}
       </div>
+      {trash.hasNextPage && (
+        <div className="center">
+          <button className="secondary" disabled={trash.isFetchingNextPage} onClick={() => void trash.fetchNextPage()}>
+            {trash.isFetchingNextPage ? "Loading…" : "Show more"}
+          </button>
+        </div>
+      )}
     </>
   );
 }

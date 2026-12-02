@@ -1,7 +1,8 @@
 import { InfiniteData, QueryClient, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useDeferredValue, useEffect, useState } from "react";
+import { useDeferredValue, useEffect, useRef, useState } from "react";
 import { api, Character, ClusterDetail, ClusterItem, cropUrl, ImageItem, InboxItem, Job, post, pretty, ratingAbove, thumbUrl } from "../api";
 import { DeleteDialog } from "../components/DeleteDialog";
+import { useModalFocusTrap } from "../components/Modal";
 import { FindSourcesButton } from "../components/SauceNao";
 import { TagInput } from "../components/TagInput";
 import { useNotice } from "../notice";
@@ -292,18 +293,13 @@ function ClusterModal({ id, onClose, onOpenImage }: { id: number; onClose: () =>
     },
     onError: (e) => notice(e.message),
   });
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  const dialogRef = useRef<HTMLElement>(null);
+  useModalFocusTrap(dialogRef, onClose);
   const live = detail.data?.detections.filter((d) => d.status !== "rejected" && d.status !== "ignored") ?? [];
   const pick = useRangeSelect(live.map((d) => d.id), picked, setPicked);
   return (
     <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <section className="panel-modal" role="dialog" aria-modal="true" aria-label={`Cluster ${id}`}>
+      <section className="panel-modal" ref={dialogRef} role="dialog" aria-modal="true" aria-label={`Cluster ${id}`}>
         <button className="modal-close" onClick={onClose} aria-label="Close">
           ×
         </button>

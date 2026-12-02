@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, post, pretty } from "../api";
 import { useNotice } from "../notice";
+import { useModalFocusTrap } from "./Modal";
 
 export type SauceStatus = {
   enabled: boolean;
@@ -335,6 +336,8 @@ export function SelectionSearchDialog({ ids, onDone, onCancel }: { ids: number[]
   const p = plan.data;
   const s = status.data;
   const count = p?.send ?? 0;
+  const dialogRef = useRef<HTMLElement>(null);
+  useModalFocusTrap(dialogRef);
   const pictures = (n: number) => `${n} picture${n === 1 ? "" : "s"}`;
   const skipped = p
     ? [
@@ -353,7 +356,7 @@ export function SelectionSearchDialog({ ids, onDone, onCancel }: { ids: number[]
         if (event.target === event.currentTarget) onCancel();
       }}
     >
-      <section className="delete-dialog" role="dialog" aria-modal="true" aria-label="Find sources on SauceNAO">
+      <section className="delete-dialog" ref={dialogRef} role="dialog" aria-modal="true" aria-label="Find sources on SauceNAO">
         <h2>{p ? `Send ${pictures(count)} to SauceNAO?` : "Find sources on SauceNAO"}</h2>
         {plan.isError && <p className="warning-box">{plan.error.message}</p>}
         {p && (
@@ -428,6 +431,8 @@ function ConsentDialog({ status, onConsented, onCancel }: { status: SauceStatus;
     return () => window.removeEventListener("keydown", onKey, true);
   }, [onCancel]);
   const limit = status.quota?.long_limit;
+  const dialogRef = useRef<HTMLElement>(null);
+  useModalFocusTrap(dialogRef);
   return createPortal(
     <div
       className="modal-backdrop delete-backdrop"
@@ -435,7 +440,7 @@ function ConsentDialog({ status, onConsented, onCancel }: { status: SauceStatus;
         if (event.target === event.currentTarget) onCancel();
       }}
     >
-      <section className="delete-dialog" role="dialog" aria-modal="true" aria-label="Send pictures to SauceNAO">
+      <section className="delete-dialog" ref={dialogRef} role="dialog" aria-modal="true" aria-label="Send pictures to SauceNAO">
         <h2>Send pictures to SauceNAO?</h2>
         <p>
           To find where a picture was posted, the board uploads its {status.upload_size} px thumbnail to <b>saucenao.com</b>, an outside
