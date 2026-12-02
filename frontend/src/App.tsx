@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
-import { api, authEvents, Config, post } from "./api";
+import { api, authEvents, Config, post, setThumbSizes } from "./api";
 import { DetailModal } from "./components/DetailModal";
 import { Gallery, type OpenImage } from "./components/Gallery";
 import { LibraryBanner, Unreachable } from "./components/LibraryStatus";
@@ -8,7 +8,7 @@ import { TagInput } from "./components/TagInput";
 import { DeleteWatcher } from "./deleteJobs";
 import { NoticeContext } from "./notice";
 import { href, navigate, useRoute } from "./router";
-import { loadSafePrefs, SafeContext, SafeMode, saveSafePrefs } from "./safe";
+import { loadSafePrefs, SafeContext, SafeMode, saveSafePrefs, syncSafeCookie } from "./safe";
 import { CharacterPage, Characters } from "./views/Characters";
 import { Collections } from "./views/Collections";
 import { Duplicates } from "./views/Duplicates";
@@ -44,8 +44,12 @@ export default function App() {
     return () => authEvents.removeEventListener("unauthorized", onUnauthorized);
   }, []);
   useEffect(() => {
-    if (config.data && safePrefs === null) {
-      setSafePrefs(loadSafePrefs({ enabled: config.data.safe_mode_default, style: config.data.safe_mode_style }));
+    if (!config.data) return;
+    setThumbSizes(config.data.thumb_size, config.data.preview_size);
+    if (safePrefs === null) {
+      const loaded = loadSafePrefs({ enabled: config.data.safe_mode_default, style: config.data.safe_mode_style });
+      setSafePrefs(loaded);
+      syncSafeCookie(loaded.enabled);
     }
   }, [config.data, safePrefs]);
   useEffect(() => {

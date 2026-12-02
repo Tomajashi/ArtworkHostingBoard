@@ -1,6 +1,6 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { api, del, ImageItem, patch, post, put, ratingAbove, SeriesDetail, SeriesListPage, thumbUrl } from "../api";
+import { api, del, ImageItem, patch, post, previewUrl, put, ratingAbove, SeriesDetail, SeriesListPage, thumbUrl } from "../api";
 import { DeleteDialog } from "../components/DeleteDialog";
 import { FindSourcesButton } from "../components/SauceNao";
 import { useNotice } from "../notice";
@@ -351,7 +351,7 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
                   onClick={() => (hidden ? setRevealed(new Set([...revealed, image.id])) : onOpen(image.id, ids))}
                 >
                   <img
-                    src={thumbUrl(image.id, 1280)}
+                    src={previewUrl(image.id)}
                     alt={`Page ${index + 1}`}
                     loading="lazy"
                     className={hidden ? "blurred" : ""}

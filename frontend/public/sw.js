@@ -88,24 +88,35 @@ self.addEventListener("fetch", (event) => {
     if (path === "" || path === "index.html") appShell(event);
     return;
   }
-  if (path.startsWith("assets/")) event.respondWith(cacheFirst(event));
+  if (path.startsWith("assets/") || path.startsWith("icons/") || path === "manifest.webmanifest") {
+    event.respondWith(cacheFirst(event));
+  }
 });
 
 /** Network first, so a reachable server always serves the current build; the cached shell otherwise. */
 function appShell(event) {
-  const network = fetch(event.request);
-  // keep the cached shell current with every successful load
-  event.waitUntil(network.then((r) => (usableShell(r) ? storeShell(r.clone()) : undefined)).catch(() => {}));
+  const network = fetch(event.request).then((response) => {
+    if (usableShell(response)) {
+      const copy = response.clone();
+      event.waitUntil(storeShell(copy).catch(() => {}));
+    }
+    return response;
+  });
   event.respondWith(
     (async () => {
+      let timer;
       try {
         const response = await Promise.race([
           network,
-          new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), NAVIGATION_TIMEOUT_MS)),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("timeout")), NAVIGATION_TIMEOUT_MS);
+          }),
         ]);
+        clearTimeout(timer);
         // a reverse proxy answers 502/504 while the board itself is down
         if (response.status < 500) return response;
       } catch {
+        clearTimeout(timer);
         // offline, unknown host, refused, or too slow
       }
       const cache = await caches.open(SHELL_CACHE);

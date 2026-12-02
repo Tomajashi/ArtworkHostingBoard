@@ -23,6 +23,7 @@ function columnCount(width: number): number {
 /** Virtualised, cursor-paginated grid. Only visible rows are in the DOM, so 100k+ is fine. */
 export function Gallery({ query, onOpen }: { query: string; onOpen: OpenImage }) {
   const safe = useSafeMode();
+  const listRef = useRef<HTMLDivElement>(null);
   const sentinel = useRef<HTMLDivElement>(null);
   const [columns, setColumns] = useState(() => columnCount(window.innerWidth));
   const [selected, setSelected] = useState<Set<number>>(new Set());
@@ -68,7 +69,12 @@ export function Gallery({ query, onOpen }: { query: string; onOpen: OpenImage })
     for (let i = 0; i < images.length; i += columns) out.push(images.slice(i, i + columns));
     return out;
   }, [images, columns]);
-  const virtualizer = useWindowVirtualizer({ count: rows.length, estimateSize: () => 262, overscan: 6 });
+  const virtualizer = useWindowVirtualizer({
+    count: rows.length,
+    estimateSize: () => (columns <= 3 ? 208 : 264),
+    overscan: 6,
+    scrollMargin: listRef.current?.offsetTop ?? 0,
+  });
   const virtualRows = virtualizer.getVirtualItems();
   const first = search.data?.pages[0];
   const selecting = selectMode || selected.size > 0;
@@ -92,7 +98,7 @@ export function Gallery({ query, onOpen }: { query: string; onOpen: OpenImage })
   return (
     <div>
       <div className="results-line">
-        <b>{first ? (first.total >= 0 ? first.total.toLocaleString() : "…") : "—"}</b> works
+        <b>{first ? (first.total >= 0 ? `${first.total.toLocaleString()}${first.count_exact === false ? "+" : ""}` : "…") : "—"}</b> works
         {first?.parsed_warnings.map((warning) => (
           <span className="warning" key={warning}>
             {warning}
@@ -123,8 +129,8 @@ export function Gallery({ query, onOpen }: { query: string; onOpen: OpenImage })
           <p>{query ? "Try fewer terms, or check the warnings above." : "Open Processing and run a scan of your library."}</p>
         </div>
       )}
-      <div className="gallery-virtual" onMouseDown={noShiftTextSelect}>
-        <div style={{ height: virtualRows[0]?.start ?? 0 }} />
+      <div className="gallery-virtual" ref={listRef} onMouseDown={noShiftTextSelect}>
+        <div style={{ height: Math.max(0, (virtualRows[0]?.start ?? 0) - virtualizer.options.scrollMargin) }} />
         {virtualRows.map((virtualRow) => (
           <div
             className="gallery-row"
@@ -137,44 +143,56 @@ export function Gallery({ query, onOpen }: { query: string; onOpen: OpenImage })
               const blurred = safe.enabled && safe.style === "blur" && ratingAbove(image.rating, safe.ceiling);
               const isSelected = selected.has(image.id);
               return (
-                <button
+                <div
                   className={`art-card${isSelected ? " selected" : ""}`}
                   key={image.id}
-                  onClick={(event) => click(event, image)}
                   title={image.path ?? `Image ${image.id}`}
                   data-testid="art-card"
                 >
-                  <img loading="lazy" src={thumbUrl(image.id)} alt="" className={blurred ? "blurred" : ""} />
-                  <span className="image-meta">
-                    <span>{image.missing ? "⚠ missing" : `#${image.id}`}</span>
-                    <span>
-                      {image.dup_group ? "⧉ " : ""}
-                      {image.person_count ? `👤${image.person_count} ` : ""}
-                      {image.favorite ? "★" : ""}
+                  <button
+                    type="button"
+                    className="art-card-open"
+                    onClick={(event) => click(event, image)}
+                    title={image.path ?? `Image ${image.id}`}
+                  >
+                    <img loading="lazy" src={thumbUrl(image.id)} alt="" className={blurred ? "blurred" : ""} />
+                    <span className="image-meta">
+                      <span>{image.missing ? "⚠ missing" : `#${image.id}`}</span>
+                      <span>
+                        {image.dup_group ? "⧉ " : ""}
+                        {image.person_count ? `👤${image.person_count} ` : ""}
+                        {image.favorite ? "★" : ""}
+                      </span>
                     </span>
-                  </span>
-                  {image.series && (
-                    <span className="series-badge" title={`${image.series.title} · page ${image.series.position} of ${image.series.size}`}>
-                      📑 {image.series.position}/{image.series.size}
-                    </span>
-                  )}
-                  {image.media_kind === "video" && (
-                    <span className="video-badge" aria-label="video">
-                      ▶ {formatDuration(image.duration_ms)}
-                    </span>
-                  )}
-                  <span
+                    {image.series && (
+                      <span className="series-badge" title={`${image.series.title} · page ${image.series.position} of ${image.series.size}`}>
+                        📑 {image.series.position}/{image.series.size}
+                      </span>
+                    )}
+                    {image.media_kind === "video" && (
+                      <span className="video-badge" aria-label="video">
+                        ▶ {formatDuration(image.duration_ms)}
+                      </span>
+                    )}
+                    {blurred && <span className="blur-cover">{image.rating}</span>}
+                  </button>
+                  <button
+                    type="button"
                     className={`check${isSelected ? " on" : ""}${selecting ? "" : " hover-only"}`}
                     role="checkbox"
                     aria-checked={isSelected}
                     aria-label={`Select picture ${image.id}`}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      pick(image.id, event.shiftKey);
+                    }}
                   >
                     {isSelected ? "✓" : ""}
-                  </span>
+                  </button>
                   {sauceReady && !selecting && image.media_kind !== "video" && (
-                    <span
+                    <button
+                      type="button"
                       className="card-action"
-                      role="button"
                       aria-label={`Find the source of picture ${image.id}`}
                       title="Find source on SauceNAO"
                       onClick={(event) => {
@@ -183,15 +201,14 @@ export function Gallery({ query, onOpen }: { query: string; onOpen: OpenImage })
                       }}
                     >
                       🔎
-                    </span>
+                    </button>
                   )}
-                  {blurred && <span className="blur-cover">{image.rating}</span>}
-                </button>
+                </div>
               );
             })}
           </div>
         ))}
-        <div style={{ height: Math.max(0, virtualizer.getTotalSize() - (virtualRows.at(-1)?.end ?? 0)) }} />
+        <div style={{ height: Math.max(0, virtualizer.getTotalSize() - ((virtualRows.at(-1)?.end ?? 0) - virtualizer.options.scrollMargin)) }} />
       </div>
       <div ref={sentinel} className="sentinel">
         {search.isFetchingNextPage ? "Loading more…" : search.hasNextPage ? "" : images.length ? "You’re all caught up." : ""}

@@ -222,12 +222,17 @@ function Tunables() {
       const rejected = Object.entries(r.rejected);
       notice(rejected.length ? `Rejected: ${rejected.map(([k, v]) => `${k} (${v})`).join(", ")}` : `Saved ${Object.keys(r.applied).length} setting(s).${r.jobs?.rethreshold ? " Re-applying tag thresholds in the background." : ""}`);
       void qc.invalidateQueries({ queryKey: ["settings"] });
+      void qc.invalidateQueries({ queryKey: ["config"] });
     },
     onError: (e) => notice(e.message),
   });
   const reset = useMutation({
     mutationFn: (key: string) => del(`/api/settings/${key}`),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ["settings"] }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["settings"] });
+      void qc.invalidateQueries({ queryKey: ["config"] });
+    },
+    onError: (e) => notice(e.message),
   });
   if (!page.data) return null;
   const fields = new Map(page.data.schema.map((f) => [f.key, f]));

@@ -1,9 +1,10 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { memo, useCallback, useMemo, useRef, useState } from "react";
-import { api, formatBytes, post, thumbUrl } from "../api";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, formatBytes, post, Rating, ratingAbove, thumbUrl, url } from "../api";
 import { type QueuedDelete, trackDelete, usePendingPaths, workerHint } from "../deleteJobs";
 import { useNotice } from "../notice";
 import { href } from "../router";
+import { useSafeMode } from "../safe";
 
 type Member = {
   id: number;
@@ -247,6 +248,13 @@ function DeleteAllDialog({ kind, merge, onClose }: { kind: string; merge: boolea
     },
     onError: (e) => notice(e.message),
   });
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
   const s = summary.data;
   return (
     <div className="modal-backdrop delete-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
@@ -279,16 +287,20 @@ function DeleteAllDialog({ kind, merge, onClose }: { kind: string; merge: boolea
 }
 
 function MemberCard({ m, best, children, onOpen, diffAgainst }: { m: Member; best?: Member; children?: React.ReactNode; onOpen: () => void; diffAgainst?: number }) {
+  const safe = useSafeMode();
   const [showDiff, setShowDiff] = useState(false);
+  const blurred = safe.enabled && ratingAbove(m.rating as Rating, safe.ceiling);
   const diff = (a: number, b: number, unit = "") => (b && a !== b ? ` (${a > b ? "+" : ""}${Math.round(((a - b) / b) * 100)}%${unit})` : "");
   return (
     <div className={`dup-card${m.recommended ? " best" : ""}`}>
       <button className="dup-thumb" onClick={onOpen} title="Open">
         <img
           loading="lazy"
-          src={showDiff && diffAgainst !== undefined ? `/api/duplicates/diff?a=${diffAgainst}&b=${m.id}` : thumbUrl(m.id)}
+          src={showDiff && diffAgainst !== undefined ? url(`/api/duplicates/diff?a=${diffAgainst}&b=${m.id}`) : thumbUrl(m.id)}
           alt=""
+          className={blurred ? "blurred" : ""}
         />
+        {blurred && <span className="blur-cover">{m.rating}</span>}
         {m.recommended && <span className="badge">recommended</span>}
         {showDiff && <span className="badge diff">differences in red</span>}
       </button>

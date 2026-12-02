@@ -24,6 +24,7 @@ export type ImageItem = {
 export type SearchPage = {
   items: ImageItem[];
   total: number;
+  count_exact?: boolean;
   next_cursor: string | null;
   parsed_warnings: string[];
   seed: number | null;
@@ -227,13 +228,22 @@ export async function api<T>(path: string, init?: RequestInit & { json?: unknown
   const response = await fetch(url(path), {
     credentials: "same-origin",
     ...rest,
-    headers: { ...(json !== undefined ? { "Content-Type": "application/json" } : {}), ...rest.headers },
+    headers: {
+      "X-Requested-With": "ArtworkBoard",
+      ...(json !== undefined ? { "Content-Type": "application/json" } : {}),
+      ...rest.headers,
+    },
     body: json !== undefined ? JSON.stringify(json) : rest.body,
   });
   if (response.status === 401) authEvents.dispatchEvent(new Event("unauthorized"));
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    const detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail ?? "");
+    const detail =
+      typeof body.detail === "string"
+        ? body.detail
+        : body.detail !== undefined && body.detail !== null
+          ? JSON.stringify(body.detail)
+          : "";
     throw new ApiError(response.status, detail || `${response.status} ${response.statusText}`);
   }
   if (response.status === 204) return undefined as T;
@@ -245,7 +255,16 @@ export const del = <T>(path: string) => api<T>(path, { method: "DELETE" });
 export const put = <T>(path: string, json: unknown) => api<T>(path, { method: "PUT", json });
 export const patch = <T>(path: string, json: unknown) => api<T>(path, { method: "PATCH", json });
 
-export const thumbUrl = (id: number, size = 256) => url(`/thumbs/${id}/${size}`);
+let _thumbSize = 256;
+let _previewSize = 1280;
+
+export function setThumbSizes(thumbSize?: number, previewSize?: number) {
+  if (thumbSize && thumbSize > 0) _thumbSize = thumbSize;
+  if (previewSize && previewSize > 0) _previewSize = previewSize;
+}
+
+export const thumbUrl = (id: number, size = _thumbSize) => url(`/thumbs/${id}/${size}`);
+export const previewUrl = (id: number) => url(`/thumbs/${id}/${_previewSize}`);
 export const cropUrl = (imageId: number, detectionId: number, size = 224) =>
   url(`/thumbs/${imageId}/crop/${detectionId}?size=${size}`);
 export const fileUrl = (id: number, download = false) => url(`/api/images/${id}/file${download ? "?download=true" : ""}`);
