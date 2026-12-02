@@ -183,8 +183,11 @@ def _attach_path(
             )
         )
     image = session.get(Image, image_id)
-    if image is not None and (image.file_mtime or 0) < mtime:
-        image.file_mtime = mtime
+    if image is not None:
+        if (image.file_mtime or 0) < mtime:
+            image.file_mtime = mtime
+        if image.primary_path is None or path < image.primary_path:
+            image.primary_path = path
 
 
 def _queue_work(session: Session, image_id: int, *, detect: bool = True) -> None:
@@ -577,14 +580,46 @@ def enqueue_missing_work(
         if limit:
             stmt = stmt.limit(limit)
         payload_extra = {"force": True} if outdated and stage != "tag" else {}
-        for image_id in session.execute(stmt).scalars():
-            if queue.enqueue(
-                session,
-                job_type,
-                {"image_id": int(image_id), **payload_extra},
-                dedupe_key=f"{stage}:{image_id}",
-                priority=60,
-            ):
-                count += 1
+        image_ids = [int(i) for i in session.execute(stmt).scalars()]
+        if not image_ids:
+            continue
+        from ..enums import JobStatus
+        from ..models import Job
+
+        prefix = f"{stage}:"
+        open_keys = set(
+            session.execute(
+                select(Job.dedupe_key).where(
+                    Job.dedupe_key.like(f"{prefix}%"),
+                    Job.status.in_([JobStatus.pending, JobStatus.running]),
+                )
+            ).scalars()
+        )
+        now = dt.datetime.now(dt.UTC)
+        to_add: list[Job] = []
+        for image_id in image_ids:
+            key = f"{stage}:{image_id}"
+            if key in open_keys:
+                continue
+            open_keys.add(key)
+            to_add.append(
+                Job(
+                    type=job_type,
+                    payload={"image_id": image_id, **payload_extra},
+                    priority=60,
+                    dedupe_key=key,
+                    run_after=now,
+                    max_attempts=4,
+                )
+            )
+            if len(to_add) >= 1000:
+                session.add_all(to_add)
+                session.flush()
+                count += len(to_add)
+                to_add.clear()
+        if to_add:
+            session.add_all(to_add)
+            session.flush()
+            count += len(to_add)
         session.commit()
     return count

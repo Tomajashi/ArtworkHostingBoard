@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import requests
+import httpx
 
 from app.settings import settings
 
@@ -249,13 +249,19 @@ def _download(spec: ModelSpec, filename: str, dest: Path) -> Path:
     fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{filename}.", suffix=".part")
     tmp = Path(tmp_name)
     try:
-        with requests.get(url, stream=True, timeout=(15, 180), headers=headers) as resp:
+        with httpx.stream(
+            "GET",
+            url,
+            timeout=httpx.Timeout(180.0, connect=15.0),
+            headers=headers,
+            follow_redirects=True,
+        ) as resp:
             resp.raise_for_status()
             total = int(resp.headers.get("content-length") or 0)
             done = 0
             next_report = 50_000_000
             with open(fd, "wb") as fh:
-                for chunk in resp.iter_content(chunk_size=1 << 20):
+                for chunk in resp.iter_bytes(chunk_size=1 << 20):
                     if not chunk:
                         continue
                     fh.write(chunk)

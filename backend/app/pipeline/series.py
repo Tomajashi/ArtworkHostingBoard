@@ -638,11 +638,15 @@ def pages_of(session: Session, image_ids: Sequence[int]) -> dict[int, dict[str, 
 
 def _sized(min_pages: int = 2):
     """series id -> number of visible pages, for series with at least ``min_pages``."""
-    ranked = _ranked_members().subquery()
     return (
-        select(ranked.c.series_id, func.max(ranked.c.size).label("size"))
-        .group_by(ranked.c.series_id)
-        .having(func.max(ranked.c.size) >= min_pages)
+        select(
+            SeriesImage.series_id.label("series_id"),
+            func.count().label("size"),
+        )
+        .join(Image, Image.id == SeriesImage.image_id)
+        .where(SeriesImage.status == MEMBER, Image.trashed_at.is_(None))
+        .group_by(SeriesImage.series_id)
+        .having(func.count() >= min_pages)
         .subquery()
     )
 
@@ -675,7 +679,6 @@ def list_series(
     session: Session, *, q: str = "", sort: str = "pages", limit: int = 60, offset: int = 0
 ) -> tuple[int, list[tuple[Series, int, Image | None]]]:
     """Series with at least two visible pages: (total, [(series, size, cover picture)])."""
-    ranked = _ranked_members().subquery()  # also used for the covers below
     sizes = _sized()
     stmt = select(Series, sizes.c.size).join(sizes, sizes.c.series_id == Series.id)
     if q.strip():
@@ -693,10 +696,9 @@ def list_series(
     ids = [row[0].id for row in rows]
     covers: dict[int, Image] = {}
     if ids:
+        ranked = _ranked_members().where(SeriesImage.series_id.in_(ids)).subquery()
         first = (
-            select(ranked.c.series_id, ranked.c.image_id)
-            .where(ranked.c.series_id.in_(ids), ranked.c.position == 1)
-            .subquery()
+            select(ranked.c.series_id, ranked.c.image_id).where(ranked.c.position == 1).subquery()
         )
         for series_id, image in session.execute(
             select(first.c.series_id, Image)

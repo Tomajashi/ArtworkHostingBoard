@@ -62,6 +62,7 @@ class Image(Base):
         Index("ix_images_mtime_id", "file_mtime", "id"),
         Index("ix_images_size_id", "size_bytes", "id"),
         Index("ix_images_width_id", "width", "id"),
+        Index("ix_images_primary_path_id", "primary_path", "id"),
     )
 
     id: Mapped[int] = mapped_column(BigIntPK, primary_key=True)
@@ -80,6 +81,8 @@ class Image(Base):
     )
     # newest mtime across the image's paths, denormalised so sort:newest is an index scan
     file_mtime: Mapped[float] = mapped_column(Float, default=0.0)
+    # lexicographically first live path, denormalised so sort:name / sort:path is an index scan
+    primary_path: Mapped[str | None] = mapped_column(String(1024))
 
     # WD14 rating scores, kept denormalised for fast rating filtering
     rating_general: Mapped[float] = mapped_column(Float, default=0.0)

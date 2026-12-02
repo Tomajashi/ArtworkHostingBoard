@@ -697,9 +697,10 @@ def build_filters(session: Session, parsed: ParsedQuery, *, rating_max: str | No
 
 # --------------------------------------------------------------------------- sorting / cursors
 
-# Sorting by path needs the image's current path, which lives in image_paths. A correlated
-# scalar subquery keeps that an orderable expression rather than a row-multiplying join.
+# Sorting by path uses the denormalised ``images.primary_path`` index, falling back to
+# the scalar subquery only when a row has not been backfilled yet.
 _first_path = func.coalesce(
+    Image.primary_path,
     select(func.min(ImagePath.path))
     .where(ImagePath.image_id == Image.id)
     .correlate(Image)

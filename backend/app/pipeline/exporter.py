@@ -26,7 +26,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from ..enums import TagCategory, TagStatus
 from ..models import Image, ImageTag, Tag
@@ -162,41 +162,73 @@ def build_link_tree(
     if not categories:
         raise ValueError(f"export 'by' must be some of {', '.join(FOLDERS)}")
 
-    stmt = select(Image.id).order_by(Image.id)
+    stmt = select(Image).options(selectinload(Image.paths)).order_by(Image.id)
     if limit:
         stmt = stmt.limit(limit)
     total = session.execute(select(func.count()).select_from(Image)).scalar_one()
 
-    for index, image_id in enumerate(session.execute(stmt).scalars().all(), start=1):
-        image = session.get(Image, image_id)
-        if image is None:
+    batch: list[Image] = []
+    processed = 0
+    for image in session.scalars(stmt):
+        batch.append(image)
+        if len(batch) < 500:
             continue
-        raw = image.best_path
-        src = Path(raw) if raw else None
-        if src is None or not src.is_file():
-            result.skipped += 1
-            continue
-
-        name = safe_segment(src.stem)
-        ext = src.suffix[:12] or ".img"
-        placed = False
-        for tag in tags_for(session, int(image_id), categories):
-            folder = root / FOLDERS[tag.category.value] / safe_segment(tag.name)
-            link(src, unique_name(folder, name, int(image_id), ext), result)
-            placed = True
-        if not placed and include_unsorted:
-            link(src, unique_name(root / "unsorted", name, int(image_id), ext), result)
-
-        if index % commit_every == 0:
+        _export_batch(session, batch, categories, root, include_unsorted, result)
+        processed += len(batch)
+        batch.clear()
+        session.commit()
+        if job is not None:
+            queue.set_progress(session, job, processed, total)
             session.commit()
-            if job is not None:
-                queue.set_progress(session, job, index, total)
-                session.commit()
+    if batch:
+        _export_batch(session, batch, categories, root, include_unsorted, result)
+        processed += len(batch)
+        if job is not None:
+            queue.set_progress(session, job, processed, total)
 
     session.commit()
     if result.errors:
         log.warning("export hit %d problems: %s", len(result.errors), result.errors[:5])
     return result.as_dict()
+
+
+def _export_batch(
+    session: Session,
+    images: list[Image],
+    categories: tuple[TagCategory, ...],
+    root: Path,
+    include_unsorted: bool,
+    result: ExportResult,
+) -> None:
+    image_ids = [img.id for img in images]
+    tags_by_image: dict[int, list[Tag]] = {iid: [] for iid in image_ids}
+    for iid, tag in session.execute(
+        select(ImageTag.image_id, Tag)
+        .join(Tag, Tag.id == ImageTag.tag_id)
+        .where(
+            ImageTag.image_id.in_(image_ids),
+            ImageTag.status == TagStatus.confirmed,
+            Tag.category.in_(categories),
+        )
+        .order_by(Tag.name)
+    ).all():
+        tags_by_image[int(iid)].append(tag)
+
+    for image in images:
+        raw = image.best_path
+        src = Path(raw) if raw else None
+        if src is None or not src.is_file():
+            result.skipped += 1
+            continue
+        name = safe_segment(src.stem)
+        ext = src.suffix[:12] or ".img"
+        placed = False
+        for tag in tags_by_image.get(image.id, ()):
+            folder = root / FOLDERS[tag.category.value] / safe_segment(tag.name)
+            link(src, unique_name(folder, name, image.id, ext), result)
+            placed = True
+        if not placed and include_unsorted:
+            link(src, unique_name(root / "unsorted", name, image.id, ext), result)
 
 
 def export_library(
