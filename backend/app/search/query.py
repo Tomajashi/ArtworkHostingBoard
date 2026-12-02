@@ -838,8 +838,20 @@ def search_statement(
     return apply_sort(stmt, parsed)
 
 
-def count_matches(session: Session, parsed: ParsedQuery, *, rating_max: str | None = None) -> int:
+def count_matches(
+    session: Session,
+    parsed: ParsedQuery,
+    *,
+    rating_max: str | None = None,
+    cap: int | None = None,
+) -> int:
     filters = build_filters(session, parsed, rating_max=rating_max)
+    if cap is not None:
+        inner = select(Image.id)
+        if filters:
+            inner = inner.where(and_(*filters))
+        inner = inner.limit(cap + 1).subquery()
+        return int(session.execute(select(func.count()).select_from(inner)).scalar_one())
     stmt = select(func.count()).select_from(Image)
     if filters:
         stmt = stmt.where(and_(*filters))

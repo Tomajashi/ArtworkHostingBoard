@@ -6,6 +6,8 @@
 //! same result and is used when this module is not installed (see `app/native.py`).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use numpy::ndarray::Array3;
 use numpy::{
@@ -24,15 +26,31 @@ use dedup::Thumb;
 type Ints<'py> = Bound<'py, PyArray1<i64>>;
 type Floats<'py> = Bound<'py, PyArray1<f64>>;
 
+static POOLS: OnceLock<Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
+
 /// Run `work` on `threads` rayon threads (0 = the shared pool, one thread per core).
 fn in_pool<R: Send>(threads: usize, work: impl FnOnce() -> R + Send) -> PyResult<R> {
     if threads == 0 {
         return Ok(work());
     }
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .map_err(|exc| PyRuntimeError::new_err(exc.to_string()))?;
+    let pools = POOLS.get_or_init(|| Mutex::new(HashMap::new()));
+    let pool = {
+        let mut guard = pools
+            .lock()
+            .map_err(|exc| PyRuntimeError::new_err(exc.to_string()))?;
+        if let Some(existing) = guard.get(&threads) {
+            Arc::clone(existing)
+        } else {
+            let built = Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .map_err(|exc| PyRuntimeError::new_err(exc.to_string()))?,
+            );
+            guard.insert(threads, Arc::clone(&built));
+            built
+        }
+    };
     Ok(pool.install(work))
 }
 

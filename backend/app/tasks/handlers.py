@@ -783,7 +783,7 @@ def handle_cluster(session: Session, job: Job) -> None:
         queue.set_progress(session, job, before - pending_count(session), max(before, 1))
         session.commit()
         batch = payload.get("limit") or settings.cluster_batch
-        if stats.detections < batch or not stats.clusters:
+        if stats.detections < batch:
             break
     merged = merge_by_weak_label(session)
     queue.complete(session, job)
