@@ -24,6 +24,7 @@ from ..models import ArtistRule, Cluster, Detection, Image, Job, SettingKV, Stat
 from ..overrides import BOOL_KEYS, CHOICE_KEYS, DEFAULTS, NUMERIC_KEYS
 from ..pipeline import queue
 from ..pipeline.artist_rules import validate_regex
+from ..pipeline.gc import last_gc_summary
 from ..search.query import RATING_LEVELS, SORTS
 from ..settings import settings
 from ..tasks.handlers import compute_stats, reset_models
@@ -616,6 +617,29 @@ def cluster_now(session: Db, limit: int | None = Query(None, ge=1)) -> dict[str,
     return _enqueue(session, JobType.cluster, {"limit": limit}, priority=70, dedupe_key="cluster")
 
 
+def _pull_or_enqueue_gc(session: Session, reason: str, *, priority: int) -> tuple[bool, Job | None]:
+    """Pull a scheduled future GC job forward, or enqueue a new one."""
+    pending = session.execute(
+        select(Job).where(Job.dedupe_key == "gc", Job.status == JobStatus.pending)
+    ).scalar_one_or_none()
+    if pending is not None:
+        pending.run_after = dt.datetime.now(dt.UTC)
+        pending.payload = {**(pending.payload or {}), "reason": reason}
+        pending.priority = min(pending.priority, priority)
+        return True, pending
+    job = queue.enqueue(session, JobType.gc, {"reason": reason}, dedupe_key="gc", priority=priority)
+    return job is not None, job
+
+
+@router.post("/api/gc")
+def gc_now(session: Db) -> dict[str, Any]:
+    queued, job = _pull_or_enqueue_gc(session, "manual", priority=35)
+    session.commit()
+    if not queued or job is None:
+        return {"queued": False, "reason": "an identical job is already waiting"}
+    return {"queued": True, "job": JobOut.model_validate(job)}
+
+
 # ---------------------------------------------------------------------------- settings
 
 
@@ -707,6 +731,12 @@ def patch_settings(session: Db, body: SettingsPatch) -> dict[str, Any]:
             priority=40,
         )
         jobs["assign"] = job.id if job else None
+    if any(
+        key in applied
+        for key in ("thumb_size", "preview_size", "preview_cache_max_mb", "gc_prune_missing_days")
+    ):
+        _queued, gc_job = _pull_or_enqueue_gc(session, "settings changed", priority=60)
+        jobs["gc"] = gc_job.id if gc_job else None
     session.commit()
     return {"applied": applied, "rejected": rejected, "jobs": jobs}
 
@@ -892,6 +922,7 @@ def system_info(session: Db, user: Annotated[Any, Depends(current_user)]) -> dic
             "throttle_ms": settings.worker_throttle_ms,
             "scan_interval_minutes": settings.scan_interval_minutes,
         },
+        "gc": last_gc_summary(session),
         "counts": {
             "images": int(session.execute(select(func.count(Image.id))).scalar() or 0),
             "tags": int(session.execute(select(func.count(Tag.id))).scalar() or 0),

@@ -293,6 +293,8 @@ def handle_scan(session: Session, job: Job) -> None:
         )
         queue.enqueue(session, JobType.dedup, {}, dedupe_key="dedup", priority=80)
         queue.enqueue(session, JobType.series, {}, dedupe_key="series", priority=82)
+    if stats.missing:
+        queue.enqueue(session, JobType.gc, {"reason": "post-scan"}, dedupe_key="gc", priority=90)
     queue.set_progress(session, job, stats.walked, stats.walked)
     queue.complete(session, job)
     session.commit()
@@ -972,6 +974,26 @@ def handle_stats(session: Session, job: Job) -> None:
         log.info("pruned %d finished jobs", pruned)
 
 
+def handle_gc(session: Session, job: Job) -> None:
+    from ..pipeline import gc
+
+    payload: dict[str, Any] = job.payload or {}
+    stats = gc.collect_garbage(session, dry_run=bool(payload.get("dry_run")))
+    queue.complete(session, job)
+    session.commit()
+    log.info(
+        "gc: freed=%d bytes (thumbs=%d previews=%d crops=%d temp=%d dirs=%d clusters=%d jobs=%d)",
+        stats.bytes_freed,
+        stats.thumbs_removed,
+        stats.previews_evicted,
+        stats.crops_removed,
+        stats.temp_removed,
+        stats.empty_dirs_removed,
+        stats.empty_clusters_removed,
+        stats.jobs_pruned,
+    )
+
+
 # --------------------------------------------------------------------- registry
 
 
@@ -1072,6 +1094,7 @@ HANDLERS: dict[str, Callable[[Session, Job], None]] = {
     JobType.series.value: handle_series,
     JobType.saucenao.value: handle_saucenao,
     JobType.delete.value: handle_delete,
+    JobType.gc.value: handle_gc,
 }
 
 

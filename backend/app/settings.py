@@ -194,6 +194,11 @@ class Settings(BaseSettings):
     thumb_size: int = 256
     preview_size: int = 1280
 
+    # --- cache garbage collection ---
+    gc_interval_minutes: int = 1440
+    preview_cache_max_mb: int = 1024
+    gc_prune_missing_days: int = 7
+
     # --- ratings / ui defaults ---
     # Safe mode hides anything above this WD14 rating level.
     safe_rating_ceiling: str = "sensitive"  # general | sensitive | questionable | explicit

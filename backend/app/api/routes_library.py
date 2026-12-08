@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import logging
+import os
+import time
+from contextlib import suppress
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
@@ -534,6 +537,13 @@ def gone_or_offline(exc: Exception) -> HTTPException:
     return HTTPException(status_code=410, detail=str(exc))
 
 
+def _touch_preview(path) -> None:
+    """Keep recently viewed previews hot for LRU cache eviction without every-hit writes."""
+    with suppress(OSError):
+        if (time.time() - path.stat().st_mtime) >= 3600:
+            os.utime(path, None)
+
+
 def thumb_response(session: Session, image_id: int, size: int) -> FileResponse:
     path = thumbs.thumb_path(image_id, size)
     if not path.is_file():
@@ -544,6 +554,8 @@ def thumb_response(session: Session, image_id: int, size: int) -> FileResponse:
             raise gone_or_offline(exc) from exc
         except OSError as exc:
             raise HTTPException(status_code=500, detail=f"thumbnail failed: {exc}") from exc
+    elif size == settings.preview_size and size != settings.thumb_size:
+        _touch_preview(path)
     if not path.is_file():
         raise HTTPException(status_code=404, detail="thumbnail unavailable")
     return FileResponse(path, media_type="image/jpeg", headers=CACHE_IMMUTABLE)

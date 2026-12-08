@@ -31,7 +31,9 @@ from .handlers import StageError, handler_for, reset_models
 log = logging.getLogger(__name__)
 
 # Job types that never read the pictures: the only ones that run while the NAS is offline.
-OFFLINE_SAFE = frozenset({JobType.stats, JobType.cluster, JobType.assign, JobType.calibrate})
+OFFLINE_SAFE = frozenset(
+    {JobType.stats, JobType.cluster, JobType.assign, JobType.calibrate, JobType.gc}
+)
 
 IDLE_FLOOR = 1.0
 IDLE_CEILING = 20.0
@@ -152,6 +154,7 @@ def schedule_periodic(session) -> None:
     # worker threads one scans while the others keep the GPU busy.
     _schedule(session, JobType.scan, settings.scan_interval_minutes, priority=25, key="scan")
     _schedule(session, JobType.stats, STATS_INTERVAL_MINUTES, priority=95, key="stats")
+    _schedule(session, JobType.gc, settings.gc_interval_minutes, priority=90, key="gc")
     if pending_count(session) >= settings.cluster_min_size:
         _schedule(
             session,

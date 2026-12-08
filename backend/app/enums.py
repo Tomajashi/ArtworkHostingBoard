@@ -64,6 +64,7 @@ class JobType(str, enum.Enum):
     series = "series"  # find picture series (comic pages, multi-page posts)
     saucenao = "saucenao"  # reverse image search of one picture, queued from a selection
     delete = "delete"  # a delete asked for in the UI: the file moves (pipeline/trash_jobs.py)
+    gc = "gc"  # cache & temp garbage collection (pipeline/gc.py)
 
 
 class SeriesKind(str, enum.Enum):

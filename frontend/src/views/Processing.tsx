@@ -52,6 +52,7 @@ const ACTIONS: Array<[string, string, string]> = [
   ["/api/rules/apply", "Import artists", "Folder rules + sidecars + metadata"],
   ["/api/dedup", "Group duplicates", "Near-duplicate versions"],
   ["/api/series/detect?all=true", "Find series", "Comic pages, multi-page posts"],
+  ["/api/gc", "Clean cache", "Remove orphaned thumbnails, crops and old previews"],
   ["/api/export", "Export folders", "Character folders in /export"],
 ];
 
