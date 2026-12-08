@@ -21,6 +21,7 @@ from typing import Any, Protocol
 import numpy as np
 from PIL import Image
 
+from app import native
 from app.ml.store import input_name, model_file, onnx_session, optional_json, run_session
 from app.settings import settings
 
@@ -103,9 +104,12 @@ class CcipEmbedder:
 
     def _preprocess(self, image: Image.Image) -> np.ndarray:
         """Same as ``imgutils.metrics.ccip._preprocess_image``: CHW, CLIP mean/std."""
-        img = image.convert("RGB").resize(
-            (self.input_size, self.input_size), Image.Resampling.BILINEAR
-        )
+        rgb = image.convert("RGB")
+        if native.enabled():
+            return native.ccip_preprocess(
+                np.asarray(rgb, dtype=np.uint8), self.input_size, CCIP_MEAN, CCIP_STD
+            )
+        img = rgb.resize((self.input_size, self.input_size), Image.Resampling.BILINEAR)
         data = np.asarray(img, dtype=np.float32).transpose(2, 0, 1) / 255.0  # HWC -> CHW
         mean = np.asarray(CCIP_MEAN, dtype=np.float32)[:, None, None]
         std = np.asarray(CCIP_STD, dtype=np.float32)[:, None, None]

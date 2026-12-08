@@ -343,3 +343,76 @@ def test_gc_sweep_matches_python(session, tmp_path, monkeypatch, python_only):
     assert rust_dry == py_dry
     assert rust_real == py_real
     assert rust_tree == py_tree
+
+
+def test_optics_f32_and_symmetrize_match_reference():
+    from sklearn.cluster import OPTICS
+
+    rng = np.random.default_rng(13)
+    raw = rng.uniform(-0.1, 0.9, size=(80, 80)).astype(np.float32)
+    sym_ref = np.clip((raw + raw.T) / 2.0, 0.0, None)
+    np.fill_diagonal(sym_ref, 0.0)
+    sym_got = native.symmetrize_distance(raw.copy())
+    assert sym_got.dtype == np.float32
+    assert np.array_equal(sym_got, sym_ref)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for seed in range(12):
+            dist_f32 = _distances(seed, 90).astype(np.float32)
+            for min_samples, eps, min_size in [(2, 0.1836, 3), (5, 0.5, 2)]:
+                expected = OPTICS(
+                    max_eps=eps,
+                    min_samples=min_samples,
+                    min_cluster_size=min_size,
+                    metric="precomputed",
+                ).fit_predict(dist_f32.astype(np.float64))
+                got = native.optics(dist_f32, min_samples, eps, min_size)
+                assert np.array_equal(got, expected), (seed, min_samples, eps, min_size)
+
+
+def test_dbscan_matches_scikit_learn():
+    from sklearn.cluster import DBSCAN
+
+    for seed in range(24):
+        n = int(np.random.default_rng(seed).integers(3, 180))
+        dist_f32 = _distances(seed, n)
+        for dtype in (np.float32, np.float64):
+            mat = dist_f32.astype(dtype)
+            for eps, min_samples in [(0.15, 2), (0.35, 3), (1e-6, 2), (0.5, 1)]:
+                expected = DBSCAN(
+                    eps=eps, min_samples=min_samples, metric="precomputed"
+                ).fit_predict(mat.astype(np.float64))
+                got = native.dbscan(mat, eps, min_samples)
+                assert np.array_equal(got, expected), (seed, dtype, eps, min_samples)
+
+
+def test_ml_preprocessors_match_pillow(python_only):
+    from app.ml.detect import OnnxYoloDetector
+    from app.ml.embed import CcipEmbedder
+
+    rng = np.random.default_rng(21)
+    for size_hw in [(180, 320), (400, 120), (384, 384)]:
+        arr = rng.integers(0, 256, (*size_hw, 3), dtype=np.uint8)
+        pil = PILImage.fromarray(arr)
+
+        det = OnnxYoloDetector("yolo")
+        det._imgsz = 640
+        fast_lb = det._letterbox(pil)
+
+        emb = CcipEmbedder("ccip")
+        emb.input_size = 384
+        fast_ccip = emb._preprocess(pil)
+
+        python_only()
+        slow_lb = det._letterbox(pil)
+        slow_ccip = emb._preprocess(pil)
+        # restore native_accel for next iteration
+        settings.native_accel = True
+
+        assert fast_lb[1] == pytest.approx(slow_lb[1])
+        assert fast_lb[2:] == slow_lb[2:]
+        assert fast_lb[0].shape == slow_lb[0].shape and fast_lb[0].dtype == np.float32
+        assert np.allclose(fast_lb[0], slow_lb[0], atol=1e-6)
+        assert fast_ccip.shape == slow_ccip.shape and fast_ccip.dtype == np.float32
+        assert np.allclose(fast_ccip, slow_ccip, atol=1e-6)

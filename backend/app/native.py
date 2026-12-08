@@ -111,6 +111,15 @@ def resize_bilinear(image: np.ndarray, height: int, width: int) -> np.ndarray:
 
 def optics(dist: np.ndarray, min_samples: int, max_eps: float, min_cluster_size: int) -> np.ndarray:
     """``OPTICS(metric="precomputed").fit_predict(dist)`` with scikit-learn's defaults."""
+    if dist.dtype == np.float32:
+        return _mod.optics_f32(
+            np.ascontiguousarray(dist, dtype=np.float32),
+            int(min_samples),
+            float(max_eps),
+            int(min_cluster_size),
+            0.05,
+            threads(),
+        )
     return _mod.optics(
         np.ascontiguousarray(dist, dtype=np.float64),
         int(min_samples),
@@ -118,6 +127,49 @@ def optics(dist: np.ndarray, min_samples: int, max_eps: float, min_cluster_size:
         int(min_cluster_size),
         0.05,
         threads(),
+    )
+
+
+def dbscan(dist: np.ndarray, eps: float, min_samples: int) -> np.ndarray:
+    if dist.dtype == np.float64:
+        return _mod.dbscan_f64(
+            np.ascontiguousarray(dist, dtype=np.float64),
+            float(eps),
+            int(min_samples),
+            threads(),
+        )
+    return _mod.dbscan_f32(
+        np.ascontiguousarray(dist, dtype=np.float32),
+        float(eps),
+        int(min_samples),
+        threads(),
+    )
+
+
+def symmetrize_distance(dist: np.ndarray) -> np.ndarray:
+    arr = np.ascontiguousarray(dist, dtype=np.float32)
+    if not arr.flags.writeable:
+        arr = arr.copy()
+    _mod.symmetrize_distance_f32(arr)
+    return arr
+
+
+def letterbox_nchw(
+    rgb: np.ndarray, imgsz: int, pad_value: int = 114
+) -> tuple[np.ndarray, float, int, int]:
+    return _mod.letterbox_nchw(
+        np.ascontiguousarray(rgb, dtype=np.uint8), int(imgsz), int(pad_value)
+    )
+
+
+def ccip_preprocess(
+    rgb: np.ndarray, size: int, mean: tuple[float, float, float], std: tuple[float, float, float]
+) -> np.ndarray:
+    return _mod.ccip_preprocess(
+        np.ascontiguousarray(rgb, dtype=np.uint8),
+        int(size),
+        [float(v) for v in mean],
+        [float(v) for v in std],
     )
 
 
