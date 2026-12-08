@@ -119,3 +119,45 @@ def optics(dist: np.ndarray, min_samples: int, max_eps: float, min_cluster_size:
         0.05,
         threads(),
     )
+
+
+def _sorted_ids(ids: set[int]) -> np.ndarray:
+    if not ids:
+        return np.empty(0, dtype=np.int64)
+    arr = np.fromiter(ids, dtype=np.int64, count=len(ids))
+    arr.sort()
+    return arr
+
+
+def gc_sweep(
+    thumb_dir: str,
+    crop_dir: str,
+    cache_dir: str,
+    all_image_ids: set[int],
+    trashed_only_ids: set[int],
+    prune_missing_ids: set[int],
+    live_detection_ids: set[int],
+    thumb_size: int,
+    preview_size: int,
+    preview_cache_max_mb: int,
+    temp_max_age_secs: float,
+    now_ts: float,
+    *,
+    dry_run: bool = False,
+) -> tuple[int, int, int, int, int, int, int, int, int]:
+    return _mod.gc_sweep(
+        thumb_dir,
+        crop_dir,
+        cache_dir,
+        _sorted_ids(all_image_ids),
+        _sorted_ids(trashed_only_ids),
+        _sorted_ids(prune_missing_ids),
+        _sorted_ids(live_detection_ids),
+        int(thumb_size),
+        int(preview_size),
+        int(preview_cache_max_mb),
+        float(temp_max_age_secs),
+        float(now_ts),
+        bool(dry_run),
+        threads(),
+    )
