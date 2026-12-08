@@ -7,6 +7,39 @@
 
 use rayon::prelude::*;
 
+pub trait DistValue: Copy + Sync {
+    fn as_f64(self) -> f64;
+}
+
+impl DistValue for f64 {
+    #[inline(always)]
+    fn as_f64(self) -> f64 {
+        self
+    }
+}
+
+impl DistValue for f32 {
+    #[inline(always)]
+    fn as_f64(self) -> f64 {
+        f64::from(self)
+    }
+}
+
+/// In-place symmetrize + clip `>= 0` + zero diagonal on a row-major `n x n` `f32` matrix.
+pub fn symmetrize_distance_f32(dist: &mut [f32], n: usize) {
+    for i in 0..n {
+        let diag = i * n + i;
+        dist[diag] = 0.0;
+        for j in (i + 1)..n {
+            let a = dist[i * n + j];
+            let b = dist[j * n + i];
+            let v = ((a + b) * 0.5).max(0.0);
+            dist[i * n + j] = v;
+            dist[j * n + i] = v;
+        }
+    }
+}
+
 /// `np.around(value, decimals=15)`.
 #[inline]
 fn round15(value: f64) -> f64 {
@@ -19,12 +52,12 @@ struct Graph {
     predecessor: Vec<i64>,
 }
 
-fn optics_graph(dist: &[f64], n: usize, min_samples: usize, max_eps: f64) -> Graph {
+fn optics_graph<T: DistValue>(dist: &[T], n: usize, min_samples: usize, max_eps: f64) -> Graph {
     // core distance: distance to the min_samples-th nearest point, the point itself included
     let core: Vec<f64> = dist
         .par_chunks_exact(n)
         .map(|row| {
-            let mut sorted = row.to_vec();
+            let mut sorted: Vec<f64> = row.iter().map(|v| v.as_f64()).collect();
             let (_, kth, _) = sorted.select_nth_unstable_by(min_samples - 1, f64::total_cmp);
             let kth = *kth;
             round15(if kth > max_eps { f64::INFINITY } else { kth })
@@ -53,10 +86,11 @@ fn optics_graph(dist: &[f64], n: usize, min_samples: usize, max_eps: f64) -> Gra
         }
         let row = &dist[point * n..(point + 1) * n];
         for j in 0..n {
-            if processed[j] || row[j] > max_eps {
+            let d = row[j].as_f64();
+            if processed[j] || d > max_eps {
                 continue;
             }
-            let reach = round15(row[j].max(core_distance));
+            let reach = round15(d.max(core_distance));
             if reach < reachability[j] {
                 reachability[j] = reach;
                 predecessor[j] = point as i64;
@@ -226,8 +260,8 @@ fn xi_clusters(
 }
 
 /// Cluster labels (-1 = noise) for the points of a row-major `n` x `n` distance matrix.
-pub fn optics_labels(
-    dist: &[f64],
+pub fn optics_labels<T: DistValue>(
+    dist: &[T],
     n: usize,
     min_samples: usize,
     max_eps: f64,
