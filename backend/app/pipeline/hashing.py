@@ -96,8 +96,9 @@ def to_rgb(img: Image.Image) -> Image.Image:
     img = _apply_orientation(img)
     if img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info):
         rgba = img.convert("RGBA")
-        background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        img = Image.alpha_composite(background, rgba)
+        background = Image.new("RGB", rgba.size, (255, 255, 255))
+        background.paste(rgba, mask=rgba.getchannel("A"))
+        return background
     if img.mode != "RGB":
         img = img.convert("RGB")
     return img
@@ -134,8 +135,10 @@ def probe(path: Path, *, want_thumb: int | None = None) -> Probe:
     sha = hashlib.sha256(blob).hexdigest()
 
     thumb: Image.Image | None = None
+    bio: io.BytesIO | None = None
     try:
-        with Image.open(io.BytesIO(blob)) as img:
+        bio = io.BytesIO(blob)
+        with Image.open(bio) as img:
             width, height = img.size
             fmt = (img.format or path.suffix.lstrip(".")).lower()
             has_alpha = img.mode in ("RGBA", "LA", "PA") or (
@@ -147,6 +150,9 @@ def probe(path: Path, *, want_thumb: int | None = None) -> Probe:
                 target = max(want_thumb or 0, 64)
                 img.draft("RGB", (target, target))
             img.load()
+            bio.close()
+            bio = None
+            blob = b""  # release raw encoded bytes before allocating RGB/thumb buffers
             rgb = to_rgb(img)
             ph = imagehash.phash(rgb, hash_size=8)
             if want_thumb:
@@ -159,7 +165,9 @@ def probe(path: Path, *, want_thumb: int | None = None) -> Probe:
     except Exception as exc:
         raise ImageReadError(f"decode failed: {exc}") from exc
     finally:
-        del blob
+        if bio is not None:
+            bio.close()
+        blob = b""
 
     phash = str(ph)
     return Probe(

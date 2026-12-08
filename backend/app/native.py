@@ -84,17 +84,132 @@ def region_diff(a: np.ndarray, b: np.ndarray, region: int) -> tuple[float, float
     )
 
 
+def complete_linkage(members: list[int], same_pairs: set[tuple[int, int]]) -> list[list[int]]:
+    if same_pairs:
+        a = np.asarray([p[0] for p in same_pairs], dtype=np.int64)
+        b = np.asarray([p[1] for p in same_pairs], dtype=np.int64)
+    else:
+        a = np.empty(0, dtype=np.int64)
+        b = np.empty(0, dtype=np.int64)
+    flat, offsets = _mod.complete_linkage(np.asarray(members, dtype=np.int64), a, b)
+    flat_list, bounds = flat.tolist(), offsets.tolist()
+    return [flat_list[start:end] for start, end in zip(bounds[:-1], bounds[1:], strict=True)]
+
+
+def diff_heatmap(a: np.ndarray, b: np.ndarray, block: int = 8) -> np.ndarray:
+    return _mod.diff_heatmap(
+        np.ascontiguousarray(a, dtype=np.uint8),
+        np.ascontiguousarray(b, dtype=np.uint8),
+        int(block),
+        threads(),
+    )
+
+
 def resize_bilinear(image: np.ndarray, height: int, width: int) -> np.ndarray:
     return _mod.resize_bilinear(np.ascontiguousarray(image, dtype=np.uint8), height, width)
 
 
 def optics(dist: np.ndarray, min_samples: int, max_eps: float, min_cluster_size: int) -> np.ndarray:
     """``OPTICS(metric="precomputed").fit_predict(dist)`` with scikit-learn's defaults."""
+    if dist.dtype == np.float32:
+        return _mod.optics_f32(
+            np.ascontiguousarray(dist, dtype=np.float32),
+            int(min_samples),
+            float(max_eps),
+            int(min_cluster_size),
+            0.05,
+            threads(),
+        )
     return _mod.optics(
         np.ascontiguousarray(dist, dtype=np.float64),
         int(min_samples),
         float(max_eps),
         int(min_cluster_size),
         0.05,
+        threads(),
+    )
+
+
+def dbscan(dist: np.ndarray, eps: float, min_samples: int) -> np.ndarray:
+    if dist.dtype == np.float64:
+        return _mod.dbscan_f64(
+            np.ascontiguousarray(dist, dtype=np.float64),
+            float(eps),
+            int(min_samples),
+            threads(),
+        )
+    return _mod.dbscan_f32(
+        np.ascontiguousarray(dist, dtype=np.float32),
+        float(eps),
+        int(min_samples),
+        threads(),
+    )
+
+
+def symmetrize_distance(dist: np.ndarray) -> np.ndarray:
+    arr = np.ascontiguousarray(dist, dtype=np.float32)
+    if not arr.flags.writeable:
+        arr = arr.copy()
+    _mod.symmetrize_distance_f32(arr)
+    return arr
+
+
+def letterbox_nchw(
+    rgb: np.ndarray, imgsz: int, pad_value: int = 114
+) -> tuple[np.ndarray, float, int, int]:
+    return _mod.letterbox_nchw(
+        np.ascontiguousarray(rgb, dtype=np.uint8), int(imgsz), int(pad_value)
+    )
+
+
+def ccip_preprocess(
+    rgb: np.ndarray, size: int, mean: tuple[float, float, float], std: tuple[float, float, float]
+) -> np.ndarray:
+    return _mod.ccip_preprocess(
+        np.ascontiguousarray(rgb, dtype=np.uint8),
+        int(size),
+        [float(v) for v in mean],
+        [float(v) for v in std],
+    )
+
+
+def _sorted_ids(ids: set[int]) -> np.ndarray:
+    if not ids:
+        return np.empty(0, dtype=np.int64)
+    arr = np.fromiter(ids, dtype=np.int64, count=len(ids))
+    arr.sort()
+    return arr
+
+
+def gc_sweep(
+    thumb_dir: str,
+    crop_dir: str,
+    cache_dir: str,
+    all_image_ids: set[int],
+    trashed_only_ids: set[int],
+    prune_missing_ids: set[int],
+    live_detection_ids: set[int],
+    thumb_size: int,
+    preview_size: int,
+    preview_cache_max_mb: int,
+    temp_max_age_secs: float,
+    now_ts: float,
+    *,
+    dry_run: bool = False,
+) -> tuple[int, int, int, int, int, int, int, int, int]:
+    return _mod.gc_sweep(
+        thumb_dir,
+        crop_dir,
+        cache_dir,
+        _sorted_ids(all_image_ids),
+        _sorted_ids(trashed_only_ids),
+        _sorted_ids(prune_missing_ids),
+        _sorted_ids(live_detection_ids),
+        int(thumb_size),
+        int(preview_size),
+        int(preview_cache_max_mb),
+        float(temp_max_age_secs),
+        float(now_ts),
+        bool(dry_run),
         threads(),
     )

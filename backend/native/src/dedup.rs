@@ -4,6 +4,7 @@
 //! reference and the fallback.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use rayon::prelude::*;
 
@@ -169,15 +170,126 @@ pub fn thumb_diff(a: &Thumb, b: &Thumb, region: usize) -> (f64, f64) {
 /// Every pair (a < b) of thumbnails with the same label whose hashes are within
 /// `max_distance` bits, in row-major order.
 pub fn close_pairs(hashes: &[u64], labels: &[i64], max_distance: u32) -> Vec<(u32, u32)> {
+    let mut by_label: HashMap<i64, Vec<u32>> = HashMap::new();
+    for (idx, &label) in labels.iter().enumerate() {
+        by_label.entry(label).or_default().push(idx as u32);
+    }
     let mut pairs = Vec::new();
-    for a in 0..hashes.len() {
-        for b in a + 1..hashes.len() {
-            if labels[a] == labels[b] && (hashes[a] ^ hashes[b]).count_ones() <= max_distance {
-                pairs.push((a as u32, b as u32));
+    for indices in by_label.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        for (pos, &a) in indices.iter().enumerate() {
+            let ha = hashes[a as usize];
+            for &b in &indices[pos + 1..] {
+                if (ha ^ hashes[b as usize]).count_ones() <= max_distance {
+                    pairs.push((a, b));
+                }
             }
         }
     }
+    pairs.sort_unstable();
     pairs
+}
+
+/// Split a chain into groups where *every* pair is present in `(same_a, same_b)`.
+pub fn complete_linkage(members: &[i64], same_a: &[i64], same_b: &[i64]) -> (Vec<i64>, Vec<i64>) {
+    let mut ordered = members.to_vec();
+    ordered.sort_unstable();
+    let pair_set: HashSet<(i64, i64)> = same_a
+        .iter()
+        .zip(same_b)
+        .map(|(&a, &b)| (a.min(b), a.max(b)))
+        .collect();
+
+    let mut flat = Vec::new();
+    let mut offsets = vec![0i64];
+    let mut taken = vec![false; ordered.len()];
+    for start in 0..ordered.len() {
+        if taken[start] {
+            continue;
+        }
+        taken[start] = true;
+        let mut group = vec![ordered[start]];
+        for idx in (start + 1)..ordered.len() {
+            if taken[idx] {
+                continue;
+            }
+            let cand = ordered[idx];
+            if group
+                .iter()
+                .all(|&m| pair_set.contains(&(cand.min(m), cand.max(m))))
+            {
+                taken[idx] = true;
+                group.push(cand);
+            }
+        }
+        if group.len() > 1 {
+            flat.extend_from_slice(&group);
+            offsets.push(flat.len() as i64);
+        }
+    }
+    (flat, offsets)
+}
+
+/// Visual diff heatmap: `b` dimmed to grayscale with `block x block` diffs from `a` in red.
+pub fn diff_heatmap(a: &Thumb, b: &Thumb, block: usize) -> Vec<u8> {
+    let h = b.height;
+    let w = b.width;
+    let stride = w * 3;
+    let a_pixels: Cow<'_, [u8]> = if (a.height, a.width) == (h, w) {
+        Cow::Borrowed(&a.pixels)
+    } else {
+        Cow::Owned(resize_bilinear(&a.pixels, a.height, a.width, h, w))
+    };
+
+    let blocks_x = w.div_ceil(block);
+    let blocks_y = h.div_ceil(block);
+    let block_area = (block * block * 3) as f64;
+    let mut heat_blocks = vec![0.0f64; blocks_y * blocks_x];
+    heat_blocks
+        .par_chunks_mut(blocks_x)
+        .enumerate()
+        .for_each(|(by, out_row)| {
+            let mut sums = vec![0u64; blocks_x];
+            for yy in by * block..(by + 1) * block {
+                let y = yy.min(h - 1);
+                let row_a = &a_pixels[y * stride..(y + 1) * stride];
+                let row_b = &b.pixels[y * stride..(y + 1) * stride];
+                let edge = sad(&row_a[stride - 3..], &row_b[stride - 3..]);
+                for (bx, sum) in sums.iter_mut().enumerate() {
+                    let x0 = bx * block;
+                    let x1 = (x0 + block).min(w);
+                    let inside = sad(&row_a[x0 * 3..x1 * 3], &row_b[x0 * 3..x1 * 3]);
+                    *sum += inside + edge * (x0 + block - x1) as u64;
+                }
+            }
+            for (dst, &sum) in out_row.iter_mut().zip(&sums) {
+                *dst = sum as f64 / block_area;
+            }
+        });
+
+    let mut out = vec![0u8; h * stride];
+    out.par_chunks_exact_mut(stride)
+        .enumerate()
+        .for_each(|(y, out_row)| {
+            let b_row = &b.pixels[y * stride..(y + 1) * stride];
+            let block_row = &heat_blocks[(y / block) * blocks_x..(y / block + 1) * blocks_x];
+            for (x, (px, pb)) in out_row
+                .chunks_exact_mut(3)
+                .zip(b_row.chunks_exact(3))
+                .enumerate()
+            {
+                let heat = block_row[x / block];
+                let mask = ((heat - 6.0) / 30.0).clamp(0.0, 1.0);
+                let gray = (f64::from(pb[0]) + f64::from(pb[1]) + f64::from(pb[2])) / 3.0 * 0.55;
+                let inv = 1.0 - mask;
+                px[0] = (gray * inv + 255.0 * mask).clamp(0.0, 255.0) as u8;
+                px[1] = (gray * inv + 40.0 * mask).clamp(0.0, 255.0) as u8;
+                px[2] = (gray * inv + 60.0 * mask).clamp(0.0, 255.0) as u8;
+            }
+        });
+    out
 }
 
 /// `thumb_diff` for every pair, on all cores of the current rayon pool.
