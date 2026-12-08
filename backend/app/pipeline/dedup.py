@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import time
 from collections.abc import Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -206,6 +208,8 @@ def _complete_linkage(members: list[int], same_pairs: set[tuple[int, int]]) -> l
     Union-find alone chains A~B~C even when A and C differ; for groups offered for
     deletion every member must match every other one.
     """
+    if native.enabled() and len(members) > 1:
+        return native.complete_linkage(members, same_pairs)
     remaining = sorted(members)
     groups: list[list[int]] = []
     while remaining:
@@ -270,16 +274,24 @@ def _classify_batch(
     aspects: dict[int, float],
     max_distance: int,
 ) -> list[tuple[list[list[int]], list[list[int]]]]:
+    flat_refs = [
+        (label, image_id) for label, component in enumerate(components) for image_id in component
+    ]
+    if len(flat_refs) >= 16:
+        workers = min(8, max(1, os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            loaded = list(pool.map(load_thumb_rgb, [iid for _, iid in flat_refs]))
+    else:
+        loaded = [load_thumb_rgb(iid) for _, iid in flat_refs]
+
     ids: list[int] = []
     thumbs: list[np.ndarray] = []
     labels: list[int] = []
-    for label, component in enumerate(components):
-        for image_id in component:
-            thumb = load_thumb_rgb(image_id)
-            if thumb is not None:
-                ids.append(image_id)
-                thumbs.append(thumb)
-                labels.append(label)
+    for (label, image_id), thumb in zip(flat_refs, loaded, strict=True):
+        if thumb is not None:
+            ids.append(image_id)
+            thumbs.append(thumb)
+            labels.append(label)
     usable: list[list[int]] = [[] for _ in components]
     for image_id, label in zip(ids, labels, strict=True):
         usable[label].append(image_id)
@@ -448,22 +460,16 @@ def _apply_labels(
 # --------------------------------------------------------------------------- diff image
 
 
-def diff_png(a_id: int, b_id: int, size: int | None = None) -> bytes:
-    """``b`` with the regions that differ from ``a`` highlighted in red (PNG)."""
-    size = size or settings.preview_size
-    paths = []
-    for image_id in (a_id, b_id):
-        preview = thumb_path(image_id, size)
-        paths.append(preview if preview.is_file() else thumb_path(image_id, settings.thumb_size))
-    with PILImage.open(paths[1]) as raw_b:
-        b = raw_b.convert("RGB")
-    with PILImage.open(paths[0]) as raw_a:
-        a = raw_a.convert("RGB").resize(b.size, PILImage.Resampling.BILINEAR)
-    arr_a = np.asarray(a, dtype=np.int16)
+def _diff_heatmap_numpy(a: np.ndarray, b: np.ndarray, k: int = 8) -> np.ndarray:
     arr_b = np.asarray(b, dtype=np.int16)
+    if a.shape != b.shape:
+        a = np.asarray(
+            PILImage.fromarray(np.asarray(a, dtype=np.uint8)).resize(
+                (b.shape[1], b.shape[0]), PILImage.Resampling.BILINEAR
+            )
+        )
+    arr_a = np.asarray(a, dtype=np.int16)
     diff = np.abs(arr_a - arr_b).mean(axis=2)
-    # smooth over 8 px so JPEG noise does not light up, then scale to 0-1
-    k = 8
     h, w = diff.shape
     pad = np.pad(diff, ((0, (-h) % k), (0, (-w) % k)), mode="edge")
     blocks = pad.reshape(pad.shape[0] // k, k, pad.shape[1] // k, k).mean(axis=(1, 3))
@@ -472,6 +478,21 @@ def diff_png(a_id: int, b_id: int, size: int | None = None) -> bytes:
     gray = arr_b.mean(axis=2, keepdims=True) * 0.55
     red = np.array([255.0, 40.0, 60.0])
     out = gray * (1 - mask) + red * mask
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def diff_png(a_id: int, b_id: int, size: int | None = None) -> bytes:
+    """``b`` with the regions that differ from ``a`` highlighted in red (PNG)."""
+    size = size or settings.preview_size
+    paths = []
+    for image_id in (a_id, b_id):
+        preview = thumb_path(image_id, size)
+        paths.append(preview if preview.is_file() else thumb_path(image_id, settings.thumb_size))
+    with PILImage.open(paths[1]) as raw_b:
+        b = np.asarray(raw_b.convert("RGB"), dtype=np.uint8)
+    with PILImage.open(paths[0]) as raw_a:
+        a = np.asarray(raw_a.convert("RGB"), dtype=np.uint8)
+    rgb = native.diff_heatmap(a, b, 8) if native.enabled() else _diff_heatmap_numpy(a, b, 8)
     buf = io.BytesIO()
-    PILImage.fromarray(np.clip(out, 0, 255).astype(np.uint8)).save(buf, format="PNG", optimize=True)
+    PILImage.fromarray(rgb).save(buf, format="PNG", optimize=True)
     return buf.getvalue()
