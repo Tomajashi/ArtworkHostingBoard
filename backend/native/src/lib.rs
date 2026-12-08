@@ -72,6 +72,13 @@ fn thumb<'a>(array: &'a PyReadonlyArray3<'_, u8>) -> PyResult<Thumb<'a>> {
     })
 }
 
+fn borrow_1d<'a, T: numpy::Element + Copy>(arr: &'a PyReadonlyArray1<'_, T>) -> Cow<'a, [T]> {
+    match arr.as_slice() {
+        Ok(slice) => Cow::Borrowed(slice),
+        Err(_) => Cow::Owned(arr.as_array().iter().copied().collect()),
+    }
+}
+
 fn check_region(region: usize) -> PyResult<()> {
     if region == 0 {
         return Err(PyValueError::new_err("region must be at least 1"));
@@ -92,8 +99,8 @@ fn near_duplicate_groups<'py>(
     max_distance: u32,
     max_bucket: usize,
 ) -> PyResult<(Ints<'py>, Ints<'py>)> {
-    let ids = ids.as_array().to_vec();
-    let hashes = hashes.as_array().to_vec();
+    let ids = borrow_1d(&ids);
+    let hashes = borrow_1d(&hashes);
     if ids.len() != hashes.len() {
         return Err(PyValueError::new_err("ids and hashes differ in length"));
     }
@@ -126,8 +133,8 @@ fn verify_pairs<'py>(
     threads: usize,
 ) -> PyResult<(Ints<'py>, Ints<'py>, Floats<'py>, Floats<'py>)> {
     check_region(region)?;
-    let hashes = hashes.as_array().to_vec();
-    let labels = labels.as_array().to_vec();
+    let hashes = borrow_1d(&hashes);
+    let labels = borrow_1d(&labels);
     if hashes.len() != thumbs.len() || labels.len() != thumbs.len() {
         return Err(PyValueError::new_err(
             "thumbs, hashes and labels differ in length",
@@ -166,6 +173,42 @@ fn region_diff(
     check_region(region)?;
     let (a, b) = (thumb(&a)?, thumb(&b)?);
     Ok(py.allow_threads(|| dedup::thumb_diff(&a, &b, region)))
+}
+
+/// complete_linkage(members, same_a, same_b) -> (flat_members, offsets)
+#[pyfunction]
+fn complete_linkage<'py>(
+    py: Python<'py>,
+    members: PyReadonlyArray1<'py, i64>,
+    same_a: PyReadonlyArray1<'py, i64>,
+    same_b: PyReadonlyArray1<'py, i64>,
+) -> PyResult<(Ints<'py>, Ints<'py>)> {
+    let members = borrow_1d(&members);
+    let same_a = borrow_1d(&same_a);
+    let same_b = borrow_1d(&same_b);
+    if same_a.len() != same_b.len() {
+        return Err(PyValueError::new_err("same_a and same_b differ in length"));
+    }
+    let (flat, offsets) = py.allow_threads(|| dedup::complete_linkage(&members, &same_a, &same_b));
+    Ok((flat.into_pyarray(py), offsets.into_pyarray(py)))
+}
+
+/// diff_heatmap(a, b, block=8) -> RGB uint8 array
+#[pyfunction]
+#[pyo3(signature = (a, b, block=8, threads=0))]
+fn diff_heatmap<'py>(
+    py: Python<'py>,
+    a: PyReadonlyArray3<'py, u8>,
+    b: PyReadonlyArray3<'py, u8>,
+    block: usize,
+    threads: usize,
+) -> PyResult<Bound<'py, PyArray3<u8>>> {
+    check_region(block)?;
+    let (a, b) = (thumb(&a)?, thumb(&b)?);
+    let out = py.allow_threads(|| in_pool(threads, || dedup::diff_heatmap(&a, &b, block)))?;
+    let arr = Array3::from_shape_vec((b.height, b.width, 3), out)
+        .map_err(|exc| PyRuntimeError::new_err(exc.to_string()))?;
+    Ok(arr.into_pyarray(py))
 }
 
 /// resize_bilinear(image, height, width) -> image
@@ -250,6 +293,8 @@ fn board_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(near_duplicate_groups, module)?)?;
     module.add_function(wrap_pyfunction!(verify_pairs, module)?)?;
     module.add_function(wrap_pyfunction!(region_diff, module)?)?;
+    module.add_function(wrap_pyfunction!(complete_linkage, module)?)?;
+    module.add_function(wrap_pyfunction!(diff_heatmap, module)?)?;
     module.add_function(wrap_pyfunction!(resize_bilinear, module)?)?;
     module.add_function(wrap_pyfunction!(optics_py, module)?)?;
     Ok(())

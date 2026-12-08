@@ -219,3 +219,36 @@ def test_bad_input_is_refused():
         native.optics(np.zeros((4, 4)), 9, 0.5, 2)
     with pytest.raises(ValueError, match="uint8"):
         native.region_diff(np.zeros((4, 4, 4), np.uint8), np.zeros((4, 4, 3), np.uint8), 16)
+
+
+def test_complete_linkage_matches_python(python_only):
+    rng = np.random.default_rng(7)
+    cases = []
+    for _ in range(25):
+        members = rng.choice(1000, size=int(rng.integers(2, 40)), replace=False).tolist()
+        same_pairs: set[tuple[int, int]] = set()
+        for i, a in enumerate(members):
+            for b in members[i + 1 :]:
+                if rng.random() < 0.35:
+                    same_pairs.add((min(a, b), max(a, b)))
+        fast = dedup._complete_linkage(members, same_pairs)
+        assert native.complete_linkage(members, same_pairs) == fast
+        cases.append((members, same_pairs, fast))
+    python_only()
+    for members, same_pairs, fast in cases:
+        assert dedup._complete_linkage(members, same_pairs) == fast
+
+
+def test_diff_heatmap_matches_numpy():
+    rng = np.random.default_rng(8)
+    for case in range(12):
+        h, w = (int(v) for v in rng.integers(16, 180, 2))
+        b = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+        if case % 2:
+            a = np.clip(b.astype(int) + rng.integers(-40, 40, b.shape), 0, 255).astype(np.uint8)
+        else:
+            a = rng.integers(0, 256, (*rng.integers(16, 180, 2).tolist(), 3), dtype=np.uint8)
+        expected = dedup._diff_heatmap_numpy(a, b, 8)
+        got = native.diff_heatmap(a, b, 8)
+        assert got.shape == expected.shape and got.dtype == np.uint8
+        assert np.allclose(got, expected, atol=1)

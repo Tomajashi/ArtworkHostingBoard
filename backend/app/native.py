@@ -84,6 +84,27 @@ def region_diff(a: np.ndarray, b: np.ndarray, region: int) -> tuple[float, float
     )
 
 
+def complete_linkage(members: list[int], same_pairs: set[tuple[int, int]]) -> list[list[int]]:
+    if same_pairs:
+        a = np.asarray([p[0] for p in same_pairs], dtype=np.int64)
+        b = np.asarray([p[1] for p in same_pairs], dtype=np.int64)
+    else:
+        a = np.empty(0, dtype=np.int64)
+        b = np.empty(0, dtype=np.int64)
+    flat, offsets = _mod.complete_linkage(np.asarray(members, dtype=np.int64), a, b)
+    flat_list, bounds = flat.tolist(), offsets.tolist()
+    return [flat_list[start:end] for start, end in zip(bounds[:-1], bounds[1:], strict=True)]
+
+
+def diff_heatmap(a: np.ndarray, b: np.ndarray, block: int = 8) -> np.ndarray:
+    return _mod.diff_heatmap(
+        np.ascontiguousarray(a, dtype=np.uint8),
+        np.ascontiguousarray(b, dtype=np.uint8),
+        int(block),
+        threads(),
+    )
+
+
 def resize_bilinear(image: np.ndarray, height: int, width: int) -> np.ndarray:
     return _mod.resize_bilinear(np.ascontiguousarray(image, dtype=np.uint8), height, width)
 
