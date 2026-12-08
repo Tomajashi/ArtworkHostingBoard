@@ -171,10 +171,12 @@ def _open_picture(candidates: tuple[str, ...]):
 
 # NAS reads overlap in a few long-lived threads shared by every runner (a pool per batch
 # started and stopped threads hundreds of times an hour).
-READ_THREADS = 4
+READ_THREADS = 8
 # Decoded pictures one runner may have waiting. Artworks are often 35 megapixels (~100 MB
-# decoded), so holding a whole batch of 16 in each of four runners overran the memory cap.
+# decoded), so balanced/CPU mode keeps at most 2 ahead; Max GPU mode bumps this to keep
+# larger GPU batches fed without stalling on NAS I/O.
 READ_AHEAD = 2
+READ_AHEAD_GPU_MAX = 6
 _readers: ThreadPoolExecutor | None = None
 
 
@@ -193,17 +195,21 @@ def _read_one(source: tuple[str, ...]):
         return exc
 
 
-def _read_pictures(sources: list[tuple[str, ...]]) -> Iterator:
+def _read_pictures(
+    sources: list[tuple[str, ...]],
+    *,
+    read_ahead: int | None = None,
+) -> Iterator:
     """Read and decode pictures (from picture_source()), in order: (path, pil) or the
     StageError per picture.
 
-    Reading runs a little ahead of the caller, so at most READ_AHEAD + 1 decoded pictures
-    of this batch are alive at any time. The readers get plain paths, never ORM objects:
-    the session belongs to the runner's thread.
+    Reading runs a little ahead of the caller, so at most ``read_ahead + 1`` decoded
+    pictures of this batch are waiting in the read queue.
     """
+    ahead = max(1, READ_AHEAD if read_ahead is None else read_ahead)
     pool = _reader_pool()
     rest = iter(sources)
-    waiting = deque(pool.submit(_read_one, source) for source in islice(rest, READ_AHEAD))
+    waiting = deque(pool.submit(_read_one, source) for source in islice(rest, ahead))
     while waiting:
         loaded = waiting.popleft().result()
         upcoming = next(rest, None)
@@ -365,7 +371,7 @@ def handle_backfill(session: Session, job: Job) -> None:
 
 
 def handle_tag(session: Session, job: Job) -> None:
-    jobs = [job] + claim_more(session, JobType.tag, max(0, settings.batch_images - 1))
+    jobs = [job] + claim_more(session, JobType.tag, max(0, settings.effective_batch_images - 1))
     try:
         tagger = get_tagger()
     except Exception:
@@ -397,7 +403,15 @@ def handle_tag(session: Session, job: Job) -> None:
     # Each picture is used as soon as it is read (thumbnails, people, the tagger's small
     # input) and then let go: never a whole batch of full-size artworks in memory.
     prepare = getattr(tagger, "preprocess", None)
-    for (item, image), loaded in zip(pictures, _read_pictures(sources), strict=True):
+    use_gpu_batch = settings.gpu_max_active and settings.effective_detector_batch_size > 1
+    det_batch = settings.effective_detector_batch_size if use_gpu_batch else 1
+    read_ahead = READ_AHEAD_GPU_MAX if settings.gpu_max_active else READ_AHEAD
+    pending_detect: list[tuple[Image, Any]] = []
+    embed_queue: list[tuple[Image, Detection, Any]] = []
+
+    for (item, image), loaded in zip(
+        pictures, _read_pictures(sources, read_ahead=read_ahead), strict=True
+    ):
         if isinstance(loaded, Exception):
             queue.fail_or_wait(session, item, str(loaded))
             session.commit()
@@ -406,9 +420,20 @@ def handle_tag(session: Session, job: Job) -> None:
         del loaded
         _build_thumbs(path, image, pil)
         if not image.detect_model:
-            _detect_people(session, image, partial(detect_image, session, image, pil))
+            if det_batch > 1:
+                pending_detect.append((image, pil))
+                if len(pending_detect) >= det_batch:
+                    _detect_batch_collect(session, pending_detect, embed_queue)
+                    pending_detect.clear()
+            else:
+                _detect_people(session, image, partial(detect_image, session, image, pil))
         ready.append((item, image, path, [prepare(pil) if prepare else pil]))
         del pil
+    if pending_detect:
+        _detect_batch_collect(session, pending_detect, embed_queue)
+        pending_detect.clear()
+    if embed_queue:
+        _embed_collected(session, embed_queue)
     if not ready:
         session.commit()
         return
@@ -618,6 +643,129 @@ def _detect_video(session: Session, job: Job, image: Image, *, force: bool) -> N
     session.commit()
 
 
+def _call_detect_batch(detector: Any, pics: list[Any]) -> list[list[Any]]:
+    batch_fn = getattr(detector, "detect_batch", None)
+    if callable(batch_fn):
+        return batch_fn(pics)
+    return [detector.detect(pic) for pic in pics]
+
+
+def _detect_batch_collect(
+    session: Session,
+    items: list[tuple[Image, Any]],
+    embed_queue: list[tuple[Image, Detection, Any]],
+) -> None:
+    """Detect people across a GPU mini-batch and stage resized crops for one embedder call."""
+    if not items:
+        return
+    try:
+        detector = get_detector()
+        embedder = get_embedder()
+        from ..ml.detect import select_crops
+
+        pics = [pil for _image, pil in items]
+        all_boxes = _call_detect_batch(detector, pics)
+        prepare_crop = getattr(embedder, "preprocess", None)
+        now = dt.datetime.now(dt.UTC)
+        new_rows: list[tuple[Image, Detection, Any, tuple[float, float, float, float]]] = []
+
+        for (image, pil), raw_boxes in zip(items, all_boxes, strict=True):
+            existing = (
+                session.execute(select(Detection).where(Detection.image_id == image.id))
+                .scalars()
+                .all()
+            )
+            boxes = select_crops(raw_boxes, pil.width, pil.height)
+            keep = [
+                d
+                for d in existing
+                if d.status != DetectionStatus.unassigned or d.detector == "manual" or d.cluster_id
+            ]
+            for d in existing:
+                if d not in keep:
+                    thumbs.drop_crop_cache(int(d.id))
+                    session.delete(d)
+            session.flush()
+
+            added: list[Detection] = []
+            for box in boxes:
+                nx, ny, nw, nh = box.normalized(pil.width, pil.height)
+                provisional = Detection(
+                    image_id=image.id,
+                    x=nx,
+                    y=ny,
+                    w=nw,
+                    h=nh,
+                    detector=detector.name,
+                    detector_score=box.score,
+                )
+                if any(_iou(provisional, d) > 0.5 for d in keep):
+                    continue
+                session.add(provisional)
+                added.append(provisional)
+
+            todo = added + [d for d in keep if d.embedding is None]
+            for d in todo:
+                new_rows.append((image, d, pil, (d.x, d.y, d.w, d.h)))
+
+            image.person_count = len(keep) + len(added)
+            image.detect_model = detector.name
+            image.detected_at = now
+            image.has_embedding = not todo
+
+        session.flush()  # assign detection ids for crop cache paths before dropping pil
+        for image, d, pil, box in new_rows:
+            try:
+                crop = read_crop(pil, *box)
+            except ImageReadError as exc:
+                log.warning("crop failed for detection %s: %s", d.id, exc)
+                continue
+            with suppress(OSError, ImageReadError):
+                thumbs.write_crop(pil, int(d.id), box)
+            crop_input = prepare_crop(crop) if callable(prepare_crop) else crop
+            embed_queue.append((image, d, crop_input))
+        session.commit()
+    except Exception as exc:  # noqa: BLE001 - never lose tagging over detection
+        session.rollback()
+        log.warning("batched people detection failed: %s", exc)
+
+
+def _embed_collected(session: Session, embed_queue: list[tuple[Image, Detection, Any]]) -> None:
+    """Embed every staged crop from a tag batch in one GPU call."""
+    if not embed_queue:
+        return
+    try:
+        embedder = get_embedder()
+        features = embedder.embed([item[2] for item in embed_queue])
+        touched_images: list[Image] = []
+        seen_ids: set[int] = set()
+        for (image, detection, _crop), feature in zip(embed_queue, features, strict=True):
+            detection.embedding = [float(v) for v in feature]
+            detection.embed_model = embedder.name
+            if image.id not in seen_ids:
+                seen_ids.add(image.id)
+                touched_images.append(image)
+
+        from ..ml.assign import refresh_weak_label
+
+        for image in touched_images:
+            image.has_embedding = (
+                session.execute(
+                    select(Detection.id)
+                    .where(Detection.image_id == image.id, Detection.embedding.is_(None))
+                    .limit(1)
+                ).first()
+                is None
+            )
+            image.embed_model = embedder.name
+            refresh_weak_label(session, image.id)
+        schedule_assign(session, "new detections")
+        session.commit()
+    except Exception as exc:  # noqa: BLE001 - never lose tagging over embedding
+        session.rollback()
+        log.warning("batched crop embedding failed: %s", exc)
+
+
 def detect_video_frames(session: Session, image: Image, frames) -> tuple[int, int]:
     """Find people in a video's sampled frames; every box remembers its frame.
 
@@ -642,9 +790,10 @@ def detect_video_frames(session: Session, image: Image, frames) -> tuple[int, in
 
     # (score, frame, box) for every person in every sampled frame; the best few per video
     found = []
-    for frame in frames:
+    frame_boxes = _call_detect_batch(detector, [f.image for f in frames])
+    for frame, raw in zip(frames, frame_boxes, strict=True):
         pic = frame.image
-        for box in select_crops(detector.detect(pic), pic.width, pic.height):
+        for box in select_crops(raw, pic.width, pic.height):
             found.append((box.score, frame, box))
     found.sort(key=lambda item: item[0], reverse=True)
     found = found[: max(1, settings.detector_max_crops) * 2]
@@ -668,13 +817,31 @@ def detect_video_frames(session: Session, image: Image, frames) -> tuple[int, in
         added.setdefault(frame.ms, []).append(provisional)
     session.flush()
 
-    # embed each frame's crops from that frame, while it is still decoded
-    embedded = 0
+    # embed all frames' crops across one batched pass while the frames are still decoded
+    embedder = get_embedder()
+    prepare_crop = getattr(embedder, "preprocess", None)
+    staged: list[tuple[Detection, Any]] = []
     for frame in frames:
         todo = added.get(frame.ms, []) + [
             d for d in keep if d.frame_ms == frame.ms and d.embedding is None
         ]
-        embedded += embed_detections(session, image, frame.image, todo)
+        for d in todo:
+            try:
+                crop = read_crop(frame.image, d.x, d.y, d.w, d.h)
+            except ImageReadError as exc:
+                log.warning("crop failed for detection %s: %s", d.id, exc)
+                continue
+            with suppress(OSError, ImageReadError):
+                thumbs.write_crop(frame.image, int(d.id), (d.x, d.y, d.w, d.h))
+            staged.append((d, prepare_crop(crop) if callable(prepare_crop) else crop))
+
+    embedded = 0
+    if staged:
+        features = embedder.embed([item[1] for item in staged])
+        for (d, _crop), feature in zip(staged, features, strict=True):
+            d.embedding = [float(v) for v in feature]
+            d.embed_model = embedder.name
+            embedded += 1
 
     live = keep + [d for ds in added.values() for d in ds]
     per_frame: dict[int | None, int] = {}

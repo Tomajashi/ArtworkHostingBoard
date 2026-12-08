@@ -13,6 +13,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 AuthMode = Literal["none", "password", "proxy-header"]
 TaggerModel = Literal["wd-eva02-large-tagger-v3", "wd-swinv2-tagger-v3", "wd-v1-4-moat-tagger-v2"]
 GpuBackend = Literal["cuda", "openvino"]
+GpuProfile = Literal["balanced", "max"]
 
 # Values shipped in .env.example / docker-compose.yml. A secret equal to one of these is
 # public knowledge, so it is treated as "not set" and a per-install key is generated instead.
@@ -102,7 +103,9 @@ class Settings(BaseSettings):
     embed_model: str = "ccip-caformer-24-randaug-pruned"
     use_gpu: bool = False
     gpu_backend: GpuBackend = "cuda"  # cuda (NVIDIA) | openvino (Intel iGPU/Arc)
+    gpu_profile: GpuProfile = "balanced"  # balanced | max (saturates VRAM & batches)
     gpu_device_id: int = 0
+    gpu_mem_limit_mb: int = 0  # 0 = unlimited; >0 caps CUDA BFC arena
     openvino_device: str = "GPU"  # GPU | CPU | AUTO | NPU
     # comma separated override, e.g. "CUDAExecutionProvider,CPUExecutionProvider"
     providers: str = ""
@@ -129,6 +132,7 @@ class Settings(BaseSettings):
     # --- detection / embedding ---
     detector_score_threshold: float = 0.40
     detector_max_crops: int = 12
+    detector_batch_size: int = 4
     min_crop_pixels: int = 48  # crops smaller than this are dropped as noise
     embed_batch_size: int = 32
     # images per WD14 forward pass; EVA02-large at 448 px needs ~0.5 GB of GPU memory each
@@ -305,6 +309,26 @@ class Settings(BaseSettings):
     @property
     def session_secret_is_set(self) -> bool:
         return self.session_secret.strip() not in PLACEHOLDER_SECRETS
+
+    @property
+    def gpu_max_active(self) -> bool:
+        return bool(self.use_gpu and self.gpu_profile == "max")
+
+    @property
+    def effective_batch_images(self) -> int:
+        return max(self.batch_images, 32) if self.gpu_max_active else self.batch_images
+
+    @property
+    def effective_tagger_batch_size(self) -> int:
+        return max(self.tagger_batch_size, 16) if self.gpu_max_active else self.tagger_batch_size
+
+    @property
+    def effective_embed_batch_size(self) -> int:
+        return max(self.embed_batch_size, 64) if self.gpu_max_active else self.embed_batch_size
+
+    @property
+    def effective_detector_batch_size(self) -> int:
+        return max(self.detector_batch_size, 8) if self.gpu_max_active else self.detector_batch_size
 
     @property
     def onnx_providers(self) -> list[str]:

@@ -20,7 +20,14 @@ from typing import Any, Protocol
 import numpy as np
 from PIL import Image
 
-from app.ml.store import input_name, model_file, onnx_session, optional_json, run_session
+from app.ml.store import (
+    input_name,
+    model_file,
+    onnx_session,
+    optional_json,
+    run_batched_oom_safe,
+    run_session,
+)
 from app.settings import settings
 
 log = logging.getLogger(__name__)
@@ -62,6 +69,8 @@ class Detector(Protocol):
     name: str
 
     def detect(self, image: Image.Image) -> list[Box]: ...
+
+    def detect_batch(self, images: list[Image.Image]) -> list[list[Box]]: ...
 
 
 # --------------------------------------------------------------------------- helpers
@@ -111,6 +120,7 @@ class OnnxYoloDetector:
         self._session = None
         self._input: str | None = None
         self._imgsz = 640
+        self._dynamic_batch = False
         self._threshold = 0.327  # deepghs threshold.json default; refined below
 
     def load(self) -> None:
@@ -119,6 +129,7 @@ class OnnxYoloDetector:
         self._session = onnx_session(model_file(self.key, "model.onnx"))
         self._input = input_name(self._session)
         shape = self._session.get_inputs()[0].shape  # type: ignore[union-attr]
+        self._dynamic_batch = not (len(shape) >= 1 and isinstance(shape[0], int) and shape[0] == 1)
         if len(shape) >= 4 and isinstance(shape[2], int) and shape[2] > 0:
             self._imgsz = shape[2]
         else:
@@ -150,16 +161,9 @@ class OnnxYoloDetector:
         data = np.transpose(data, (2, 0, 1))[None, ...]  # NCHW
         return data, scale, pad_x, pad_y
 
-    def detect(self, image: Image.Image) -> list[Box]:
-        self.load()
-        data, scale, pad_x, pad_y = self._letterbox(image)
-        out = run_session(self._session, {self._input: data})[0]
-
-        # Ultralytics YOLOv8 ONNX: (1, 4 + n_classes, anchors) - channels first, no
-        # objectness column. Some exports are already (anchors, 4 + n_classes).
-        pred = np.squeeze(out, axis=0) if out.ndim == 3 else out
+    def _decode_pred(self, pred: np.ndarray, scale: float, pad_x: int, pad_y: int) -> list[Box]:
         if pred.ndim != 2:
-            log.warning("Unexpected detector output shape %s", out.shape)
+            log.warning("Unexpected detector output slice shape %s", pred.shape)
             return []
         if pred.shape[0] < pred.shape[1]:
             pred = pred.T  # -> (anchors, 4 + n_classes)
@@ -168,8 +172,7 @@ class OnnxYoloDetector:
             return []
 
         boxes_cxcywh = pred[:, :4]
-        class_scores = pred[:, 4:]
-        scores = class_scores.max(axis=1)
+        scores = pred[:, 4:].max(axis=1)
         keep = np.flatnonzero(
             scores >= max(self._threshold, settings.detector_score_threshold) * 0.5
         )
@@ -182,10 +185,47 @@ class OnnxYoloDetector:
             y1 = (cy + bh / 2 - pad_y) / scale
             raw.append(
                 Box(
-                    int(round(x0)), int(round(y0)), int(round(x1)), int(round(y1)), float(scores[i])
+                    int(round(x0)),
+                    int(round(y0)),
+                    int(round(x1)),
+                    int(round(y1)),
+                    float(scores[i]),
                 )
             )
         return nms(raw, 0.5)
+
+    def detect(self, image: Image.Image) -> list[Box]:
+        self.load()
+        data, scale, pad_x, pad_y = self._letterbox(image)
+        out = run_session(self._session, {self._input: data})[0]
+        pred = np.squeeze(out, axis=0) if out.ndim == 3 else out
+        return self._decode_pred(pred, scale, pad_x, pad_y)
+
+    def detect_batch(self, images: list[Image.Image]) -> list[list[Box]]:
+        if not images:
+            return []
+        self.load()
+        batch_size = settings.effective_detector_batch_size
+        if len(images) == 1 or not self._dynamic_batch or batch_size <= 1:
+            return [self.detect(img) for img in images]
+
+        prepared = [self._letterbox(img) for img in images]
+
+        def _run_chunk(chunk: list[tuple[np.ndarray, float, int, int]]) -> list[list[Box]]:
+            batch = np.concatenate([item[0] for item in chunk], axis=0)
+            out = run_session(self._session, {self._input: batch})[0]
+            if out.ndim == 2:
+                return [self._decode_pred(out, chunk[0][1], chunk[0][2], chunk[0][3])]
+            return [
+                self._decode_pred(out[idx], scale, pad_x, pad_y)
+                for idx, (_arr, scale, pad_x, pad_y) in enumerate(chunk)
+            ]
+
+        return [
+            boxes
+            for chunk_boxes in run_batched_oom_safe(prepared, batch_size, _run_chunk)
+            for boxes in chunk_boxes
+        ]
 
 
 # --------------------------------------------------------------------------- imgutils
@@ -221,6 +261,9 @@ class ImgutilsDetector:
             boxes.append(Box(int(x0), int(y0), int(x1), int(y1), float(score)))
         return boxes
 
+    def detect_batch(self, images: list[Image.Image]) -> list[list[Box]]:
+        return [self.detect(img) for img in images]
+
 
 # --------------------------------------------------------------------------- fallback
 
@@ -238,6 +281,9 @@ class WholeImageDetector:
     def detect(self, image: Image.Image) -> list[Box]:
         w, h = image.size
         return [Box(0, 0, w, h, 1.0)]
+
+    def detect_batch(self, images: list[Image.Image]) -> list[list[Box]]:
+        return [self.detect(img) for img in images]
 
 
 # --------------------------------------------------------------------------- factory

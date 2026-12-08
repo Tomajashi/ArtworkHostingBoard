@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from .. import overrides
 from ..db import SessionLocal, engine, get_session
 from ..enums import JobStatus, JobType, TagCategory
-from ..ml.store import REGISTRY, delete_model, disk_usage, registry_summary
+from ..ml.store import REGISTRY, delete_model, disk_usage, gpu_hardware_info, registry_summary
 from ..models import ArtistRule, Cluster, Detection, Image, Job, SettingKV, Stats, Tag
 from ..overrides import BOOL_KEYS, CHOICE_KEYS, DEFAULTS, NUMERIC_KEYS
 from ..pipeline import queue
@@ -897,6 +897,7 @@ def bulk_assign(
 
 @router.get("/api/system/info")
 def system_info(session: Db, user: Annotated[Any, Depends(current_user)]) -> dict[str, Any]:
+    overrides.refresh_overrides_if_stale(session)
     return {
         "version": VERSION,
         "user": user.name,
@@ -913,6 +914,7 @@ def system_info(session: Db, user: Annotated[Any, Depends(current_user)]) -> dic
         "library_readable": _library_readable(),
         "warnings": _config_warnings(),
         "gpu": settings.use_gpu,
+        "gpu_info": gpu_hardware_info(),
         "providers": list(settings.onnx_providers),
         "models": {key: getattr(settings, key) for key in overrides.MODEL_KEYS},
         "worker": {

@@ -18,7 +18,7 @@ import numpy as np
 from PIL import Image
 
 from app.enums import TagCategory
-from app.ml.store import input_name, model_file, onnx_session, run_session
+from app.ml.store import input_name, model_file, onnx_session, run_batched_oom_safe, run_session
 from app.settings import settings
 
 log = logging.getLogger(__name__)
@@ -128,17 +128,15 @@ class Wd14Tagger:
         if not images:
             return []
         self.load()
-        chunks = []
-        size = max(1, settings.tagger_batch_size)
-        for start in range(0, len(images), size):
+
+        def _run_chunk(chunk: list[Image.Image | np.ndarray]) -> np.ndarray:
             batch = np.stack(
-                [
-                    img if isinstance(img, np.ndarray) else self.preprocess(img)
-                    for img in images[start : start + size]
-                ]
+                [img if isinstance(img, np.ndarray) else self.preprocess(img) for img in chunk]
             )
             outputs: list[Any] = run_session(self._session, {self._input: batch.astype(np.float32)})
-            chunks.append(np.asarray(outputs[0]).reshape(len(batch), -1))
+            return np.asarray(outputs[0]).reshape(len(chunk), -1)
+
+        chunks = run_batched_oom_safe(images, settings.effective_tagger_batch_size, _run_chunk)
         scores = np.concatenate(chunks, axis=0)
 
         vocab = self._vocab
