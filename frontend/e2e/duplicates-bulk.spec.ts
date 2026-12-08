@@ -20,7 +20,7 @@ async function duplicates(page: Page, state: MockState, kind: string) {
     const body = route.request().postDataJSON();
     state.calls.push({ method: "POST", path: "/api/duplicates/resolve", body });
     groups = groups.filter((g) => !g.items.some((m) => m.id === body.keep));
-    return route.fulfill({ contentType: "application/json", body: JSON.stringify({ trashed_images: body.trash_images.length, merged_tags: 0, trashed_paths: 0, errors: [] }) });
+    return route.fulfill({ contentType: "application/json", body: JSON.stringify({ queued: true, job: 100 + body.keep, worker_online: true }) });
   });
   await page.route("**/api/duplicates/summary**", (route) =>
     route.fulfill({ contentType: "application/json", body: JSON.stringify({ kind, groups: 37, versions: 51, delete: ON }) }),
@@ -45,7 +45,7 @@ test("variants: select all, then delete the selection across groups", async ({ p
 
   page.once("dialog", (d) => void d.accept());
   await bar.getByRole("button", { name: "Delete selected (3 in 2 groups)" }).click();
-  await expect(page.getByRole("status")).toContainText("Moved 3 version(s) to the trash");
+  await expect(page.getByRole("status")).toContainText("Moving 3 version(s) to the trash in the background");
   const calls = state.calls.filter((c) => c.path === "/api/duplicates/resolve").map((c) => c.body);
   expect(calls).toEqual([
     { keep: 1, trash_images: [2, 3], merge_metadata: true },

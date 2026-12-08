@@ -31,7 +31,9 @@ from .handlers import StageError, handler_for, reset_models
 log = logging.getLogger(__name__)
 
 # Job types that never read the pictures: the only ones that run while the NAS is offline.
-OFFLINE_SAFE = frozenset({JobType.stats, JobType.cluster, JobType.assign, JobType.calibrate})
+OFFLINE_SAFE = frozenset(
+    {JobType.stats, JobType.cluster, JobType.assign, JobType.calibrate, JobType.gc}
+)
 
 IDLE_FLOOR = 1.0
 IDLE_CEILING = 20.0
@@ -152,6 +154,7 @@ def schedule_periodic(session) -> None:
     # worker threads one scans while the others keep the GPU busy.
     _schedule(session, JobType.scan, settings.scan_interval_minutes, priority=25, key="scan")
     _schedule(session, JobType.stats, STATS_INTERVAL_MINUTES, priority=95, key="stats")
+    _schedule(session, JobType.gc, settings.gc_interval_minutes, priority=90, key="gc")
     if pending_count(session) >= settings.cluster_min_size:
         _schedule(
             session,
@@ -167,8 +170,15 @@ def schedule_periodic(session) -> None:
 
 
 class Worker:
-    def __init__(self, *, types: Sequence[JobType] | None = None, name: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        types: Sequence[JobType] | None = None,
+        name: str | None = None,
+        ignore_pause: bool = False,
+    ) -> None:
         self.types = list(types) if types else None
+        self.ignore_pause = ignore_pause
         self.name = name or f"worker-{os.getpid()}"
         self._stop = threading.Event()
         self._model_keys: tuple[str, ...] | None = None
@@ -197,7 +207,7 @@ class Worker:
         """Process at most one job. Returns True if work was found."""
         session = SessionLocal()
         try:
-            if worker_paused(session):
+            if not self.ignore_pause and worker_paused(session):
                 return False
             types = self.claimable()
             if types is not None and not types:
@@ -345,10 +355,14 @@ def build_workers(types: Sequence[JobType] | None, count: int) -> list[Worker]:
     queue behind a tagging backlog, never hold an ONNX loop, and run one at a time.
     """
     wanted = list(types) if types else list(JobType)
-    pipeline = [t for t in wanted if t != JobType.saucenao]
+    pipeline = [t for t in wanted if t not in (JobType.saucenao, JobType.delete)]
     workers = [Worker(types=pipeline, name=f"worker-{i}") for i in range(count)] if pipeline else []
     if JobType.saucenao in wanted:
         workers.append(Worker(types=[JobType.saucenao], name="worker-saucenao"))
+    if JobType.delete in wanted:
+        # Someone is waiting for a delete: it never queues behind a scan or tagging, runs
+        # one at a time in the order asked, and also while the queue is paused.
+        workers.append(Worker(types=[JobType.delete], name="worker-delete", ignore_pause=True))
     return workers
 
 

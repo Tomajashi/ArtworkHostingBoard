@@ -61,6 +61,8 @@ class Image(Base):
         # keyset pagination: every sort is (column, id)
         Index("ix_images_mtime_id", "file_mtime", "id"),
         Index("ix_images_size_id", "size_bytes", "id"),
+        Index("ix_images_width_id", "width", "id"),
+        Index("ix_images_primary_path_id", "primary_path", "id"),
     )
 
     id: Mapped[int] = mapped_column(BigIntPK, primary_key=True)
@@ -79,6 +81,8 @@ class Image(Base):
     )
     # newest mtime across the image's paths, denormalised so sort:newest is an index scan
     file_mtime: Mapped[float] = mapped_column(Float, default=0.0)
+    # lexicographically first live path, denormalised so sort:name / sort:path is an index scan
+    primary_path: Mapped[str | None] = mapped_column(String(1024))
 
     # WD14 rating scores, kept denormalised for fast rating filtering
     rating_general: Mapped[float] = mapped_column(Float, default=0.0)
@@ -301,6 +305,7 @@ class Detection(Base):
     __table_args__ = (
         Index("ix_detections_status_cluster", "status", "cluster_id"),
         Index("ix_detections_char", "character_tag_id"),
+        Index("ix_detections_unclustered", "clustered_at", "id"),
         # pgvector HNSW for "visually similar" and candidate retrieval (spec section 4)
         Index(
             "ix_detections_embedding_hnsw",
@@ -338,6 +343,7 @@ class Detection(Base):
     confidence: Mapped[float] = mapped_column(Float, default=0.0)
     weak_label: Mapped[str | None] = mapped_column(String(256))
     embed_model: Mapped[str] = mapped_column(String(64), default="")
+    clustered_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -353,6 +359,7 @@ class Job(Base):
     __tablename__ = "jobs"
     __table_args__ = (
         Index("ix_jobs_claim", "status", "run_after", "priority"),
+        Index("ix_jobs_eta", "type", "status", "finished_at"),
         Index(
             "uq_jobs_dedupe",
             "dedupe_key",

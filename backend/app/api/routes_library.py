@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import logging
+import os
+import time
+from contextlib import suppress
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
@@ -11,7 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.orm import Session, selectinload
 
-from ..db import get_session
+from ..db import SessionLocal, get_session
 from ..enums import JobType, PathFlag, TagCategory, TagStatus
 from ..models import (
     Collection,
@@ -197,8 +200,20 @@ def search(
         )
         rows = session.execute(stmt.limit(page_size + 1)).all()
         # Counting is the expensive half of a search; later pages reuse the first total.
+        # Cap automatic first-page counts at 10k so 500k-image libraries stay fast; callers
+        # passing ``with_total=true`` explicitly still receive an exact count.
         want_total = with_total if with_total is not None else cursor is None
-        total = count_matches(session, parsed, rating_max=ceiling) if want_total else -1
+        count_exact = want_total
+        if want_total:
+            cap = None if with_total is True else 10_000
+            raw_total = count_matches(session, parsed, rating_max=ceiling, cap=cap)
+            if cap is not None and raw_total > cap:
+                total = cap
+                count_exact = False
+            else:
+                total = raw_total
+        else:
+            total = -1
     except QueryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -213,7 +228,7 @@ def search(
         query=q,
         parsed_warnings=list(dict.fromkeys(parsed.warnings)),
         total=total,
-        count_exact=want_total,
+        count_exact=count_exact,
         items=with_series(session, [image_out(row[0]) for row in page]),
         next_cursor=next_cursor,
         limit=page_size,
@@ -522,6 +537,13 @@ def gone_or_offline(exc: Exception) -> HTTPException:
     return HTTPException(status_code=410, detail=str(exc))
 
 
+def _touch_preview(path) -> None:
+    """Keep recently viewed previews hot for LRU cache eviction without every-hit writes."""
+    with suppress(OSError):
+        if (time.time() - path.stat().st_mtime) >= 3600:
+            os.utime(path, None)
+
+
 def thumb_response(session: Session, image_id: int, size: int) -> FileResponse:
     path = thumbs.thumb_path(image_id, size)
     if not path.is_file():
@@ -532,6 +554,8 @@ def thumb_response(session: Session, image_id: int, size: int) -> FileResponse:
             raise gone_or_offline(exc) from exc
         except OSError as exc:
             raise HTTPException(status_code=500, detail=f"thumbnail failed: {exc}") from exc
+    elif size == settings.preview_size and size != settings.thumb_size:
+        _touch_preview(path)
     if not path.is_file():
         raise HTTPException(status_code=404, detail="thumbnail unavailable")
     return FileResponse(path, media_type="image/jpeg", headers=CACHE_IMMUTABLE)
@@ -598,8 +622,10 @@ def file_response(session: Session, image_id: int, *, inline: bool) -> FileRespo
 
 
 @router.get("/api/images/{image_id}/file")
-def image_file(session: Db, image_id: int, download: Annotated[bool, Query()] = False):
-    return file_response(session, image_id, inline=not download)
+def image_file(image_id: int, download: Annotated[bool, Query()] = False):
+    """Resolve path in a short DB session so streaming large files never pins a pool slot."""
+    with SessionLocal() as session:
+        return file_response(session, image_id, inline=not download)
 
 
 # --------------------------------------------------------------------------- collections

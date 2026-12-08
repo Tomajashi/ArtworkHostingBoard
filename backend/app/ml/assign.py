@@ -209,17 +209,37 @@ def assign_pending(
     last_id = int(rows[-1][0])
 
     feats = np.asarray([r[1] for r in rows], dtype=np.float32)
-    # One matrix for all targets x all detections: the metric head is batched, and cosine is
-    # a single matmul. Much faster than per-detection calls.
     target_feats = np.asarray([t.centroid for t in targets], dtype=np.float32)
+    norm_t = target_feats / (np.linalg.norm(target_feats, axis=1, keepdims=True) + 1e-9)
+    norm_f = feats / (np.linalg.norm(feats, axis=1, keepdims=True) + 1e-9)
+    cos_dist = 1.0 - (norm_t @ norm_f.T)  # (C, B), lower is better
+
     if use_diff:
-        matrix = embedder.differences(np.vstack([target_feats, feats]))[
-            : len(targets), len(targets) :
-        ]
+        if len(targets) <= 64:
+            matrix = embedder.differences(np.vstack([target_feats, feats]))[
+                : len(targets), len(targets) :
+            ]
+        else:
+            # Pre-filter top-M cosine candidates per detection so CCIP metric-head cost stays
+            # bounded even with thousands of named characters.
+            top_m = min(16, len(targets))
+            top_idx = np.argpartition(cos_dist, top_m - 1, axis=0)[:top_m, :]
+            unique_cands = np.unique(top_idx)
+            matrix = np.full((len(targets), len(rows)), np.inf, dtype=np.float32)
+            if len(unique_cands) <= 256:
+                sub = embedder.differences(np.vstack([target_feats[unique_cands], feats]))[
+                    : len(unique_cands), len(unique_cands) :
+                ]
+                matrix[unique_cands, :] = sub
+            else:
+                for i in range(len(rows)):
+                    cands = top_idx[:, i]
+                    sub = embedder.differences(np.vstack([target_feats[cands], feats[i : i + 1]]))[
+                        : len(cands), len(cands)
+                    ]
+                    matrix[cands, i] = sub
     else:
-        norm_t = target_feats / (np.linalg.norm(target_feats, axis=1, keepdims=True) + 1e-9)
-        norm_f = feats / (np.linalg.norm(feats, axis=1, keepdims=True) + 1e-9)
-        matrix = 1.0 - (norm_t @ norm_f.T)  # cosine distance, so lower is better
+        matrix = cos_dist
 
     rejected = rejected_pairs(session, [r[3] for r in rows])
     touched_images: set[int] = set()

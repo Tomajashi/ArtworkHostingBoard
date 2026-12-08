@@ -119,10 +119,12 @@ if ($source -eq "bind") {
     if ($source -eq "smb") {
         $password = Get-Wanted "SMB_PASSWORD"
         if ($password.Contains(",")) { throw "the SMB password contains a comma, which Docker's CIFS options cannot carry" }
-        $opts = "addr=$hostName,username=$(Get-Wanted 'SMB_USERNAME'),password=$password,vers=$(Get-Wanted 'SMB_VERSION'),ro,iocharset=utf8,noserverino"
+        $mode = if ((Get-Wanted "LIBRARY_MODE") -eq "rw") { "rw" } else { "ro" }
+        $opts = "addr=$hostName,username=$(Get-Wanted 'SMB_USERNAME'),password=$password,vers=$(Get-Wanted 'SMB_VERSION'),$mode,iocharset=utf8,noserverino"
         Invoke-Docker volume create --driver local --opt type=cifs --opt "device=//$hostName/$(Get-Wanted 'SMB_SHARE')" --opt "o=$opts" $probe | Out-Null
     } else {
-        $opts = "addr=$hostName,nfsvers=$(Get-Wanted 'NFS_VERSION'),ro,soft,timeo=150,retrans=3"
+        $mode = if ((Get-Wanted "LIBRARY_MODE") -eq "rw") { "rw" } else { "ro" }
+        $opts = "addr=$hostName,nfsvers=$(Get-Wanted 'NFS_VERSION'),$mode,soft,timeo=150,retrans=3"
         Invoke-Docker volume create --driver local --opt type=nfs --opt "device=:$(Get-Wanted 'NFS_EXPORT')" --opt "o=$opts" $probe | Out-Null
     }
     try {

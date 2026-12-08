@@ -299,6 +299,28 @@ def _classify_batch(
     ]
 
 
+MAX_COMPONENT_IN_MEMORY = 1024
+
+
+def _bound_components(
+    components: Iterable[list[int]], hashes: dict[int, int], max_distance: int
+) -> Iterator[list[int]]:
+    """Keep single-linkage pHash components bounded in RAM by tightening distance on huge ones."""
+    for component in components:
+        if len(component) <= MAX_COMPONENT_IN_MEMORY or max_distance <= 1:
+            if len(component) <= MAX_COMPONENT_IN_MEMORY:
+                yield component
+            else:
+                for i in range(0, len(component), MAX_COMPONENT_IN_MEMORY):
+                    chunk = component[i : i + MAX_COMPONENT_IN_MEMORY]
+                    if len(chunk) > 1:
+                        yield chunk
+            continue
+        sub_pairs = [(i, hashes[i]) for i in component]
+        tighter = near_duplicate_groups(sub_pairs, max_distance - 1)
+        yield from _bound_components(tighter, hashes, max_distance - 1)
+
+
 def classify_components(
     components: Iterable[list[int]],
     hashes: dict[int, int],
@@ -308,7 +330,7 @@ def classify_components(
     """Same-image groups and variant groups of every pHash candidate component, in order."""
     batch: list[list[int]] = []
     size = 0
-    for component in components:
+    for component in _bound_components(components, hashes, max_distance):
         if batch and size + len(component) > VERIFY_BATCH:
             yield from _classify_batch(batch, hashes, aspects, max_distance)
             batch, size = [], 0

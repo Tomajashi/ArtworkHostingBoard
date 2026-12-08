@@ -194,12 +194,13 @@ def trash_path_row(session: Session, row: ImagePath, now: dt.datetime) -> None:
 
 def _refresh_trashed_state(session: Session, image: Image, now: dt.datetime) -> bool:
     """An image is trashed once none of its paths is still in the library."""
-    live = any(p.flag == PathFlag.ok for p in image.paths)
-    if not live and image.trashed_at is None:
+    live_paths = [p.path for p in image.paths if p.flag == PathFlag.ok]
+    image.primary_path = min(live_paths) if live_paths else None
+    if not live_paths and image.trashed_at is None:
         image.trashed_at = now
         _drop_queued_jobs(session, [image.id])  # its files are gone: tagging would only fail
         return True
-    if live:
+    if live_paths:
         image.trashed_at = None
     return False
 
@@ -285,6 +286,22 @@ def resolve_duplicates(
             result.errors.append(f"{row.path}: {exc}")
     session.flush()
     return result
+
+
+def forget_resolved_group(session: Session, keep: int) -> None:
+    """After a resolve: a kept version with nothing left to compare it with leaves its group."""
+    from sqlalchemy import func
+
+    keeper = session.get(Image, keep)
+    if keeper is None or not keeper.dup_group:
+        return
+    remaining = session.execute(
+        select(func.count())
+        .select_from(Image)
+        .where(Image.dup_group == keeper.dup_group, Image.trashed_at.is_(None))
+    ).scalar_one()
+    if remaining <= 1:
+        keeper.dup_group = None
 
 
 def restore_image(session: Session, image: Image) -> int:

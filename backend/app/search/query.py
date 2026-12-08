@@ -94,7 +94,6 @@ FIELDS = {
 
 _COMPARATORS = (">=", "<=", ">", "<", "=")
 _SIZE_RE = re.compile(r"^(\d+)\s*[xX*]\s*(\d+)$")
-_TOKEN_RE = re.compile(r"\(|\)|[^\s()]+")
 
 
 class QueryError(ValueError):
@@ -133,16 +132,38 @@ def normalize_rating(value: str) -> str:
 
 
 def tokenize(text: str) -> list[str]:
-    """Split on whitespace, keeping parentheses as their own tokens.
+    """Split on whitespace; parentheses at the edges of a word open and close groups.
 
-    ``-(a or b)`` therefore yields ``-``, ``(``, ``a`` ... and a leading ``-`` token negates
-    whatever clause comes next.
+    ``-(a or b)`` yields ``-``, ``(``, ``a`` ... and a leading ``-`` token negates whatever
+    clause comes next. Parentheses *inside* a word belong to the tag: Danbooru character
+    names are ``rem_(re:zero)``, and splitting those made every such character
+    unsearchable. A trailing ``)`` closes a group only when the word has no ``(`` of its
+    own to pair it with, so ``(rem_(re:zero) or ram_(re:zero))`` reads as intended.
     """
-    return _TOKEN_RE.findall(text or "")
+    tokens: list[str] = []
+    for word in (text or "").split():
+        while True:
+            if word.startswith("("):
+                tokens.append("(")
+                word = word[1:]
+            elif word.startswith("-("):
+                tokens.append("-")
+                word = word[1:]
+            else:
+                break
+        closing = 0
+        while word.endswith(")") and word.count(")") > word.count("("):
+            word = word[:-1]
+            closing += 1
+        if word:
+            tokens.append(word)
+        tokens.extend(")" * closing)
+    return tokens
 
 
 def _split_field(token: str) -> tuple[str | None, str]:
-    if ":" not in token:
+    # A leading colon is an emoticon tag (":d", ":3"), not an empty field name.
+    if ":" not in token or token.startswith(":"):
         return None, token
     field_name, _, value = token.partition(":")
     return field_name.lower(), value
@@ -214,10 +235,9 @@ def parse_query(text: str) -> ParsedQuery:
 
         field_name, value = _split_field(body)
         if field_name and field_name not in FIELDS:
-            # "foo:bar" where foo isn't a field is still a valid tag name in many galleries;
-            # keep it as a literal tag rather than erroring.
-            parsed.warnings.append(f"Unknown field '{field_name}:' treated as tag '{body}'")
-            stack[-1].append(Term(token, None, body.replace(":", "_"), negated))
+            # "foo:bar" where foo isn't a field is a tag name: "re:zero", "rem_(re:zero)".
+            # Keep it verbatim; resolve_tag also tries the underscore spelling.
+            stack[-1].append(Term(token, None, body, negated))
             continue
         if field_name == "sort":
             parsed.sort = value.lower()
@@ -347,6 +367,8 @@ def resolve_tag(session: Session, name: str, category: TagCategory | None = None
     """Resolve a query term to tag ids, following aliases, merges, implications and series."""
     needle = name.lower().replace(" ", "_")
     tag = _lookup(session, needle, category)
+    if tag is None and ":" in needle:
+        tag = _lookup(session, needle.replace(":", "_"), category)
 
     # Merged tags redirect to their survivor.
     seen: set[int] = set()
@@ -675,9 +697,10 @@ def build_filters(session: Session, parsed: ParsedQuery, *, rating_max: str | No
 
 # --------------------------------------------------------------------------- sorting / cursors
 
-# Sorting by path needs the image's current path, which lives in image_paths. A correlated
-# scalar subquery keeps that an orderable expression rather than a row-multiplying join.
+# Sorting by path uses the denormalised ``images.primary_path`` index, falling back to
+# the scalar subquery only when a row has not been backfilled yet.
 _first_path = func.coalesce(
+    Image.primary_path,
     select(func.min(ImagePath.path))
     .where(ImagePath.image_id == Image.id)
     .correlate(Image)
@@ -816,8 +839,20 @@ def search_statement(
     return apply_sort(stmt, parsed)
 
 
-def count_matches(session: Session, parsed: ParsedQuery, *, rating_max: str | None = None) -> int:
+def count_matches(
+    session: Session,
+    parsed: ParsedQuery,
+    *,
+    rating_max: str | None = None,
+    cap: int | None = None,
+) -> int:
     filters = build_filters(session, parsed, rating_max=rating_max)
+    if cap is not None:
+        inner = select(Image.id)
+        if filters:
+            inner = inner.where(and_(*filters))
+        inner = inner.limit(cap + 1).subquery()
+        return int(session.execute(select(func.count()).select_from(inner)).scalar_one())
     stmt = select(func.count()).select_from(Image)
     if filters:
         stmt = stmt.where(and_(*filters))

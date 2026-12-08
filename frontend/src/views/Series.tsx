@@ -1,9 +1,10 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { api, del, ImageItem, patch, post, put, ratingAbove, SeriesDetail, SeriesListPage, thumbUrl } from "../api";
+import { api, del, ImageItem, patch, post, previewUrl, put, ratingAbove, SeriesDetail, SeriesListPage, thumbUrl } from "../api";
 import { DeleteDialog } from "../components/DeleteDialog";
 import { FindSourcesButton } from "../components/SauceNao";
 import { useNotice } from "../notice";
+import { noShiftTextSelect, useRangeSelect } from "../rangeSelect";
 import { href, navigate } from "../router";
 import { useSafeMode } from "../safe";
 
@@ -157,11 +158,12 @@ function PagePicker({
                 return;
               }
               if (event.shiftKey && anchor.current !== null) {
+                // the run takes the anchor's state (rangePick's rule); the anchor stays
                 const run = ids.slice(Math.min(anchor.current, index), Math.max(anchor.current, index) + 1);
-                onPick(setAll(picked, run, !on));
-              } else {
-                onPick(toggled(picked, image.id));
+                onPick(setAll(picked, run, picked.has(ids[anchor.current])));
+                return;
               }
+              onPick(toggled(picked, image.id));
               anchor.current = index;
             }}
           >
@@ -196,6 +198,7 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
   const [picked, setPicked] = useState<Set<number>>(new Set()); // ticked pages
   const [deleting, setDeleting] = useState<number[] | null>(null);
   const series = useQuery({ queryKey: key, queryFn: () => api<SeriesDetail>(`/api/series/${id}`) });
+  const pickPage = useRangeSelect(series.data?.images.map((image) => image.id) ?? [], picked, setPicked);
 
   const show = (data: SeriesDetail) => {
     qc.setQueryData(key, data);
@@ -255,7 +258,7 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
   });
 
   const d = series.data;
-  if (!d) return <section className="content">{series.isError ? <p className="error">{series.error.message}</p> : "Loading…"}</section>;
+  if (!d) return <section className="content">{series.isError ? <p className="error">{series.error.message}</p> : <p className="muted">Loading…</p>}</section>;
   const ids = d.images.map((image) => image.id);
   const covered = (image: ImageItem) => safe.enabled && ratingAbove(image.rating, safe.ceiling) && !revealed.has(image.id);
   const move = (imageId: number, to: number) => {
@@ -348,7 +351,7 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
                   onClick={() => (hidden ? setRevealed(new Set([...revealed, image.id])) : onOpen(image.id, ids))}
                 >
                   <img
-                    src={thumbUrl(image.id, 1280)}
+                    src={previewUrl(image.id)}
                     alt={`Page ${index + 1}`}
                     loading="lazy"
                     className={hidden ? "blurred" : ""}
@@ -362,7 +365,8 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
                     role="checkbox"
                     aria-checked={picked.has(image.id)}
                     aria-label={`Select page ${index + 1}`}
-                    onClick={() => setPicked(toggled(picked, image.id))}
+                    onMouseDown={noShiftTextSelect}
+                    onClick={(event) => pickPage(image.id, event.shiftKey)}
                   >
                     {picked.has(image.id) ? "✓" : ""}
                   </button>
@@ -551,6 +555,7 @@ export function SeriesList() {
   });
   const items = list.data?.pages.flatMap((p) => p.items) ?? [];
   const total = list.data?.pages[0]?.total;
+  const pick = useRangeSelect(items.map((s) => s.id), selected, setSelected);
   return (
     <section className="content">
       <div className="section-heading">
@@ -583,7 +588,7 @@ export function SeriesList() {
           <p>Pictures named like <code>12345_p0</code>, <code>page 01</code> or with gallery-dl sidecars are linked after a scan.</p>
         </div>
       )}
-      <div className="simple-grid series-grid">
+      <div className="simple-grid series-grid" onMouseDown={noShiftTextSelect}>
         {items.map((s) => {
           const cover = s.cover;
           const hidden = cover && safe.enabled && ratingAbove(cover.rating, safe.ceiling);
@@ -594,9 +599,9 @@ export function SeriesList() {
                 href={href("series", String(s.id))}
                 title={s.title}
                 onClick={(e) => {
-                  if (selected.size || e.ctrlKey || e.metaKey) {
+                  if (selected.size || e.ctrlKey || e.metaKey || e.shiftKey) {
                     e.preventDefault(); // while selecting, a click ticks instead of opening
-                    setSelected(toggled(selected, s.id));
+                    pick(s.id, e.shiftKey);
                   }
                 }}
               >
@@ -618,7 +623,7 @@ export function SeriesList() {
                 role="checkbox"
                 aria-checked={selected.has(s.id)}
                 aria-label={`Select series ${s.title}`}
-                onClick={() => setSelected(toggled(selected, s.id))}
+                onClick={(e) => pick(s.id, e.shiftKey)}
               >
                 {selected.has(s.id) ? "✓" : ""}
               </button>

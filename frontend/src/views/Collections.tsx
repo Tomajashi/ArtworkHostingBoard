@@ -1,12 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, del, ImageItem, thumbUrl } from "../api";
-import { href, searchFor } from "../router";
+import { api, del, ImageItem, ratingAbove, thumbUrl } from "../api";
+import { href } from "../router";
+import { useSafeMode } from "../safe";
 
 type Collection = { id: number; name: string; description: string | null; image_count: number };
 type Saved = { id: number; name: string; query: string };
 
 export function Collections({ id, onOpen }: { id: string; onOpen: (id: number, ids: number[]) => void }) {
   const qc = useQueryClient();
+  const safe = useSafeMode();
   const collections = useQuery({ queryKey: ["collections"], queryFn: () => api<Collection[]>("/api/collections") });
   const saved = useQuery({ queryKey: ["saved"], queryFn: () => api<Saved[]>("/api/saved-searches") });
   const images = useQuery({
@@ -40,7 +42,7 @@ export function Collections({ id, onOpen }: { id: string; onOpen: (id: number, i
               <div key={c.id} className="list-row">
                 <a href={href("collections", String(c.id))}>{c.name}</a>
                 <span className="muted">{c.image_count}</span>
-                <button className="link" onClick={() => window.confirm(`Delete collection "${c.name}"? Images are not touched.`) && removeCollection.mutate(c.id)}>
+                <button className="link danger" onClick={() => window.confirm(`Delete collection "${c.name}"? Images are not touched.`) && removeCollection.mutate(c.id)}>
                   delete
                 </button>
               </div>
@@ -51,11 +53,11 @@ export function Collections({ id, onOpen }: { id: string; onOpen: (id: number, i
             <h2>Saved searches</h2>
             {saved.data?.map((s) => (
               <div key={s.id} className="list-row">
-                <a href="#" onClick={(e) => { e.preventDefault(); searchFor(s.query); }}>
+                <a href={href("library", "", { q: s.query })}>
                   {s.name}
                 </a>
                 <code className="muted">{s.query}</code>
-                <button className="link" onClick={() => removeSaved.mutate(s.id)}>
+                <button className="link danger" onClick={() => removeSaved.mutate(s.id)}>
                   delete
                 </button>
               </div>
@@ -70,11 +72,17 @@ export function Collections({ id, onOpen }: { id: string; onOpen: (id: number, i
             ‹ All collections
           </a>
           <div className="simple-grid">
-            {images.data?.map((img) => (
-              <button key={img.id} className="art-card" onClick={() => onOpen(img.id, images.data!.map((i) => i.id))}>
-                <img loading="lazy" src={thumbUrl(img.id)} alt="" />
-              </button>
-            ))}
+            {(images.data ?? [])
+              .filter((img) => !(safe.enabled && safe.style === "hide" && ratingAbove(img.rating, safe.ceiling)))
+              .map((img, _idx, visible) => {
+                const blurred = safe.enabled && safe.style === "blur" && ratingAbove(img.rating, safe.ceiling);
+                return (
+                  <button key={img.id} className="art-card" onClick={() => onOpen(img.id, visible.map((i) => i.id))}>
+                    <img loading="lazy" src={thumbUrl(img.id)} alt="" className={blurred ? "blurred" : ""} />
+                    {blurred && <span className="blur-cover">{img.rating}</span>}
+                  </button>
+                );
+              })}
           </div>
         </>
       )}

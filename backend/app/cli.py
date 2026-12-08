@@ -195,6 +195,23 @@ def duplicates_command(
     _echo({"groups": groups})
 
 
+@app.command("gc")
+def gc_command(
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Report what would be removed without deleting anything."
+    ),
+) -> None:
+    """Clean orphaned thumbnails, detection crops, excess previews, and stale temps."""
+    from .overrides import apply_overrides
+    from .pipeline.gc import collect_garbage
+
+    init_db()
+    with session_scope() as session:
+        apply_overrides(session)
+        stats = collect_garbage(session, dry_run=dry_run)
+    _echo({"dry_run": dry_run, **stats.to_dict()})
+
+
 @app.command("doctor")
 def doctor_command(
     sample: int = typer.Option(20, min=0, max=500, help="Files to read for a speed test."),

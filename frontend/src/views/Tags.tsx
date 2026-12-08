@@ -1,23 +1,32 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Fragment, useState } from "react";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Fragment, useDeferredValue, useState } from "react";
 import { api, post, pretty, TagRow } from "../api";
 import { TagInput } from "../components/TagInput";
 import { useNotice } from "../notice";
-import { searchFor } from "../router";
+import { href } from "../router";
 
 /** Tag management: rename, merge, aliases, implications, series (spec section 7). */
 export function Tags() {
   const [q, setQ] = useState("");
+  const deferredQ = useDeferredValue(q);
   const [category, setCategory] = useState("");
   const [sort, setSort] = useState("count");
   const [open, setOpen] = useState<number | null>(null);
-  const tags = useQuery({
-    queryKey: ["tags", q, category, sort],
-    queryFn: () =>
-      api<{ total: number; items: TagRow[] }>(
-        `/api/tags?limit=200&sort=${sort}&q=${encodeURIComponent(q)}${category ? `&category=${category}` : ""}`,
+  const PAGE = 200;
+  const tags = useInfiniteQuery({
+    queryKey: ["tags", deferredQ, category, sort],
+    queryFn: ({ pageParam }) =>
+      api<{ total: number; offset: number; items: TagRow[] }>(
+        `/api/tags?limit=${PAGE}&offset=${pageParam}&sort=${sort}&q=${encodeURIComponent(deferredQ)}${category ? `&category=${category}` : ""}`,
       ),
+    initialPageParam: 0,
+    getNextPageParam: (last) => {
+      const next = (last.offset ?? 0) + last.items.length;
+      return next < last.total ? next : undefined;
+    },
   });
+  const total = tags.data?.pages[0]?.total;
+  const items = tags.data?.pages.flatMap((p) => p.items) ?? [];
   return (
     <section className="content">
       <div className="section-heading">
@@ -40,7 +49,7 @@ export function Tags() {
           <option value="name">name</option>
         </select>
         <span className="spacer" />
-        <span className="count-pill">{tags.data?.total ?? "…"} tags</span>
+        <span className="count-pill">{total ?? "…"} tags</span>
       </div>
       <table className="tag-table">
         <thead>
@@ -52,11 +61,11 @@ export function Tags() {
           </tr>
         </thead>
         <tbody>
-          {tags.data?.items.map((t) => (
+          {items.map((t) => (
             <Fragment key={t.id}>
               <tr className={open === t.id ? "open" : ""}>
                 <td>
-                  <a href="#" onClick={(e) => { e.preventDefault(); searchFor(["character", "artist", "series"].includes(t.category) ? `${t.category}:${t.name}` : t.name); }}>
+                  <a href={href("library", "", { q: ["character", "artist", "series"].includes(t.category) ? `${t.category}:${t.name}` : t.name })}>
                     <i className={`dot cat-${t.category}`} /> {pretty(t.name)}
                   </a>
                 </td>
@@ -79,6 +88,13 @@ export function Tags() {
           ))}
         </tbody>
       </table>
+      {tags.hasNextPage && (
+        <div className="center">
+          <button className="secondary" disabled={tags.isFetchingNextPage} onClick={() => void tags.fetchNextPage()}>
+            {tags.isFetchingNextPage ? "Loading…" : "Show more tags"}
+          </button>
+        </div>
+      )}
     </section>
   );
 }

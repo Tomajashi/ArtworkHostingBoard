@@ -1,10 +1,12 @@
 import { InfiniteData, QueryClient, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useDeferredValue, useEffect, useRef, useState } from "react";
 import { api, Character, ClusterDetail, ClusterItem, cropUrl, ImageItem, InboxItem, Job, post, pretty, ratingAbove, thumbUrl } from "../api";
 import { DeleteDialog } from "../components/DeleteDialog";
+import { useModalFocusTrap } from "../components/Modal";
 import { FindSourcesButton } from "../components/SauceNao";
 import { TagInput } from "../components/TagInput";
 import { useNotice } from "../notice";
+import { noShiftTextSelect, useRangeSelect } from "../rangeSelect";
 import { useSafeMode } from "../safe";
 import { href, navigate, searchFor } from "../router";
 
@@ -88,17 +90,26 @@ export function Characters({ tab, onOpen }: { tab: string; onOpen: (id: number) 
 
 function ClusterList({ state, onOpen }: { state: "new" | "ignored"; onOpen: (id: number) => void }) {
   const [q, setQ] = useState("");
+  const deferredQ = useDeferredValue(q);
   const [minSize, setMinSize] = useState<number | null>(null);
   const [open, setOpen] = useState<number | null>(null);
   const notice = useNotice();
   const invalidate = useInvalidate();
-  const clusters = useQuery({
-    queryKey: ["clusters", state, q, minSize],
-    queryFn: () =>
-      api<{ total: number; min_size: number; items: ClusterItem[] }>(
-        `/api/clusters?state=${state}&limit=60&q=${encodeURIComponent(q)}${minSize ? `&min_size=${minSize}` : ""}`,
+  const PAGE = 60;
+  const clusters = useInfiniteQuery({
+    queryKey: ["clusters", state, deferredQ, minSize],
+    queryFn: ({ pageParam }) =>
+      api<{ total: number; offset: number; min_size: number; items: ClusterItem[] }>(
+        `/api/clusters?state=${state}&limit=${PAGE}&offset=${pageParam}&q=${encodeURIComponent(deferredQ)}${minSize ? `&min_size=${minSize}` : ""}`,
       ),
+    initialPageParam: 0,
+    getNextPageParam: (last) => {
+      const next = (last.offset ?? 0) + last.items.length;
+      return next < last.total ? next : undefined;
+    },
   });
+  const firstPage = clusters.data?.pages[0];
+  const allClusters = clusters.data?.pages.flatMap((p) => p.items) ?? [];
   const recluster = useMutation({
     mutationFn: (full: boolean) => post(`/api/characters/recluster?full=${full}`),
     onSuccess: () => notice("Clustering queued; new clusters appear here when the worker finishes."),
@@ -114,7 +125,7 @@ function ClusterList({ state, onOpen }: { state: "new" | "ignored"; onOpen: (id:
             type="number"
             min={1}
             className="num"
-            value={minSize ?? clusters.data?.min_size ?? 3}
+            value={minSize ?? firstPage?.min_size ?? 3}
             onChange={(e) => setMinSize(Number(e.target.value) || 1)}
           />
         </label>
@@ -132,10 +143,10 @@ function ClusterList({ state, onOpen }: { state: "new" | "ignored"; onOpen: (id:
             </button>
           </>
         )}
-        <span className="count-pill">{clusters.data?.total ?? "…"} clusters</span>
+        <span className="count-pill">{firstPage?.total ?? "…"} clusters</span>
       </div>
       {clusters.isError && <p className="error">{clusters.error.message}</p>}
-      {!clusters.isLoading && !clusters.data?.items.length && (
+      {!clusters.isLoading && !allClusters.length && (
         <div className="empty">
           <span>✳</span>
           <h2>{state === "new" ? "Inbox is clear" : "Nothing ignored"}</h2>
@@ -143,10 +154,17 @@ function ClusterList({ state, onOpen }: { state: "new" | "ignored"; onOpen: (id:
         </div>
       )}
       <div className="cluster-list">
-        {clusters.data?.items.map((cluster) => (
+        {allClusters.map((cluster) => (
           <ClusterCard key={cluster.id} cluster={cluster} onExpand={() => setOpen(cluster.id)} onChanged={invalidate} />
         ))}
       </div>
+      {clusters.hasNextPage && (
+        <div className="center">
+          <button className="secondary" disabled={clusters.isFetchingNextPage} onClick={() => void clusters.fetchNextPage()}>
+            {clusters.isFetchingNextPage ? "Loading…" : "Show more clusters"}
+          </button>
+        </div>
+      )}
       {open !== null && <ClusterModal id={open} onClose={() => setOpen(null)} onOpenImage={onOpen} />}
     </>
   );
@@ -275,30 +293,26 @@ function ClusterModal({ id, onClose, onOpenImage }: { id: number; onClose: () =>
     },
     onError: (e) => notice(e.message),
   });
-  const toggle = (d: number) =>
-    setPicked((prev) => {
-      const next = new Set(prev);
-      if (next.has(d)) next.delete(d);
-      else next.add(d);
-      return next;
-    });
+  const dialogRef = useRef<HTMLElement>(null);
+  useModalFocusTrap(dialogRef, onClose);
   const live = detail.data?.detections.filter((d) => d.status !== "rejected" && d.status !== "ignored") ?? [];
+  const pick = useRangeSelect(live.map((d) => d.id), picked, setPicked);
   return (
     <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <section className="panel-modal" role="dialog" aria-label={`Cluster ${id}`}>
+      <section className="panel-modal" ref={dialogRef} role="dialog" aria-modal="true" aria-label={`Cluster ${id}`}>
         <button className="modal-close" onClick={onClose} aria-label="Close">
           ×
         </button>
         <h2>
           Cluster {id} {detail.data?.named_tag ? `· ${pretty(detail.data.named_tag)}` : ""}
         </h2>
-        <p className="muted">Select the crops that do not belong, then move or reject them. Double-click a crop to open its image.</p>
-        <div className="crop-grid">
+        <p className="muted">Select the crops that do not belong (Shift-click selects everything in between), then move or reject them. Double-click a crop to open its image.</p>
+        <div className="crop-grid" onMouseDown={noShiftTextSelect}>
           {live.map((d) => (
             <button
               key={d.id}
               className={`crop${picked.has(d.id) ? " picked" : ""} s-${d.status}`}
-              onClick={() => toggle(d.id)}
+              onClick={(e) => pick(d.id, e.shiftKey)}
               onDoubleClick={() => onOpenImage(d.image_id)}
               title={`${d.status}${d.confidence ? ` · ${(d.confidence * 100).toFixed(0)}%` : ""}`}
             >
@@ -531,19 +545,31 @@ function ReviewCard({
 
 function CharacterList() {
   const [q, setQ] = useState("");
-  const list = useQuery({
-    queryKey: ["characters", q],
-    queryFn: () => api<{ total: number; items: Character[] }>(`/api/characters?limit=120&q=${encodeURIComponent(q)}`),
+  const deferredQ = useDeferredValue(q);
+  const PAGE = 120;
+  const list = useInfiniteQuery({
+    queryKey: ["characters", deferredQ],
+    queryFn: ({ pageParam }) =>
+      api<{ total: number; offset: number; items: Character[] }>(
+        `/api/characters?limit=${PAGE}&offset=${pageParam}&q=${encodeURIComponent(deferredQ)}`,
+      ),
+    initialPageParam: 0,
+    getNextPageParam: (last) => {
+      const next = (last.offset ?? 0) + last.items.length;
+      return next < last.total ? next : undefined;
+    },
   });
+  const total = list.data?.pages[0]?.total;
+  const allCharacters = list.data?.pages.flatMap((p) => p.items) ?? [];
   return (
     <>
       <div className="toolbar">
         <input placeholder="Find a character…" value={q} onChange={(e) => setQ(e.target.value)} />
         <span className="spacer" />
-        <span className="count-pill">{list.data?.total ?? "…"} characters</span>
+        <span className="count-pill">{total ?? "…"} characters</span>
       </div>
       <div className="character-grid">
-        {list.data?.items.map((c) => (
+        {allCharacters.map((c) => (
           <a
             key={c.id}
             className="character-card"
@@ -563,6 +589,13 @@ function CharacterList() {
           </a>
         ))}
       </div>
+      {list.hasNextPage && (
+        <div className="center">
+          <button className="secondary" disabled={list.isFetchingNextPage} onClick={() => void list.fetchNextPage()}>
+            {list.isFetchingNextPage ? "Loading…" : "Show more characters"}
+          </button>
+        </div>
+      )}
     </>
   );
 }
@@ -605,7 +638,7 @@ export function CharacterPage({ id, onOpen }: { id: number; onOpen: (id: number)
     },
   });
   const d = detail.data;
-  if (!d) return <section className="content">{detail.isError ? <p className="error">{detail.error.message}</p> : "Loading…"}</section>;
+  if (!d) return <section className="content">{detail.isError ? <p className="error">{detail.error.message}</p> : <p className="muted">Loading…</p>}</section>;
   return (
     <section className="content">
       <a href={href("characters", "named")} className="back">
@@ -755,13 +788,7 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
       void qc.invalidateQueries({ queryKey: [k] });
   };
 
-  const toggle = (imageId: number) =>
-    setSelected((now) => {
-      const next = new Set(now);
-      if (next.has(imageId)) next.delete(imageId);
-      else next.add(imageId);
-      return next;
-    });
+  const pick = useRangeSelect(shown.map((p) => p.image.id), selected, setSelected);
   const ids = [...selected];
   const moveTo = (to: string) => {
     if (to.trim() && ids.length) move.mutate({ ids, to: to.trim() });
@@ -773,12 +800,12 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
         <div>
           <h2>Pictures ({total.toLocaleString()})</h2>
           <p className="muted">
-            Click a picture to open it. Tick pictures (or Ctrl-click) to move them to another character or remove them from {name}.
+            Click a picture to open it. Tick pictures (or Ctrl-click; Shift-click ticks everything in between) to move them to another character or remove them from {name}.
           </p>
         </div>
       </div>
       {!pictures.isLoading && !items.length && <p className="muted">No pictures are tagged as {name} yet.</p>}
-      <div className="simple-grid character-pictures">
+      <div className="simple-grid character-pictures" onMouseDown={noShiftTextSelect}>
         {shown.map(({ image, source, people }) => {
           const on = selected.has(image.id);
           const blurred = safe.enabled && safe.style === "blur" && ratingAbove(image.rating, safe.ceiling);
@@ -787,7 +814,7 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
               <button
                 className="char-pic-open"
                 title={image.path ?? `Image ${image.id}`}
-                onClick={(e) => (selected.size || e.ctrlKey || e.metaKey ? toggle(image.id) : onOpen(image.id))}
+                onClick={(e) => (selected.size || e.ctrlKey || e.metaKey || e.shiftKey ? pick(image.id, e.shiftKey) : onOpen(image.id))}
               >
                 <img loading="lazy" src={thumbUrl(image.id)} alt="" className={blurred ? "blurred" : ""} />
               </button>
@@ -796,7 +823,7 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
                 role="checkbox"
                 aria-checked={on}
                 aria-label={`Select picture ${image.id}`}
-                onClick={() => toggle(image.id)}
+                onClick={(e) => pick(image.id, e.shiftKey)}
               >
                 {on ? "✓" : ""}
               </button>

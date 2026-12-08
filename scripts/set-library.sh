@@ -99,12 +99,12 @@ else
     case "$PASS" in *,*) echo "the SMB password contains a comma, which Docker's CIFS options cannot carry" >&2; exit 1 ;; esac
     docker volume create --driver local --opt type=cifs \
       --opt "device=//$HOST/$(wanted SMB_SHARE)" \
-      --opt "o=addr=$HOST,username=$(wanted SMB_USERNAME),password=$PASS,vers=$(wanted SMB_VERSION),ro,iocharset=utf8,noserverino" \
+      --opt "o=addr=$HOST,username=$(wanted SMB_USERNAME),password=$PASS,vers=$(wanted SMB_VERSION),$([ "$(wanted LIBRARY_MODE)" = rw ] && echo rw || echo ro),iocharset=utf8,noserverino" \
       "$PROBE" > /dev/null
   else
     docker volume create --driver local --opt type=nfs \
       --opt "device=:$(wanted NFS_EXPORT)" \
-      --opt "o=addr=$HOST,nfsvers=$(wanted NFS_VERSION),ro,soft,timeo=150,retrans=3" \
+      --opt "o=addr=$HOST,nfsvers=$(wanted NFS_VERSION),$([ "$(wanted LIBRARY_MODE)" = rw ] && echo rw || echo ro),soft,timeo=150,retrans=3" \
       "$PROBE" > /dev/null
   fi
   echo "Test-mounting the new location..."
@@ -126,7 +126,9 @@ if [ "$YES" != 1 ]; then
 fi
 
 # 3. write .env and recreate the mount (Docker caches volume options, so drop the volume)
+umask 077
 cp "$ENV_FILE" .env.bak
+chmod 600 .env.bak 2>/dev/null || true
 cp "$ENV_FILE" "$NEW_ENV"
 while IFS= read -r line; do
   key=${line%%=*}

@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from pgvector.sqlalchemy import Vector
@@ -113,23 +114,91 @@ def _cluster_labels(dist: np.ndarray, embedder: Embedder) -> np.ndarray:
     ).fit_predict(dist)
 
 
+def _hnsw_noise_neighbors(
+    session: Session,
+    seed_rows: list[Any],
+    seen_ids: set[int],
+    budget: int,
+) -> list[Any]:
+    """On Postgres, pull nearest previously-noise unassigned crops via pgvector HNSW.
+
+    Allows characters whose appearances are spread across separate clustering batches
+    to still meet and form a cluster without re-scanning the entire noise pool.
+    """
+    if budget <= 0 or session.get_bind().dialect.name != "postgresql":
+        return []
+    found: dict[int, Any] = {}
+    per_seed = max(2, min(6, budget // max(len(seed_rows), 1) + 1))
+    # Sample up to 64 seeds evenly so HNSW queries stay fast (~ms each).
+    step = max(1, len(seed_rows) // 64)
+    for row in seed_rows[::step]:
+        if len(found) >= budget:
+            break
+        emb = row[2]
+        neighbors = session.execute(
+            select(Detection.id, Detection.image_id, Detection.embedding, Detection.weak_label)
+            .where(Detection.embedding.isnot(None))
+            .where(Detection.cluster_id.is_(None))
+            .where(Detection.status == DetectionStatus.unassigned)
+            .where(Detection.clustered_at.isnot(None))
+            .order_by(Detection.embedding.cosine_distance(emb))
+            .limit(per_seed)
+        ).all()
+        for n in neighbors:
+            nid = int(n[0])
+            if nid not in seen_ids and nid not in found:
+                found[nid] = n
+                if len(found) >= budget:
+                    break
+    return list(found.values())
+
+
 def run_clustering(
     session: Session, embedder: Embedder, *, limit: int | None = None
 ) -> ClusterStats:
-    """Cluster one batch of unassigned detections. Call repeatedly until it returns 0."""
+    """Cluster one batch of unvisited unassigned detections.
+
+    Every visited detection is stamped with ``clustered_at`` so noise points never
+    stall the head of the queue; on Postgres, HNSW pulls nearby prior noise points so
+    characters spread across batches can still cluster together.
+    """
+    import datetime as dt
+
     batch = limit or settings.cluster_batch
-    rows = session.execute(
-        select(Detection.id, Detection.image_id, Detection.embedding, Detection.weak_label)
-        .where(Detection.embedding.isnot(None))
-        .where(Detection.cluster_id.is_(None))
-        .where(Detection.status == DetectionStatus.unassigned)
-        .order_by(Detection.id)
-        .limit(batch)
-    ).all()
+    rows = list(
+        session.execute(
+            select(Detection.id, Detection.image_id, Detection.embedding, Detection.weak_label)
+            .where(Detection.embedding.isnot(None))
+            .where(Detection.cluster_id.is_(None))
+            .where(Detection.status == DetectionStatus.unassigned)
+            .where(Detection.clustered_at.is_(None))
+            .order_by(Detection.id)
+            .limit(batch)
+        ).all()
+    )
 
     stats = ClusterStats(detections=len(rows))
-    if len(rows) < settings.cluster_min_size:
+    if not rows:
         return stats
+    seed_ids = [int(r[0]) for r in rows]
+    now = dt.datetime.now(dt.UTC)
+    if len(rows) < settings.cluster_min_size:
+        # Still try pulling nearby prior noise on Postgres so a single new crop can join
+        # previously isolated crops of the same character.
+        extra = _hnsw_noise_neighbors(session, rows, set(seed_ids), min(batch - len(rows), 256))
+        if len(rows) + len(extra) < settings.cluster_min_size:
+            session.execute(
+                update(Detection).where(Detection.id.in_(seed_ids)).values(clustered_at=now)
+            )
+            session.commit()
+            stats.noise = len(rows)
+            return stats
+        rows.extend(extra)
+    else:
+        extra = _hnsw_noise_neighbors(
+            session, rows, set(seed_ids), min(max(0, batch - len(rows)), 256)
+        )
+        rows.extend(extra)
 
     ids = [r[0] for r in rows]
     image_ids = {r[0]: r[1] for r in rows}
@@ -170,7 +239,9 @@ def run_clustering(
         session.flush()
         stats.clusters += 1
         session.execute(
-            update(Detection).where(Detection.id.in_(member_ids)).values(cluster_id=cluster.id)
+            update(Detection)
+            .where(Detection.id.in_(member_ids))
+            .values(cluster_id=cluster.id, clustered_at=now)
         )
         suggest_name(
             session,
@@ -181,6 +252,8 @@ def run_clustering(
         if cluster.suggested_name:
             stats.named += 1
 
+    # Mark all visited detections (including noise) so subsequent passes advance past them.
+    session.execute(update(Detection).where(Detection.id.in_(seed_ids)).values(clustered_at=now))
     session.commit()
     log.info(
         "Clustering: %d detections -> %d clusters (%d noise, %d with a suggested name)",
@@ -294,6 +367,7 @@ def pending_count(session: Session) -> int:
         .where(Detection.embedding.isnot(None))
         .where(Detection.cluster_id.is_(None))
         .where(Detection.status == DetectionStatus.unassigned)
+        .where(Detection.clustered_at.is_(None))
     ).scalar_one()
 
 

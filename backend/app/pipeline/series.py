@@ -638,11 +638,15 @@ def pages_of(session: Session, image_ids: Sequence[int]) -> dict[int, dict[str, 
 
 def _sized(min_pages: int = 2):
     """series id -> number of visible pages, for series with at least ``min_pages``."""
-    ranked = _ranked_members().subquery()
     return (
-        select(ranked.c.series_id, func.max(ranked.c.size).label("size"))
-        .group_by(ranked.c.series_id)
-        .having(func.max(ranked.c.size) >= min_pages)
+        select(
+            SeriesImage.series_id.label("series_id"),
+            func.count().label("size"),
+        )
+        .join(Image, Image.id == SeriesImage.image_id)
+        .where(SeriesImage.status == MEMBER, Image.trashed_at.is_(None))
+        .group_by(SeriesImage.series_id)
+        .having(func.count() >= min_pages)
         .subquery()
     )
 
@@ -652,7 +656,10 @@ def series_ids(session: Session, *, q: str = "") -> list[int]:
     sizes = _sized()
     stmt = select(Series.id).join(sizes, sizes.c.series_id == Series.id)
     if q.strip():
-        stmt = stmt.where(func.lower(Series.title).like(f"%{q.strip().lower()}%"))
+        from ..api.deps import like_escape
+
+        needle = f"%{like_escape(q.strip().lower())}%"
+        stmt = stmt.where(func.lower(Series.title).like(needle, escape="\\"))
     return [int(i) for i in session.execute(stmt.order_by(Series.id)).scalars()]
 
 
@@ -672,11 +679,13 @@ def list_series(
     session: Session, *, q: str = "", sort: str = "pages", limit: int = 60, offset: int = 0
 ) -> tuple[int, list[tuple[Series, int, Image | None]]]:
     """Series with at least two visible pages: (total, [(series, size, cover picture)])."""
-    ranked = _ranked_members().subquery()  # also used for the covers below
     sizes = _sized()
     stmt = select(Series, sizes.c.size).join(sizes, sizes.c.series_id == Series.id)
     if q.strip():
-        stmt = stmt.where(func.lower(Series.title).like(f"%{q.strip().lower()}%"))
+        from ..api.deps import like_escape
+
+        needle = f"%{like_escape(q.strip().lower())}%"
+        stmt = stmt.where(func.lower(Series.title).like(needle, escape="\\"))
     total = session.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
     order = {
         "pages": (sizes.c.size.desc(), Series.id.desc()),
@@ -687,10 +696,9 @@ def list_series(
     ids = [row[0].id for row in rows]
     covers: dict[int, Image] = {}
     if ids:
+        ranked = _ranked_members().where(SeriesImage.series_id.in_(ids)).subquery()
         first = (
-            select(ranked.c.series_id, ranked.c.image_id)
-            .where(ranked.c.series_id.in_(ids), ranked.c.position == 1)
-            .subquery()
+            select(ranked.c.series_id, ranked.c.image_id).where(ranked.c.position == 1).subquery()
         )
         for series_id, image in session.execute(
             select(first.c.series_id, Image)

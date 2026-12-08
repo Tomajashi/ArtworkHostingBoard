@@ -24,7 +24,7 @@ const GROUPS: Array<[string, string[]]> = [
   ],
   ["Detection", ["detector_model", "detector_backend", "detector_score_threshold", "detector_max_crops", "min_crop_pixels", "embed_model", "embed_backend", "embed_batch_size"]],
   ["Videos", ["video_sample_frames"]],
-  ["NAS & performance", ["scan_interval_minutes", "scan_threads", "scan_io_pause_ms", "scan_missing_guard", "worker_throttle_ms", "batch_images", "onnx_threads", "use_gpu"]],
+  ["NAS & performance", ["scan_interval_minutes", "scan_threads", "scan_io_pause_ms", "scan_missing_guard", "gc_interval_minutes", "preview_cache_max_mb", "gc_prune_missing_days", "worker_throttle_ms", "batch_images", "onnx_threads", "use_gpu"]],
   ["Display", ["safe_rating_ceiling", "safe_mode_default", "safe_mode_style", "thumb_size", "preview_size", "page_size_default", "page_size_max", "dedup_max_distance"]],
   ["Reverse search", ["saucenao_max_rating", "saucenao_min_similarity"]],
 ];
@@ -52,6 +52,16 @@ type SystemInfo = {
   paths: Record<string, string | null>;
   providers: string[];
   worker: { online: boolean; paused: boolean; concurrency: number };
+  gc?: {
+    ran_at?: string;
+    bytes_freed?: number;
+    thumbs_bytes?: number;
+    crops_bytes?: number;
+    cache_bytes?: number;
+    thumbs_removed?: number;
+    previews_evicted?: number;
+    crops_removed?: number;
+  } | null;
   counts: Record<string, number>;
 };
 
@@ -102,6 +112,16 @@ function SystemPanel() {
         <dt>Inference</dt><dd>{d.providers.join(", ")}</dd>
         <dt>Worker</dt><dd>{d.worker.online ? "online" : "offline"}{d.worker.paused ? " (paused)" : ""}</dd>
         <dt>Contents</dt><dd>{Object.entries(d.counts).map(([k, v]) => `${v.toLocaleString()} ${k}`).join(" · ")}</dd>
+        {d.gc && (
+          <>
+            <dt>Cache</dt>
+            <dd>
+              {formatBytes((d.gc.thumbs_bytes ?? 0) + (d.gc.crops_bytes ?? 0) + (d.gc.cache_bytes ?? 0))}
+              {d.gc.ran_at ? ` · cleaned ${new Date(d.gc.ran_at).toLocaleString()}` : ""}
+              {d.gc.bytes_freed ? ` (−${formatBytes(d.gc.bytes_freed)})` : ""}
+            </dd>
+          </>
+        )}
       </dl>
     </div>
   );
@@ -222,12 +242,17 @@ function Tunables() {
       const rejected = Object.entries(r.rejected);
       notice(rejected.length ? `Rejected: ${rejected.map(([k, v]) => `${k} (${v})`).join(", ")}` : `Saved ${Object.keys(r.applied).length} setting(s).${r.jobs?.rethreshold ? " Re-applying tag thresholds in the background." : ""}`);
       void qc.invalidateQueries({ queryKey: ["settings"] });
+      void qc.invalidateQueries({ queryKey: ["config"] });
     },
     onError: (e) => notice(e.message),
   });
   const reset = useMutation({
     mutationFn: (key: string) => del(`/api/settings/${key}`),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ["settings"] }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["settings"] });
+      void qc.invalidateQueries({ queryKey: ["config"] });
+    },
+    onError: (e) => notice(e.message),
   });
   if (!page.data) return null;
   const fields = new Map(page.data.schema.map((f) => [f.key, f]));
@@ -389,7 +414,7 @@ function RulesPanel() {
               <td>{r.kind}</td>
               <td><code>{r.pattern}</code></td>
               <td>group {r.group}</td>
-              <td><button className="link" onClick={() => remove.mutate(r.id)}>delete</button></td>
+              <td><button className="link danger" onClick={() => remove.mutate(r.id)}>delete</button></td>
             </tr>
           ))}
         </tbody>

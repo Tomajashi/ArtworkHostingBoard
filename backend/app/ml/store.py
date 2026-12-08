@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import requests
+import httpx
 
 from app.settings import settings
 
@@ -143,7 +143,14 @@ class ModelNotAvailable(RuntimeError):
 
 
 def model_dir(key: str) -> Path:
-    return settings.models_path / key
+    clean = key.strip()
+    if not clean or clean in {".", ".."} or "/" in clean or "\\" in clean:
+        raise ValueError(f"invalid model key: {key!r}")
+    root = settings.models_path.resolve()
+    target = (root / clean).resolve()
+    if target == root or not target.is_relative_to(root):
+        raise ValueError(f"invalid model key: {key!r}")
+    return settings.models_path / clean
 
 
 def _override(key: str) -> Path | None:
@@ -242,13 +249,19 @@ def _download(spec: ModelSpec, filename: str, dest: Path) -> Path:
     fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{filename}.", suffix=".part")
     tmp = Path(tmp_name)
     try:
-        with requests.get(url, stream=True, timeout=(15, 180), headers=headers) as resp:
+        with httpx.stream(
+            "GET",
+            url,
+            timeout=httpx.Timeout(180.0, connect=15.0),
+            headers=headers,
+            follow_redirects=True,
+        ) as resp:
             resp.raise_for_status()
             total = int(resp.headers.get("content-length") or 0)
             done = 0
             next_report = 50_000_000
             with open(fd, "wb") as fh:
-                for chunk in resp.iter_content(chunk_size=1 << 20):
+                for chunk in resp.iter_bytes(chunk_size=1 << 20):
                     if not chunk:
                         continue
                     fh.write(chunk)
@@ -369,7 +382,6 @@ def onnx_session(path: Path, *, intra_op_threads: int | None = None):
 def clear_sessions() -> None:
     with _SESSION_LOCK:
         _SESSIONS.clear()
-        _RUN_LOCKS.clear()
 
 
 _RUN_LOCKS: dict[int, threading.Lock] = {}
@@ -385,6 +397,12 @@ def run_session(session: Any, feeds: dict[str, Any], outputs: list[str] | None =
     """
     with _SESSION_LOCK:
         lock = _RUN_LOCKS.setdefault(id(session), threading.Lock())
+        if len(_RUN_LOCKS) > 64:
+            live = {id(s) for s in _SESSIONS.values()}
+            live.add(id(session))
+            for sid in list(_RUN_LOCKS):
+                if sid not in live and not _RUN_LOCKS[sid].locked():
+                    _RUN_LOCKS.pop(sid, None)
     with lock:
         return session.run(outputs, feeds)
 
@@ -441,7 +459,12 @@ def disk_usage() -> int:
 
 
 def delete_model(key: str) -> bool:
-    directory = model_dir(key)
+    if key not in REGISTRY:
+        return False
+    try:
+        directory = model_dir(key)
+    except ValueError:
+        return False
     if directory.exists():
         shutil.rmtree(directory, ignore_errors=True)
         return True

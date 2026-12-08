@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from ..db import get_session
+from ..db import SessionLocal, get_session
 from ..pipeline import saucenao
 from ..pipeline.saucenao import SauceNaoError
 from ..settings import settings
@@ -116,31 +116,66 @@ def image_result(session: Db, image_id: int) -> dict[str, Any]:
 
 @router.post("/api/images/{image_id}/saucenao")
 def search_image(
-    session: Db,
     image_id: int,
     refresh: Annotated[bool, Query(description="search again even when cached")] = False,
 ):
-    image = get_image_or_404(session, image_id)
-    if not refresh:
-        row = saucenao.cached(session, image_id)
-        if row is not None:
-            return saucenao.result_out(session, row)
+    """Run SauceNAO upload without holding a DB pool connection open during network I/O."""
+    with SessionLocal() as session:
+        image = get_image_or_404(session, image_id)
+        if not refresh:
+            row = saucenao.cached(session, image_id)
+            if row is not None:
+                return saucenao.result_out(session, row)
+        try:
+            saucenao.check_ready(session)
+            if not saucenao.consented_at(session):
+                raise SauceNaoError(
+                    "consent",
+                    "Confirm once that pictures may be sent to SauceNAO before searching.",
+                )
+            reason = saucenao.refusal(image)
+            if reason:
+                raise SauceNaoError("not_allowed", reason)
+            blob = saucenao.upload_bytes(image)
+        except SauceNaoError as exc:
+            session.commit()
+            return error_response(exc)
+        except StageError as exc:
+            raise HTTPException(status_code=410, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"thumbnail failed: {exc}") from exc
+
     try:
-        saucenao.check_ready(session)
-        if not saucenao.consented_at(session):
-            raise SauceNaoError(
-                "consent", "Confirm once that pictures may be sent to SauceNAO before searching."
-            )
-        row = saucenao.search_image(session, image)
+        answer = saucenao.search(blob)
     except SauceNaoError as exc:
-        session.commit()  # keep the cool-down a refusal may have started
+        with SessionLocal() as session:
+            saucenao.start_cooldown(session, exc)
+            session.commit()
         return error_response(exc)
-    except StageError as exc:
-        raise HTTPException(status_code=410, detail=str(exc)) from exc
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail=f"thumbnail failed: {exc}") from exc
-    session.commit()
-    return saucenao.result_out(session, row)
+
+    with SessionLocal() as session:
+        from sqlalchemy import select
+
+        from ..models import ReverseSearch
+
+        if answer.quota:
+            saucenao._set_json(
+                session, saucenao.QUOTA_KEY, {**answer.quota, "at": saucenao.utcnow().isoformat()}
+            )
+            saucenao.pace(session, answer.quota)
+        row = session.execute(
+            select(ReverseSearch).where(
+                ReverseSearch.image_id == image_id, ReverseSearch.provider == saucenao.PROVIDER
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            row = ReverseSearch(image_id=image_id, provider=saucenao.PROVIDER)
+            session.add(row)
+        row.results = answer.results
+        row.top_similarity = answer.results[0]["similarity"] if answer.results else None
+        row.searched_at = saucenao.utcnow()
+        session.commit()
+        return saucenao.result_out(session, row)
 
 
 __all__ = ["router"]

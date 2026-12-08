@@ -17,7 +17,7 @@ test("keep the recommended version and delete the other", async ({ page }) => {
   await page.route("**/api/duplicates/resolve", (route) => {
     state.calls.push({ method: "POST", path: "/api/duplicates/resolve", body: route.request().postDataJSON() });
     groups = [];
-    return route.fulfill({ contentType: "application/json", body: JSON.stringify({ trashed_images: 1, merged_tags: 0, trashed_paths: 1, errors: [] }) });
+    return route.fulfill({ contentType: "application/json", body: JSON.stringify({ queued: true, job: 7, worker_online: true }) });
   });
 
   await page.goto("/#/duplicates/similar");
@@ -25,7 +25,7 @@ test("keep the recommended version and delete the other", async ({ page }) => {
   await expect(group).toContainText("recommended");
   await expect(group).toContainText("2000×2000");
   await group.getByRole("button", { name: "Delete 1 version" }).click();
-  await expect(page.getByRole("status")).toContainText("Moved 1 version(s) to the trash");
+  await expect(page.getByRole("status")).toContainText("Moving 1 version(s) to the trash in the background");
   const call = state.calls.find((c) => c.path === "/api/duplicates/resolve");
   expect(call?.body).toEqual({ keep: 1, trash_images: [2], merge_metadata: true });
   await expect(page.getByText("No duplicates")).toBeVisible();

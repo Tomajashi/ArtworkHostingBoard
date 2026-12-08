@@ -27,6 +27,11 @@ export function loadSafePrefs(defaults: { enabled: boolean; style: "hide" | "blu
   return defaults;
 }
 
+export function syncSafeCookie(enabled: boolean) {
+  const secure = window.location.protocol === "https:" ? "; secure" : "";
+  document.cookie = `safe_mode=${enabled ? "1" : "0"}; path=/; max-age=31536000; samesite=lax${secure}`;
+}
+
 export function saveSafePrefs(prefs: { enabled: boolean; style: "hide" | "blur" }) {
   try {
     localStorage.setItem("board-safe", JSON.stringify(prefs));
@@ -34,5 +39,5 @@ export function saveSafePrefs(prefs: { enabled: boolean; style: "hide" | "blur" 
     /* storage unavailable */
   }
   // the server reads this cookie when a request does not say otherwise
-  document.cookie = `safe_mode=${prefs.enabled ? "1" : "0"}; path=/; max-age=31536000; samesite=lax`;
+  syncSafeCookie(prefs.enabled);
 }

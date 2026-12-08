@@ -31,8 +31,8 @@ from ..models import SettingKV
 from ..settings import settings
 
 PENDING_KEY = "library_target"
-SMB_VERSIONS = ("1.0", "2.0", "2.1", "3.0", "3.02", "3.1.1")
-NFS_VERSIONS = ("3", "4", "4.0", "4.1", "4.2")
+SMB_VERSIONS = lc.SMB_VERSIONS
+NFS_VERSIONS = lc.NFS_VERSIONS
 MODES = ("ro", "rw")
 
 _HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-]{0,252}$|^\[?[0-9A-Fa-f:]+\]?$")

@@ -114,10 +114,53 @@ def relative_path(image: Image) -> str | None:
         return raw
 
 
+def _has_nested_repeat(nodes: Any, in_repeat: bool = False) -> bool:
+    """Detect nested repeating quantifiers (e.g. ``(a+)+``) that can trigger ReDoS."""
+    import re._parser as rp
+
+    for op, av in nodes:
+        if op in (rp.MAX_REPEAT, rp.MIN_REPEAT, getattr(rp, "POSSESSIVE_REPEAT", None)):
+            _lo, hi, sub = av
+            is_rep = hi == rp.MAXREPEAT or hi > 1
+            if in_repeat and is_rep:
+                return True
+            if _has_nested_repeat(sub, in_repeat or is_rep):
+                return True
+        elif op == rp.SUBPATTERN:
+            if _has_nested_repeat(av[3], in_repeat):
+                return True
+        elif op == rp.BRANCH:
+            for branch in av[1]:
+                if _has_nested_repeat(branch, in_repeat):
+                    return True
+        elif op in (rp.ASSERT, rp.ASSERT_NOT):
+            if _has_nested_repeat(av[1], in_repeat):
+                return True
+    return False
+
+
+def validate_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a user regex and reject nested repeating quantifiers (ReDoS guard)."""
+    try:
+        import re._parser as rp
+
+        parsed = rp.parse(pattern)
+        if _has_nested_repeat(parsed):
+            raise ValueError("nested repeating quantifiers are not allowed")
+    except ImportError:  # pragma: no cover - stdlib fallback
+        pass
+    except re.error as exc:
+        raise ValueError(str(exc)) from exc
+    try:
+        return re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(str(exc)) from exc
+
+
 def _regex_group(rule: ArtistRule, text: str, errors: list[str]) -> str | None:
     try:
-        rx = re.compile(rule.pattern)
-    except re.error as exc:
+        rx = validate_regex(rule.pattern)
+    except ValueError as exc:
         errors.append(f"rule {rule.id} ({rule.name}): bad regex: {exc}")
         return None
     match = rx.search(text)

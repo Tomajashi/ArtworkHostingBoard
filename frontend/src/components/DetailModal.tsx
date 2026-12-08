@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { MouseEvent as ReactMouseEvent, RefObject, useEffect, useRef, useState } from "react";
+import { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, RefObject, useEffect, useRef, useState } from "react";
 import {
   api,
   copyText,
@@ -12,6 +12,7 @@ import {
   ImageDetail,
   post,
   pretty,
+  previewUrl,
   ratingAbove,
   thumbUrl,
 } from "../api";
@@ -19,6 +20,7 @@ import { useNotice } from "../notice";
 import { href } from "../router";
 import { useSafeMode } from "../safe";
 import { DeleteDialog } from "./DeleteDialog";
+import { useModalFocusTrap } from "./Modal";
 import { SourcesPanel, useSauceReady } from "./SauceNao";
 import { TagInput } from "./TagInput";
 
@@ -62,6 +64,8 @@ export function DetailModal({
   const player = useRef<HTMLVideoElement>(null);
   const start = useRef<{ x: number; y: number } | null>(null);
   const wrap = useRef<HTMLDivElement>(null);
+  const dialogRef = useRef<HTMLElement>(null);
+  useModalFocusTrap(dialogRef);
   const leaveTo = useBackCloses(onClose);
   /** In-viewer links to other pages: close, and let Back return to the page under the viewer. */
   const followOut = (event: ReactMouseEvent<HTMLAnchorElement>) => {
@@ -105,20 +109,21 @@ export function DetailModal({
     setUnplayable(false);
   }, [id]);
 
-  const point = (event: ReactMouseEvent) => {
+  const point = (event: ReactPointerEvent) => {
     const rect = frame.current!.getBoundingClientRect();
     return {
       x: Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)),
       y: Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height)),
     };
   };
-  const onDown = (event: ReactMouseEvent) => {
+  const onDown = (event: ReactPointerEvent) => {
     if (!drawMode) return;
     event.preventDefault();
+    (event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId);
     start.current = point(event);
     setDraft({ ...start.current, w: 0, h: 0 });
   };
-  const onMove = (event: ReactMouseEvent) => {
+  const onMove = (event: ReactPointerEvent) => {
     if (!drawMode || !start.current) return;
     const p = point(event);
     setDraft({
@@ -134,8 +139,7 @@ export function DetailModal({
   };
 
   const data = detail.data;
-  const blurred =
-    !reveal && data && safe.enabled && safe.style === "blur" && ratingAbove(data.rating, safe.ceiling);
+  const blurred = !reveal && data && safe.enabled && ratingAbove(data.rating, safe.ceiling);
   const artists = data?.tags.artist ?? [];
   const activeDetection = data?.detections.find((d) => d.id === activeBox) ?? null;
   const isVideo = data?.media_kind === "video";
@@ -165,7 +169,7 @@ export function DetailModal({
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <section className="detail-modal" role="dialog" aria-label={`Image ${id}`}>
+      <section className="detail-modal" ref={dialogRef} role="dialog" aria-modal="true" aria-label={`Image ${id}`}>
         <button className="modal-close" onClick={onClose} aria-label="Close">
           ×
         </button>
@@ -182,12 +186,12 @@ export function DetailModal({
               {isVideo ? (
                 <div className="video-frame">
                   {blurred ? (
-                    <span className="blur-cover big" onClick={() => setReveal(true)}>
+                    <button type="button" className="blur-cover big" onClick={() => setReveal(true)}>
                       {data.rating} · click to reveal
-                    </span>
+                    </button>
                   ) : unplayable ? (
                     <div className="video-unplayable">
-                      <img className="detail-image" src={thumbUrl(id, 1280)} alt={`Video ${id}`} />
+                      <img className="detail-image" src={previewUrl(id)} alt={`Video ${id}`} />
                       <p>
                         This browser cannot play this video&apos;s format ({data.format}).{" "}
                         <a href={fileUrl(id, true)}>Download it</a> or open it on your PC.
@@ -198,7 +202,7 @@ export function DetailModal({
                       ref={player}
                       className="detail-video"
                       src={fileUrl(id)}
-                      poster={thumbUrl(id, 1280)}
+                      poster={previewUrl(id)}
                       controls
                       preload="metadata"
                       aria-label={`Video ${id}`}
@@ -210,14 +214,14 @@ export function DetailModal({
               <div
                 className={`img-frame${drawMode ? " drawing" : ""}`}
                 ref={frame}
-                onMouseDown={onDown}
-                onMouseMove={onMove}
-                onMouseUp={onUp}
-                onMouseLeave={onUp}
+                onPointerDown={onDown}
+                onPointerMove={onMove}
+                onPointerUp={onUp}
+                onPointerCancel={onUp}
               >
                 <img
                   className={`detail-image${blurred ? " blurred" : ""}`}
-                  src={thumbUrl(id, 1280)}
+                  src={previewUrl(id)}
                   alt={`Artwork ${id}`}
                   draggable={false}
                   onClick={() => blurred && setReveal(true)}

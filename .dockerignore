@@ -3,6 +3,7 @@
 # Linux install in the frontend stage.
 .git
 .github
+.claude
 .venv
 venv
 **/__pycache__
@@ -14,6 +15,7 @@ backend/native/target
 frontend/dist
 frontend/test-results
 frontend/playwright-report
+frontend/.shots
 backend/static
 *.db
 *.log
@@ -21,6 +23,8 @@ backend/static
 .env.*
 !.env.example
 library
+videos
+host
 data
 models
 export

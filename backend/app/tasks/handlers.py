@@ -293,6 +293,8 @@ def handle_scan(session: Session, job: Job) -> None:
         )
         queue.enqueue(session, JobType.dedup, {}, dedupe_key="dedup", priority=80)
         queue.enqueue(session, JobType.series, {}, dedupe_key="series", priority=82)
+    if stats.missing:
+        queue.enqueue(session, JobType.gc, {"reason": "post-scan"}, dedupe_key="gc", priority=90)
     queue.set_progress(session, job, stats.walked, stats.walked)
     queue.complete(session, job)
     session.commit()
@@ -457,9 +459,7 @@ def handle_tag(session: Session, job: Job) -> None:
 
 def _build_thumbs(path: Path, image: Image, decoded) -> None:
     try:
-        thumbs.build_thumbs(
-            path, image.id, (settings.thumb_size, settings.preview_size), decoded=decoded
-        )
+        thumbs.build_thumbs(path, image.id, (settings.thumb_size,), decoded=decoded)
     except Exception as exc:  # non-fatal: the API builds missing thumbnails lazily
         log.warning("thumbnail build failed for image %d: %s", image.id, exc)
 
@@ -783,7 +783,7 @@ def handle_cluster(session: Session, job: Job) -> None:
         queue.set_progress(session, job, before - pending_count(session), max(before, 1))
         session.commit()
         batch = payload.get("limit") or settings.cluster_batch
-        if stats.detections < batch or not stats.clusters:
+        if stats.detections < batch:
             break
     merged = merge_by_weak_label(session)
     queue.complete(session, job)
@@ -974,6 +974,26 @@ def handle_stats(session: Session, job: Job) -> None:
         log.info("pruned %d finished jobs", pruned)
 
 
+def handle_gc(session: Session, job: Job) -> None:
+    from ..pipeline import gc
+
+    payload: dict[str, Any] = job.payload or {}
+    stats = gc.collect_garbage(session, dry_run=bool(payload.get("dry_run")))
+    queue.complete(session, job)
+    session.commit()
+    log.info(
+        "gc: freed=%d bytes (thumbs=%d previews=%d crops=%d temp=%d dirs=%d clusters=%d jobs=%d)",
+        stats.bytes_freed,
+        stats.thumbs_removed,
+        stats.previews_evicted,
+        stats.crops_removed,
+        stats.temp_removed,
+        stats.empty_dirs_removed,
+        stats.empty_clusters_removed,
+        stats.jobs_pruned,
+    )
+
+
 # --------------------------------------------------------------------- registry
 
 
@@ -995,6 +1015,13 @@ def handle_resolve_duplicates(session: Session, job: Job) -> None:
         payload.get("kind"),
         {k: v for k, v in result.items() if k != "errors"},
     )
+
+
+def handle_delete(session: Session, job: Job) -> None:
+    """A delete from the UI: move the files (the request already hid the pictures)."""
+    from ..pipeline import trash_jobs
+
+    trash_jobs.run(session, job)
 
 
 # --------------------------------------------------------------------- reverse search
@@ -1066,6 +1093,8 @@ HANDLERS: dict[str, Callable[[Session, Job], None]] = {
     JobType.resolve_duplicates.value: handle_resolve_duplicates,
     JobType.series.value: handle_series,
     JobType.saucenao.value: handle_saucenao,
+    JobType.delete.value: handle_delete,
+    JobType.gc.value: handle_gc,
 }
 
 

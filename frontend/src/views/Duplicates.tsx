@@ -1,8 +1,11 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { memo, useCallback, useMemo, useRef, useState } from "react";
-import { api, formatBytes, post, thumbUrl } from "../api";
+import { api, formatBytes, post, Rating, ratingAbove, thumbUrl, url } from "../api";
+import { useModalFocusTrap } from "../components/Modal";
+import { type QueuedDelete, trackDelete, usePendingPaths, workerHint } from "../deleteJobs";
 import { useNotice } from "../notice";
 import { href } from "../router";
+import { useSafeMode } from "../safe";
 
 type Member = {
   id: number;
@@ -123,26 +126,31 @@ function Groups({ kind, onOpen }: { kind: string; onOpen: (id: number, ids: numb
   const deleteSelected = async () => {
     if (!window.confirm(`Move ${versions} version(s) in ${selected.length} group(s) to the trash on the NAS? They can be restored from the Trash tab.`))
       return;
-    let moved = 0;
+    // each group becomes a worker job; the answers come back at once (see deleteJobs.tsx)
+    let moving = 0;
+    let hint = "";
     const problems: string[] = [];
     for (const [i, g] of selected.entries()) {
       setProgress(`Deleting… ${i + 1}/${selected.length}`);
       const c = choiceOf(g);
       try {
-        const r = await post<{ trashed_images: number; errors: string[] }>("/api/duplicates/resolve", {
+        const r = await post<QueuedDelete>("/api/duplicates/resolve", {
           keep: c.keep,
           trash_images: [...c.remove],
           merge_metadata: merge,
         });
-        moved += r.trashed_images;
-        problems.push(...r.errors);
+        trackDelete(r);
+        moving += c.remove.size;
+        hint = workerHint(r);
       } catch (e) {
         problems.push((e as Error).message);
       }
     }
     setProgress(null);
     setChoices({});
-    notice(`Moved ${moved} version(s) to the trash.${problems.length ? ` Problems: ${problems.slice(0, 3).join("; ")}` : ""}`);
+    notice(
+      `Moving ${moving} version(s) to the trash in the background.${hint}${problems.length ? ` Problems: ${problems.slice(0, 3).join("; ")}` : ""}`,
+    );
     refresh();
   };
 
@@ -241,10 +249,12 @@ function DeleteAllDialog({ kind, merge, onClose }: { kind: string; merge: boolea
     },
     onError: (e) => notice(e.message),
   });
+  const dialogRef = useRef<HTMLElement>(null);
+  useModalFocusTrap(dialogRef, onClose);
   const s = summary.data;
   return (
     <div className="modal-backdrop delete-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <section className="delete-dialog" role="dialog" aria-modal="true" aria-label="Delete in all groups">
+      <section className="delete-dialog" ref={dialogRef} role="dialog" aria-modal="true" aria-label="Delete in all groups">
         <h2>Delete in all {s ? s.groups.toLocaleString() : "…"} groups?</h2>
         <p>
           In every {kind === "similar" ? "same-image" : "variant"} group the <b>recommended version is kept</b> (most pixels, then a lossless
@@ -273,16 +283,20 @@ function DeleteAllDialog({ kind, merge, onClose }: { kind: string; merge: boolea
 }
 
 function MemberCard({ m, best, children, onOpen, diffAgainst }: { m: Member; best?: Member; children?: React.ReactNode; onOpen: () => void; diffAgainst?: number }) {
+  const safe = useSafeMode();
   const [showDiff, setShowDiff] = useState(false);
+  const blurred = safe.enabled && ratingAbove(m.rating as Rating, safe.ceiling);
   const diff = (a: number, b: number, unit = "") => (b && a !== b ? ` (${a > b ? "+" : ""}${Math.round(((a - b) / b) * 100)}%${unit})` : "");
   return (
     <div className={`dup-card${m.recommended ? " best" : ""}`}>
       <button className="dup-thumb" onClick={onOpen} title="Open">
         <img
           loading="lazy"
-          src={showDiff && diffAgainst !== undefined ? `/api/duplicates/diff?a=${diffAgainst}&b=${m.id}` : thumbUrl(m.id)}
+          src={showDiff && diffAgainst !== undefined ? url(`/api/duplicates/diff?a=${diffAgainst}&b=${m.id}`) : thumbUrl(m.id)}
           alt=""
+          className={blurred ? "blurred" : ""}
         />
+        {blurred && <span className="blur-cover">{m.rating}</span>}
         {m.recommended && <span className="badge">recommended</span>}
         {showDiff && <span className="badge diff">differences in red</span>}
       </button>
@@ -350,14 +364,15 @@ const SimilarGroup = memo(function SimilarGroup({
     onChange({ keep, remove: next });
   };
   const resolve = useMutation({
-    mutationFn: () => post<{ trashed_images: number; merged_tags: number; errors: string[] }>("/api/duplicates/resolve", { keep, trash_images: [...remove], merge_metadata: merge }),
-    onSuccess: (r) => {
-      notice(
-        r.errors.length
-          ? `Problems: ${r.errors.join("; ")}`
-          : `Moved ${r.trashed_images} version(s) to the trash${r.merged_tags ? `, copied ${r.merged_tags} tag(s) to the kept one` : ""}.`,
-      );
-      refresh();
+    mutationFn: async () => {
+      const moving = remove.size;
+      const r = await post<QueuedDelete>("/api/duplicates/resolve", { keep, trash_images: [...remove], merge_metadata: merge });
+      return { r, moving };
+    },
+    onSuccess: ({ r, moving }) => {
+      trackDelete(r);
+      notice(`Moving ${moving} version(s) to the trash in the background.${workerHint(r)}`);
+      refresh(); // the server already hid them: the group leaves the list
     },
     onError: (e) => notice(e.message),
   });
@@ -417,16 +432,17 @@ const SimilarGroup = memo(function SimilarGroup({
 
 function ExactGroup({ group, status, onOpen }: { group: Group; status: DeleteStatus; onOpen: (id: number, ids: number[]) => void }) {
   const notice = useNotice();
-  const refresh = useRefresh();
   const m = group.items[0];
+  const pending = usePendingPaths();
   const drop = useMutation({
-    mutationFn: (pathIds: number[]) => post<{ trashed_paths: number; errors: string[] }>("/api/duplicates/resolve", { trash_paths: pathIds }),
-    onSuccess: (r) => {
-      notice(r.errors.length ? r.errors.join("; ") : `Moved ${r.trashed_paths} copy(ies) to the trash.`);
-      refresh();
+    mutationFn: async (pathIds: number[]) => ({ pathIds, r: await post<QueuedDelete>("/api/duplicates/resolve", { trash_paths: pathIds }) }),
+    onSuccess: ({ pathIds, r }) => {
+      trackDelete(r, pathIds); // the rows say "deleting…" until the worker is done
+      notice(`Moving ${pathIds.length} copy(ies) to the trash in the background.${workerHint(r)}`);
     },
     onError: (e) => notice(e.message),
   });
+  const busy = drop.isPending || m.paths.some((p) => pending.has(p.id));
   return (
     <article className="dup-group exact" data-testid="dup-group">
       <MemberCard m={m} onOpen={() => onOpen(m.id, [m.id])}>
@@ -436,6 +452,8 @@ function ExactGroup({ group, status, onOpen }: { group: Group; status: DeleteSta
               <code title={p.path}>{p.path}</code>
               {index === 0 ? (
                 <span className="muted">kept</span>
+              ) : pending.has(p.id) ? (
+                <span className="muted">deleting…</span>
               ) : (
                 <button className="link danger" disabled={!status.enabled || drop.isPending} onClick={() => drop.mutate([p.id])}>
                   delete this copy
@@ -444,7 +462,7 @@ function ExactGroup({ group, status, onOpen }: { group: Group; status: DeleteSta
             </div>
           ))}
           {m.paths.length > 2 && (
-            <button className="secondary" disabled={!status.enabled} onClick={() => drop.mutate(m.paths.slice(1).map((p) => p.id))}>
+            <button className="secondary" disabled={!status.enabled || busy} onClick={() => drop.mutate(m.paths.slice(1).map((p) => p.id))}>
               Keep only the first
             </button>
           )}
@@ -457,7 +475,21 @@ function ExactGroup({ group, status, onOpen }: { group: Group; status: DeleteSta
 function Trash({ onOpen }: { onOpen: (id: number, ids: number[]) => void }) {
   const notice = useNotice();
   const refresh = useRefresh();
-  const trash = useQuery({ queryKey: ["trash"], queryFn: () => api<{ total: number; delete: DeleteStatus; items: TrashItem[] }>("/api/trash?limit=200") });
+  const PAGE = 100;
+  const trash = useInfiniteQuery({
+    queryKey: ["trash"],
+    queryFn: ({ pageParam }) =>
+      api<{ total: number; total_bytes?: number; offset?: number; delete: DeleteStatus; items: TrashItem[] }>(
+        `/api/trash?limit=${PAGE}&offset=${pageParam}`,
+      ),
+    initialPageParam: 0,
+    getNextPageParam: (last) => {
+      const next = (last.offset ?? 0) + last.items.length;
+      return next < last.total ? next : undefined;
+    },
+  });
+  const firstPage = trash.data?.pages[0];
+  const items = trash.data?.pages.flatMap((p) => p.items) ?? [];
   const restore = useMutation({
     mutationFn: (imageId: number) => post<{ restored: number }>(`/api/trash/${imageId}/restore`),
     onSuccess: (r) => {
@@ -474,24 +506,23 @@ function Trash({ onOpen }: { onOpen: (id: number, ids: number[]) => void }) {
     },
     onError: (e) => notice(e.message),
   });
-  const items = trash.data?.items ?? [];
-  const bytes = items.reduce((sum, i) => sum + (i.size_bytes || 0), 0);
+  const bytes = firstPage?.total_bytes ?? items.reduce((sum, i) => sum + (i.size_bytes || 0), 0);
   return (
     <>
-      {trash.data && <DisabledBanner status={trash.data.delete} />}
+      {firstPage && <DisabledBanner status={firstPage.delete} />}
       <div className="toolbar">
         <span className="muted">
-          Files live in <code>{trash.data?.delete.trash_dir ?? ".artwork-board-trash"}</code> at the top of the library share until you empty the trash.
+          Files live in <code>{firstPage?.delete.trash_dir ?? ".artwork-board-trash"}</code> at the top of the library share until you empty the trash.
         </span>
         <span className="spacer" />
         <span className="count-pill">
-          {trash.data?.total ?? "…"} files · {formatBytes(bytes)}
+          {firstPage?.total ?? "…"} files · {formatBytes(bytes)}
         </span>
         <button
           className="primary danger-fill"
-          disabled={!items.length || !trash.data?.delete.enabled || empty.isPending}
+          disabled={!items.length || !firstPage?.delete.enabled || empty.isPending}
           onClick={() => {
-            if (window.confirm(`Permanently delete ${trash.data?.total} file(s) from the NAS? This cannot be undone.`)) empty.mutate();
+            if (window.confirm(`Permanently delete ${firstPage?.total} file(s) from the NAS? This cannot be undone.`)) empty.mutate();
           }}
         >
           Empty trash
@@ -516,12 +547,19 @@ function Trash({ onOpen }: { onOpen: (id: number, ids: number[]) => void }) {
                 {item.image_still_in_library ? " · another copy is still in the library" : ""}
               </span>
             </div>
-            <button className="secondary" disabled={!trash.data?.delete.enabled || restore.isPending} onClick={() => restore.mutate(item.image_id)}>
+            <button className="secondary" disabled={!firstPage?.delete.enabled || restore.isPending} onClick={() => restore.mutate(item.image_id)}>
               Restore
             </button>
           </div>
         ))}
       </div>
+      {trash.hasNextPage && (
+        <div className="center">
+          <button className="secondary" disabled={trash.isFetchingNextPage} onClick={() => void trash.fetchNextPage()}>
+            {trash.isFetchingNextPage ? "Loading…" : "Show more"}
+          </button>
+        </div>
+      )}
     </>
   );
 }

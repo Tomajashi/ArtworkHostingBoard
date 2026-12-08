@@ -42,7 +42,7 @@ async function reviewQueue(page: Page, state: MockState) {
     items = items.filter((i) => !body.image_ids.includes(i.detection.image_id));
     return route.fulfill({
       contentType: "application/json",
-      body: JSON.stringify({ requested: 1, trashed_files: 1, trashed_images: 1, deleted_files: 0, removed_images: 0, errors: [] }),
+      body: JSON.stringify({ queued: true, job: 41, worker_online: true, requested: 1 }),
     });
   });
   return flight;
@@ -89,7 +89,7 @@ test("the review card's delete button trashes the picture and drops all its card
   await expect(dialog).toContainText("Delete this artwork?");
   await dialog.getByRole("button", { name: "Move 1 to trash" }).click();
 
-  await expect(page.getByRole("status")).toContainText("Moved 1 artwork(s) to the NAS trash");
+  await expect(page.getByRole("status")).toContainText("Moving 1 artwork(s) to the NAS trash");
   expect(state.calls.find((c) => c.path === "/api/images/delete")?.body).toEqual({ image_ids: [2], permanent: false, confirm: false });
   await expect(dialog).toBeHidden();
   await expect(cards).toHaveCount(2); // both people in picture 2 are gone

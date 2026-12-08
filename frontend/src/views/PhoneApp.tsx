@@ -66,11 +66,16 @@ export function PhonePanel() {
   const s = status.data;
   if (!s) return null;
 
-  const here = window.location.hostname;
+  const here = window.location.hostname.replace(/^\[|\]$/g, "");
   const local = LOCAL.has(here);
   const value = text ?? (s.addresses.length ? s.addresses.join(", ") : local ? "" : here);
   const host = s.addresses[0] ?? null;
-  const certUrl = onPhone("api/phone/ca.crt", host);
+  // A new phone does not trust the board's private CA yet, so download ca.crt over HTTP
+  // whenever we are currently viewing the board on its self-signed HTTPS port.
+  const certUrl =
+    window.location.protocol === "https:" && String(window.location.port) === String(s.port)
+      ? onPhone("api/phone/ca.crt", host, "http:", 8000)
+      : onPhone("api/phone/ca.crt", host);
   const httpsUrl = onPhone("./", host, "https:", s.port);
   const covered = host !== null || (!local && s.names.includes(here));
 

@@ -26,6 +26,9 @@ os.environ["VIDEO_PATH"] = str(TMP / "videos")
 os.environ["MOUNTD_RUN_DIR"] = str(TMP / "run")  # no mount keeper unless a test fakes one
 os.environ["AUTH_MODE"] = "none"
 os.environ["SCAN_INTERVAL_MINUTES"] = "0"
+os.environ["ALLOW_DELETE"] = "false"
+os.environ["VIDEO_CLIENT_PATH"] = ""
+os.environ["LIBRARY_CLIENT_PATH"] = ""
 
 from PIL import Image, ImageDraw  # noqa: E402
 
@@ -60,11 +63,18 @@ def fresh_library_state():
     location.forget_state()
 
 
+Base.metadata.create_all(engine)
+
+
 @pytest.fixture(autouse=True)
 def fresh_schema():
-    """Each test starts from an empty schema."""
-    Base.metadata.drop_all(engine)
-    Base.metadata.create_all(engine)
+    """Each test starts from an empty schema (fast table wipe instead of drop/create)."""
+    from app.api.deps import invalidate_password_cache
+
+    invalidate_password_cache()
+    with engine.begin() as conn:
+        for table in reversed(Base.metadata.sorted_tables):
+            conn.execute(table.delete())
     yield
 
 
@@ -138,3 +148,20 @@ def client():
 
     with TestClient(main.app) as c:
         yield c
+
+
+@pytest.fixture
+def finish_delete(client):
+    """Run the worker's delete loop, then return the job report of a queued delete."""
+
+    def run(response) -> dict:
+        from app.enums import JobType
+        from app.tasks.worker import Worker
+
+        assert response.status_code == 200, response.text
+        job = response.json()["job"]
+        while Worker(types=[JobType.delete], ignore_pause=True).run_once():
+            pass
+        return client.get(f"/api/delete/jobs?ids={job}").json()["jobs"][0]
+
+    return run

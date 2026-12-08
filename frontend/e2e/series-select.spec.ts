@@ -49,7 +49,7 @@ async function shelf(page: Page, state: MockState, pictures: Record<number, numb
     const body = route.request().postDataJSON() as { image_ids: number[] };
     log("/api/images/delete", body);
     const n = body.image_ids.length;
-    return route.fulfill(json({ requested: n, trashed_files: n, trashed_images: n, deleted_files: 0, removed_images: 0, errors: [] }));
+    return route.fulfill(json({ queued: true, job: 41, worker_online: true, requested: n }));
   });
 }
 
@@ -89,7 +89,7 @@ test("delete every picture of the ticked series through the delete dialog", asyn
   const dialog = page.getByRole("dialog", { name: "Delete artwork" });
   await expect(dialog).toContainText("Delete 5 artworks?");
   await dialog.getByRole("button", { name: "Move 5 to trash" }).click();
-  await expect(page.getByRole("status")).toContainText("Moved 5 artwork(s) to the NAS trash");
+  await expect(page.getByRole("status")).toContainText("Moving 5 artwork(s) to the NAS trash");
   expect(posts(state, "/api/series/bulk/images")).toEqual([{ series_ids: [5, 9] }]);
   expect(posts(state, "/api/images/delete")).toEqual([{ image_ids: [3, 1, 2, 7, 8], permanent: false, confirm: false }]);
 });
@@ -103,7 +103,7 @@ test("more than 5000 pictures are deleted in batches the server accepts", async 
   await page.getByRole("toolbar", { name: "Series actions" }).getByRole("button", { name: "🗑 Delete their pictures…" }).click();
   const dialog = page.getByRole("dialog", { name: "Delete artwork" });
   await dialog.getByRole("button", { name: "Move 6001 to trash" }).click();
-  await expect(page.getByRole("status")).toContainText("Moved 6001 artwork(s) to the NAS trash");
+  await expect(page.getByRole("status")).toContainText("Moving 6001 artwork(s) to the NAS trash");
   expect(posts(state, "/api/images/delete").map((b) => (b as { image_ids: number[] }).image_ids.length)).toEqual([5000, 1001]);
 });
 
@@ -188,7 +188,7 @@ test("Select pages: thumbnails to tick by click, drag, Shift-click, Ctrl+A and E
   await bar.getByRole("button", { name: "🗑 Delete 3…" }).click();
   const dialog = page.getByRole("dialog", { name: "Delete artwork" });
   await dialog.getByRole("button", { name: "Move 3 to trash" }).click();
-  await expect(page.getByRole("status")).toContainText("Moved 3 artwork(s) to the NAS trash");
+  await expect(page.getByRole("status")).toContainText("Moving 3 artwork(s) to the NAS trash");
   expect(posts(state, "/api/images/delete")).toEqual([{ image_ids: [3, 1, 2], permanent: false, confirm: false }]); // reading order
   await expect(bar).toContainText("0 selected");
 

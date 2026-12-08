@@ -1,0 +1,52 @@
+name: autofix
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: autofix-${{ github.head_ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  autofix:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Ruff
+        run: pip install --no-cache-dir ruff==0.8.3
+
+      - name: Auto-fix and format Python
+        working-directory: backend
+        run: |
+          ruff check --fix app tests
+          ruff format app tests
+
+      - name: Format Rust
+        working-directory: backend/native
+        run: cargo fmt
+
+      - name: Commit and push auto-fixes
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No formatting or lint fixes needed."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "style: auto-fix lint and formatting"
+          git push origin "HEAD:${{ github.event.pull_request.head.ref }}"
