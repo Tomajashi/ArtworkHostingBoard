@@ -29,9 +29,11 @@ NUMERIC_KEYS: dict[str, tuple[str, float | None, float | None]] = {
     "score_store_limit": ("int", 10, 5000),
     "detector_score_threshold": ("float", 0.0, 1.0),
     "detector_max_crops": ("int", 1, 100),
+    "detector_batch_size": ("int", 1, 32),
     "min_crop_pixels": ("int", 8, 1024),
     "embed_batch_size": ("int", 1, 256),
     "tagger_batch_size": ("int", 1, 128),
+    "gpu_mem_limit_mb": ("int", 0, 131072),
     "cluster_min_size": ("int", 1, 50),
     "cluster_min_samples": ("int", 1, 50),
     "inbox_min_size": ("int", 1, 50),
@@ -72,6 +74,7 @@ CHOICE_KEYS: dict[str, tuple[str, ...]] = {
     "safe_mode_style": ("hide", "blur"),
     "detector_backend": ("auto", "imgutils", "onnx", "whole_image"),
     "embed_backend": ("auto", "imgutils", "onnx", "fallback"),
+    "gpu_profile": ("balanced", "max"),
     "tagger_model": ("wd-eva02-large-tagger-v3", "wd-swinv2-tagger-v3", "wd-v1-4-moat-tagger-v2"),
     "saucenao_max_rating": ("general", "sensitive", "questionable", "explicit"),
 }
@@ -90,6 +93,8 @@ MODEL_KEYS: tuple[str, ...] = ("tagger_model", "detector_model", "embed_model")
 # Everything that requires dropping cached models/sessions when it changes.
 RELOAD_KEYS: tuple[str, ...] = MODEL_KEYS + (
     "use_gpu",
+    "gpu_profile",
+    "gpu_mem_limit_mb",
     "onnx_threads",
     "detector_backend",
     "embed_backend",

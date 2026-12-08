@@ -12,7 +12,7 @@ type Field = { key: string; kind: "int" | "float" | "choice" | "bool"; min?: num
 type SettingsPage = { values: Record<string, unknown>; overrides: Record<string, unknown>; defaults: Record<string, unknown>; schema: Field[] };
 
 const GROUPS: Array<[string, string[]]> = [
-  ["Tagging", ["general_threshold", "character_threshold", "tagger_model", "score_store_limit"]],
+  ["Tagging", ["general_threshold", "character_threshold", "tagger_model", "tagger_batch_size", "score_store_limit"]],
   [
     "Characters",
     [
@@ -22,9 +22,9 @@ const GROUPS: Array<[string, string[]]> = [
       "cluster_interval_minutes",
     ],
   ],
-  ["Detection", ["detector_model", "detector_backend", "detector_score_threshold", "detector_max_crops", "min_crop_pixels", "embed_model", "embed_backend", "embed_batch_size"]],
+  ["Detection", ["detector_model", "detector_backend", "detector_score_threshold", "detector_max_crops", "detector_batch_size", "min_crop_pixels", "embed_model", "embed_backend", "embed_batch_size"]],
   ["Videos", ["video_sample_frames"]],
-  ["NAS & performance", ["scan_interval_minutes", "scan_threads", "scan_io_pause_ms", "scan_missing_guard", "gc_interval_minutes", "preview_cache_max_mb", "gc_prune_missing_days", "worker_throttle_ms", "batch_images", "onnx_threads", "use_gpu"]],
+  ["NAS & performance", ["scan_interval_minutes", "scan_threads", "scan_io_pause_ms", "scan_missing_guard", "gc_interval_minutes", "preview_cache_max_mb", "gc_prune_missing_days", "worker_throttle_ms", "batch_images", "onnx_threads", "use_gpu", "gpu_profile", "gpu_mem_limit_mb"]],
   ["Display", ["safe_rating_ceiling", "safe_mode_default", "safe_mode_style", "thumb_size", "preview_size", "page_size_default", "page_size_max", "dedup_max_distance"]],
   ["Reverse search", ["saucenao_max_rating", "saucenao_min_similarity"]],
 ];
@@ -43,6 +43,20 @@ type Calibration = {
   histogram?: { edges: number[]; same: number[]; different: number[] };
 };
 
+type GpuInfo = {
+  use_gpu: boolean;
+  gpu_profile: "balanced" | "max";
+  gpu_max_active: boolean;
+  gpu_backend: string;
+  gpu_mem_limit_mb: number;
+  configured_providers: string[];
+  available_providers: string[];
+  cuda_available: boolean;
+  openvino_available: boolean;
+  devices: Array<{ name: string; memory_total_mb: number; memory_used_mb: number; utilization_pct: number }>;
+  effective_batches: { images: number; tagger: number; detector: number; embed: number };
+};
+
 type SystemInfo = {
   version: string;
   auth_mode: string;
@@ -50,6 +64,8 @@ type SystemInfo = {
   library_readable: boolean;
   warnings: string[];
   paths: Record<string, string | null>;
+  gpu?: boolean;
+  gpu_info?: GpuInfo;
   providers: string[];
   worker: { online: boolean; paused: boolean; concurrency: number };
   gc?: {
@@ -78,6 +94,7 @@ export function Settings() {
         </div>
       </div>
       <SystemPanel />
+      <GpuPanel />
       <LibraryPanel />
       <PhonePanel />
       <DisplayPanel />
@@ -122,6 +139,102 @@ function SystemPanel() {
             </dd>
           </>
         )}
+      </dl>
+    </div>
+  );
+}
+
+function GpuPanel() {
+  const qc = useQueryClient();
+  const notice = useNotice();
+  const info = useQuery({ queryKey: ["system"], queryFn: () => api<SystemInfo>("/api/system/info") });
+  const setMode = useMutation({
+    mutationFn: (values: Record<string, unknown>) =>
+      api("/api/settings", { method: "PUT", json: { values } }),
+    onSuccess: (_res, values) => {
+      const label = !values.use_gpu
+        ? "CPU only"
+        : values.gpu_profile === "max"
+          ? "Max GPU"
+          : "Balanced GPU";
+      notice(`GPU mode set to ${label}. Applies to the next worker job.`);
+      void qc.invalidateQueries({ queryKey: ["system"] });
+      void qc.invalidateQueries({ queryKey: ["settings"] });
+      void qc.invalidateQueries({ queryKey: ["stats"] });
+    },
+    onError: (e) => notice(e.message),
+  });
+  const g = info.data?.gpu_info;
+  if (!g) return null;
+  const mode: "cpu" | "balanced" | "max" = !g.use_gpu
+    ? "cpu"
+    : g.gpu_profile === "max"
+      ? "max"
+      : "balanced";
+  return (
+    <div className="panel">
+      <div className="panel-head">
+        <h2>GPU acceleration</h2>
+        <div className="button-row">
+          <button
+            type="button"
+            className={mode === "cpu" ? "primary" : "secondary"}
+            disabled={setMode.isPending}
+            onClick={() => setMode.mutate({ use_gpu: false })}
+          >
+            CPU only
+          </button>
+          <button
+            type="button"
+            className={mode === "balanced" ? "primary" : "secondary"}
+            disabled={setMode.isPending}
+            onClick={() => setMode.mutate({ use_gpu: true, gpu_profile: "balanced" })}
+          >
+            Balanced GPU
+          </button>
+          <button
+            type="button"
+            className={mode === "max" ? "primary" : "secondary"}
+            disabled={setMode.isPending}
+            onClick={() => setMode.mutate({ use_gpu: true, gpu_profile: "max" })}
+          >
+            Max GPU
+          </button>
+        </div>
+      </div>
+      <p className="muted">
+        Choose whether the worker uses your GPU: <b>Balanced GPU</b> keeps VRAM compact for desktop sharing, while{" "}
+        <b>Max GPU</b> enables exhaustive cuDNN tuning, dynamic YOLOv8 batching, cross-batch CCIP embedding, and auto OOM splitting.
+      </p>
+      {g.use_gpu && !g.cuda_available && !g.openvino_available && (
+        <p className="warning-box">
+          ⚠ GPU mode is enabled, but this image only has CPUExecutionProvider (available: {g.available_providers.join(", ") || "none"}).
+        </p>
+      )}
+      <dl className="kv">
+        <dt>Device</dt>
+        <dd>
+          {g.devices.length
+            ? g.devices
+                .map(
+                  (dev) =>
+                    `${dev.name} (${dev.memory_used_mb.toLocaleString()} / ${dev.memory_total_mb.toLocaleString()} MB · ${dev.utilization_pct}% util)`
+                )
+                .join(" · ")
+            : g.cuda_available
+              ? "NVIDIA CUDA ready"
+              : g.openvino_available
+                ? "OpenVINO GPU ready"
+                : "No GPU device detected"}
+        </dd>
+        <dt>Providers</dt>
+        <dd>{g.configured_providers.join(", ")}</dd>
+        <dt>Active batches</dt>
+        <dd>
+          claim {g.effective_batches.images} · tagger {g.effective_batches.tagger} · detector {g.effective_batches.detector} · embed{" "}
+          {g.effective_batches.embed}
+          {g.gpu_mem_limit_mb > 0 ? ` · VRAM cap ${g.gpu_mem_limit_mb} MB` : ""}
+        </dd>
       </dl>
     </div>
   );

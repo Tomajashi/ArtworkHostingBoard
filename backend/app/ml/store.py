@@ -12,11 +12,15 @@ from __future__ import annotations
 import json
 import logging
 import shutil
+import subprocess
 import tempfile
 import threading
+import time
+from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 
@@ -284,9 +288,135 @@ def _download(spec: ModelSpec, filename: str, dest: Path) -> Path:
 
 # --------------------------------------------------------------------- onnx session cache
 
-_SESSIONS: dict[tuple[str, tuple[str, ...], int], Any] = {}
+_SESSIONS: dict[tuple[str, tuple[str, ...], int, str, int], Any] = {}
 _SESSION_LOCK = threading.Lock()
 _PRELOADED = False
+_GPU_PROBE_LOCK = threading.Lock()
+_GPU_PROBE_CACHE: tuple[float, dict[str, Any]] | None = None
+_GPU_PROBE_TTL_SECONDS = 60.0
+
+T = TypeVar("T")
+R = TypeVar("R")
+
+_OOM_MARKERS = (
+    "out of memory",
+    "cuda_out_of_memory",
+    "cudaerrormemoryallocation",
+    "bfcarena",
+    "failed to allocate memory",
+    "cuda allocation failed",
+)
+
+
+def is_oom_error(exc: BaseException) -> bool:
+    """True when an ONNX Runtime / CUDA error looks like a VRAM exhaustion failure."""
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _OOM_MARKERS)
+
+
+def run_batched_oom_safe(
+    items: Sequence[T],
+    batch_size: int,
+    fn: Callable[[Sequence[T]], R],
+) -> list[R]:
+    """Run ``fn`` over chunks of ``items``, halving chunk size automatically on CUDA OOM."""
+    out: list[R] = []
+    step = max(1, int(batch_size))
+
+    def _run_chunk(chunk: Sequence[T]) -> None:
+        try:
+            out.append(fn(chunk))
+        except Exception as exc:
+            if len(chunk) > 1 and is_oom_error(exc):
+                mid = max(1, len(chunk) // 2)
+                log.warning(
+                    "GPU OOM on batch of %d; splitting to %d and %d",
+                    len(chunk),
+                    mid,
+                    len(chunk) - mid,
+                )
+                _run_chunk(chunk[:mid])
+                _run_chunk(chunk[mid:])
+                return
+            raise
+
+    for start in range(0, len(items), step):
+        _run_chunk(items[start : start + step])
+    return out
+
+
+def _probe_gpu_hardware() -> dict[str, Any]:
+    global _GPU_PROBE_CACHE
+    now = time.monotonic()
+    with _GPU_PROBE_LOCK:
+        if _GPU_PROBE_CACHE is not None and (now - _GPU_PROBE_CACHE[0]) < _GPU_PROBE_TTL_SECONDS:
+            return _GPU_PROBE_CACHE[1]
+
+    available: list[str] = []
+    try:
+        import onnxruntime as ort
+
+        if settings.use_gpu and settings.gpu_backend == "cuda":
+            _preload_cuda(ort)
+        available = sorted(ort.get_available_providers())
+    except Exception:  # pragma: no cover - optional runtime check
+        available = []
+
+    devices: list[dict[str, Any]] = []
+    with suppress(OSError, subprocess.SubprocessError, ValueError):
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,memory.used,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) < 4:
+                    continue
+                devices.append(
+                    {
+                        "name": parts[0],
+                        "memory_total_mb": int(float(parts[1])),
+                        "memory_used_mb": int(float(parts[2])),
+                        "utilization_pct": int(float(parts[3])),
+                    }
+                )
+
+    probe = {"available_providers": available, "devices": devices}
+    with _GPU_PROBE_LOCK:
+        _GPU_PROBE_CACHE = (now, probe)
+    return probe
+
+
+def gpu_hardware_info() -> dict[str, Any]:
+    """Live GPU mode settings combined with cached hardware/provider detection."""
+    hw = _probe_gpu_hardware()
+    available = set(hw["available_providers"])
+    return {
+        "use_gpu": settings.use_gpu,
+        "gpu_profile": settings.gpu_profile,
+        "gpu_max_active": settings.gpu_max_active,
+        "gpu_backend": settings.gpu_backend,
+        "gpu_mem_limit_mb": settings.gpu_mem_limit_mb,
+        "configured_providers": list(settings.onnx_providers),
+        "available_providers": sorted(available),
+        "cuda_available": "CUDAExecutionProvider" in available,
+        "openvino_available": "OpenVINOExecutionProvider" in available,
+        "devices": list(hw["devices"]),
+        "effective_batches": {
+            "images": settings.effective_batch_images,
+            "tagger": settings.effective_tagger_batch_size,
+            "detector": settings.effective_detector_batch_size,
+            "embed": settings.effective_embed_batch_size,
+        },
+    }
 
 
 def _preload_cuda(ort: Any) -> None:
@@ -311,17 +441,24 @@ def resolve_providers(available: set[str]) -> list[Any]:
         if name not in available:
             continue
         if name == "CUDAExecutionProvider":
-            providers.append(
-                (
-                    "CUDAExecutionProvider",
-                    {
-                        "device_id": settings.gpu_device_id,
-                        # grow the memory arena only as needed (the default doubles it)
-                        "arena_extend_strategy": "kSameAsRequested",
-                        "cudnn_conv_algo_search": "HEURISTIC",
-                    },
-                )
-            )
+            if settings.gpu_max_active:
+                opts: dict[str, Any] = {
+                    "device_id": settings.gpu_device_id,
+                    "arena_extend_strategy": "kNextPowerOfTwo",
+                    "cudnn_conv_algo_search": "EXHAUSTIVE",
+                    "cudnn_conv_use_max_workspace": "1",
+                    "do_copy_in_default_stream": "1",
+                }
+            else:
+                opts = {
+                    "device_id": settings.gpu_device_id,
+                    # grow the memory arena only as needed (the default doubles it)
+                    "arena_extend_strategy": "kSameAsRequested",
+                    "cudnn_conv_algo_search": "HEURISTIC",
+                }
+            if settings.gpu_mem_limit_mb > 0:
+                opts["gpu_mem_limit"] = str(int(settings.gpu_mem_limit_mb) * 1024 * 1024)
+            providers.append(("CUDAExecutionProvider", opts))
         elif name == "OpenVINOExecutionProvider":
             providers.append(
                 ("OpenVINOExecutionProvider", {"device_type": settings.openvino_device})
@@ -339,7 +476,13 @@ def onnx_session(path: Path, *, intra_op_threads: int | None = None):
 
     threads = intra_op_threads if intra_op_threads is not None else settings.onnx_threads
     wanted = tuple(settings.onnx_providers)
-    key = (str(path.resolve()), wanted, int(threads or 0))
+    key = (
+        str(path.resolve()),
+        wanted,
+        int(threads or 0),
+        settings.gpu_profile,
+        int(settings.gpu_mem_limit_mb),
+    )
     with _SESSION_LOCK:
         cached = _SESSIONS.get(key)
         if cached is not None:

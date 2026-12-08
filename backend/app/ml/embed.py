@@ -21,7 +21,14 @@ from typing import Any, Protocol
 import numpy as np
 from PIL import Image
 
-from app.ml.store import input_name, model_file, onnx_session, optional_json, run_session
+from app.ml.store import (
+    input_name,
+    model_file,
+    onnx_session,
+    optional_json,
+    run_batched_oom_safe,
+    run_session,
+)
 from app.settings import settings
 
 log = logging.getLogger(__name__)
@@ -111,17 +118,22 @@ class CcipEmbedder:
         std = np.asarray(CCIP_STD, dtype=np.float32)[:, None, None]
         return (data - mean) / std
 
-    def embed(self, images: list[Image.Image]) -> np.ndarray:
+    def preprocess(self, image: Image.Image) -> np.ndarray:
+        return self._preprocess(image)
+
+    def embed(self, images: list[Image.Image | np.ndarray]) -> np.ndarray:
         if not images:
             return np.zeros((0, EMBED_DIM), dtype=np.float32)
         self.load()
-        out: list[np.ndarray] = []
-        size = settings.embed_batch_size
-        for start in range(0, len(images), size):
-            chunk = images[start : start + size]
-            batch = np.stack([self._preprocess(img) for img in chunk]).astype(np.float32)
+
+        def _run_chunk(chunk: list[Image.Image | np.ndarray]) -> np.ndarray:
+            batch = np.stack(
+                [item if isinstance(item, np.ndarray) else self._preprocess(item) for item in chunk]
+            ).astype(np.float32)
             feats = run_session(self._feat, {self._feat_input: batch})[0]
-            out.append(np.asarray(feats, dtype=np.float32).reshape(len(chunk), -1))
+            return np.asarray(feats, dtype=np.float32).reshape(len(chunk), -1)
+
+        out = run_batched_oom_safe(images, settings.effective_embed_batch_size, _run_chunk)
         result = np.concatenate(out, axis=0)
         if result.shape[1] != EMBED_DIM:
             raise RuntimeError(

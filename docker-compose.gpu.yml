@@ -20,6 +20,8 @@ services:
     environment:
       USE_GPU: "true"
       GPU_BACKEND: cuda
+      GPU_PROFILE: ${GPU_PROFILE:-balanced}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
       BATCH_IMAGES: ${BATCH_IMAGES:-16}
     deploy:
       resources:
