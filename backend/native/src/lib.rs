@@ -18,6 +18,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 mod dedup;
+mod gc;
 mod optics;
 mod resize;
 
@@ -287,6 +288,81 @@ fn optics_py<'py>(
     Ok(labels.into_pyarray(py))
 }
 
+type GcCounts = (u64, u64, u64, u64, u64, u64, u64, u64, u64);
+
+/// gc_sweep(...) -> (thumbs_removed, previews_evicted, crops_removed, temp_removed,
+///                   empty_dirs_removed, bytes_freed, thumbs_bytes, crops_bytes, cache_bytes)
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    thumb_dir,
+    crop_dir,
+    cache_dir,
+    all_image_ids,
+    trashed_only_ids,
+    prune_missing_ids,
+    live_detection_ids,
+    thumb_size,
+    preview_size,
+    preview_cache_max_mb,
+    temp_max_age_secs,
+    now_ts,
+    dry_run=false,
+    threads=0,
+))]
+fn gc_sweep(
+    py: Python<'_>,
+    thumb_dir: &str,
+    crop_dir: &str,
+    cache_dir: &str,
+    all_image_ids: PyReadonlyArray1<'_, i64>,
+    trashed_only_ids: PyReadonlyArray1<'_, i64>,
+    prune_missing_ids: PyReadonlyArray1<'_, i64>,
+    live_detection_ids: PyReadonlyArray1<'_, i64>,
+    thumb_size: i64,
+    preview_size: i64,
+    preview_cache_max_mb: i64,
+    temp_max_age_secs: f64,
+    now_ts: f64,
+    dry_run: bool,
+    threads: usize,
+) -> PyResult<GcCounts> {
+    let all_ids = borrow_1d(&all_image_ids);
+    let trashed_ids = borrow_1d(&trashed_only_ids);
+    let missing_ids = borrow_1d(&prune_missing_ids);
+    let det_ids = borrow_1d(&live_detection_ids);
+    let res = py.allow_threads(|| {
+        in_pool(threads, || {
+            gc::gc_sweep(
+                thumb_dir,
+                crop_dir,
+                cache_dir,
+                &all_ids,
+                &trashed_ids,
+                &missing_ids,
+                &det_ids,
+                thumb_size,
+                preview_size,
+                preview_cache_max_mb,
+                temp_max_age_secs,
+                now_ts,
+                dry_run,
+            )
+        })
+    })?;
+    Ok((
+        res.thumbs_removed,
+        res.previews_evicted,
+        res.crops_removed,
+        res.temp_removed,
+        res.empty_dirs_removed,
+        res.bytes_freed,
+        res.thumbs_bytes,
+        res.crops_bytes,
+        res.cache_bytes,
+    ))
+}
+
 #[pymodule]
 fn board_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -297,5 +373,6 @@ fn board_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(diff_heatmap, module)?)?;
     module.add_function(wrap_pyfunction!(resize_bilinear, module)?)?;
     module.add_function(wrap_pyfunction!(optics_py, module)?)?;
+    module.add_function(wrap_pyfunction!(gc_sweep, module)?)?;
     Ok(())
 }

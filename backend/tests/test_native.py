@@ -252,3 +252,94 @@ def test_diff_heatmap_matches_numpy():
         got = native.diff_heatmap(a, b, 8)
         assert got.shape == expected.shape and got.dtype == np.uint8
         assert np.allclose(got, expected, atol=1)
+
+
+def test_gc_sweep_matches_python(session, tmp_path, monkeypatch, python_only):
+    import datetime as dt
+    import os
+    import shutil
+    import time
+
+    from app.enums import PathFlag
+    from app.models import Detection, Image, ImagePath
+    from app.pipeline import gc, thumbs
+
+    now = dt.datetime.now(dt.UTC)
+    active = Image(sha256="gc-active", width=100, height=100, format="png")
+    active2 = Image(sha256="gc-active2", width=100, height=100, format="png")
+    trashed = Image(sha256="gc-trashed", width=100, height=100, format="png", trashed_at=now)
+    missing = Image(sha256="gc-missing", width=100, height=100, format="png")
+    session.add_all([active, active2, trashed, missing])
+    session.flush()
+    session.add_all(
+        [
+            ImagePath(image_id=active.id, path="/lib/a.png", flag=PathFlag.ok, last_seen_at=now),
+            ImagePath(image_id=active2.id, path="/lib/a2.png", flag=PathFlag.ok, last_seen_at=now),
+            ImagePath(
+                image_id=trashed.id, path="/lib/t.png", flag=PathFlag.trashed, last_seen_at=now
+            ),
+            ImagePath(
+                image_id=missing.id,
+                path="/lib/m.png",
+                flag=PathFlag.missing,
+                last_seen_at=now - dt.timedelta(days=20),
+            ),
+        ]
+    )
+    det = Detection(image_id=active.id, x=0.1, y=0.1, w=0.5, h=0.5)
+    session.add(det)
+    session.commit()
+
+    monkeypatch.setattr(settings, "preview_cache_max_mb", 1)
+    monkeypatch.setattr(settings, "gc_prune_missing_days", 7)
+
+    def _populate(root):
+        monkeypatch.setattr(settings, "data_path", root)
+        thumbs.ensure_dirs()
+        now_ts = time.time()
+
+        def put(p, size, age=10.0):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"z" * size)
+            ts = now_ts - age
+            os.utime(p, (ts, ts))
+
+        put(thumbs.thumb_path(active.id, 256), 100)
+        put(thumbs.thumb_path(active.id, 1280), 700_000, age=100)
+        put(thumbs.thumb_path(active2.id, 1280), 700_000, age=5000)
+        put(thumbs.thumb_path(trashed.id, 256), 80)
+        put(thumbs.thumb_path(trashed.id, 1280), 60)
+        put(thumbs.thumb_path(missing.id, 256), 50)
+        put(thumbs.thumb_path(missing.id, 1280), 900_000, age=5000)
+        put(thumbs.thumb_path(999_111, 256), 40)
+        put(thumbs.thumb_path(active.id, 512), 70)
+        put(settings.thumb_dir / "777" / ".tmpfile.tmp", 30, age=7200)
+        put(settings.thumb_dir / "777" / ".fresh.tmp", 30, age=60)
+        put(thumbs.crop_path(det.id, 224), 45)
+        put(thumbs.crop_path(999_222, 224), 55)
+        put(settings.cache_dir / "session.key", 32, age=99999)
+        put(settings.cache_dir / "worker.heartbeat", 32, age=99999)
+        put(settings.cache_dir / "old.part", 25, age=7200)
+
+    def _snapshot(root):
+        return sorted(str(p.relative_to(root)) for p in root.rglob("*"))
+
+    rust_root = tmp_path / "rust"
+    py_root = tmp_path / "py"
+    _populate(rust_root)
+    shutil.copytree(rust_root, py_root)
+
+    monkeypatch.setattr(settings, "data_path", rust_root)
+    rust_dry = gc.collect_garbage(session, dry_run=True)
+    rust_real = gc.collect_garbage(session, dry_run=False)
+    rust_tree = _snapshot(rust_root)
+
+    python_only()
+    monkeypatch.setattr(settings, "data_path", py_root)
+    py_dry = gc.collect_garbage(session, dry_run=True)
+    py_real = gc.collect_garbage(session, dry_run=False)
+    py_tree = _snapshot(py_root)
+
+    assert rust_dry == py_dry
+    assert rust_real == py_real
+    assert rust_tree == py_tree
