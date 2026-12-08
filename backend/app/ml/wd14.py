@@ -49,6 +49,12 @@ class TagVocabulary:
     general_idx: list[int]
     character_idx: list[int]
     rating_idx: list[int]
+    general_arr: np.ndarray = field(init=False)
+    character_arr: np.ndarray = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.general_arr = np.asarray(self.general_idx, dtype=np.intp)
+        self.character_arr = np.asarray(self.character_idx, dtype=np.intp)
 
 
 @lru_cache(maxsize=4)
@@ -108,20 +114,23 @@ class Wd14Tagger:
 
     # -- inference -----------------------------------------------------------
     def preprocess(self, image: Image.Image) -> np.ndarray:
-        """Pad to a white square, then resize (SmilingWolf's reference preprocessing).
+        """Resize to fit ``size`` then pad to a white square (SmilingWolf's reference space).
 
-        Stretching a non-square image straight to the model size distorts proportions and
-        measurably hurts accuracy, so the image is centred on a white canvas first.
+        Resizing before padding avoids allocating a full-resolution ``max(w, h)^2`` intermediate
+        canvas for tall/wide comics and strips.
         """
         size = self._size or 448
         rgb = image.convert("RGB")
-        side = max(rgb.size)
-        canvas = Image.new("RGB", (side, side), (255, 255, 255))
-        canvas.paste(rgb, ((side - rgb.width) // 2, (side - rgb.height) // 2))
-        if side != size:
-            canvas = canvas.resize((size, size), Image.Resampling.BICUBIC)
-        arr = np.asarray(canvas, dtype=np.float32)[..., ::-1]  # RGB -> BGR, keeps 0-255
-        return arr
+        w, h = rgb.size
+        if w == size and h == size:
+            return np.asarray(rgb, dtype=np.float32)[..., ::-1]  # RGB -> BGR, keeps 0-255
+        scale = size / max(w, h)
+        nw = max(1, int(round(w * scale)))
+        nh = max(1, int(round(h * scale)))
+        resized = rgb if (nw, nh) == (w, h) else rgb.resize((nw, nh), Image.Resampling.BICUBIC)
+        canvas = Image.new("RGB", (size, size), (255, 255, 255))
+        canvas.paste(resized, ((size - nw) // 2, (size - nh) // 2))
+        return np.asarray(canvas, dtype=np.float32)[..., ::-1]  # RGB -> BGR, keeps 0-255
 
     def run(self, images: list[Image.Image | np.ndarray]) -> list[TagPrediction]:
         """Tag pictures, or their ``preprocess()`` output when the caller let them go already."""
@@ -149,14 +158,16 @@ class Wd14Tagger:
         floor = 0.05
         for row in scores:
             pred = TagPrediction(model=self.key)
-            for i in vocab.general_idx:
-                v = float(row[i])
-                if v >= floor:
-                    pred.general[vocab.names[i]] = v
-            for i in vocab.character_idx:
-                v = float(row[i])
-                if v >= floor:
-                    pred.characters[vocab.names[i]] = v
+            if vocab.general_arr.size:
+                gen_scores = row[vocab.general_arr]
+                for pos in np.flatnonzero(gen_scores >= floor).tolist():
+                    idx = int(vocab.general_arr[pos])
+                    pred.general[vocab.names[idx]] = float(gen_scores[pos])
+            if vocab.character_arr.size:
+                char_scores = row[vocab.character_arr]
+                for pos in np.flatnonzero(char_scores >= floor).tolist():
+                    idx = int(vocab.character_arr[pos])
+                    pred.characters[vocab.names[idx]] = float(char_scores[pos])
             for i in vocab.rating_idx:
                 pred.rating[vocab.names[i]] = float(row[i])
             results.append(pred)
