@@ -33,14 +33,17 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
 $envFile = Join-Path $Root ".env"
 $envRaw = if (Test-Path -LiteralPath $envFile) { Get-Content -LiteralPath $envFile -Raw -Encoding UTF8 } else { "" }
 $nas = ""
-if ($envRaw -match '(?m)^\s*NAS_HOST\s*=\s*(.+?)\s*$') { $nas = $Matches[1].Trim("'", '"') }
+if ($envRaw -match '(?m)^\s*NAS_HOST=[ \t]*([^\r\n#]+)') { $nas = $Matches[1].Trim().Trim("'", '"') }
 $managed = $envRaw -match '(?m)^\s*COMPOSE_FILE\s*=.*docker-compose\.managed\.yml'
 $deadline = (Get-Date).AddMinutes($WaitMinutes)
 
 Say "waiting for Docker"
 while ($true) {
+    $ErrorActionPreference = "Continue"
     & docker info --format "{{.ServerVersion}}" *> $null
-    if ($LASTEXITCODE -eq 0) { break }
+    $dockerOk = $LASTEXITCODE -eq 0
+    $ErrorActionPreference = "Stop"
+    if ($dockerOk) { break }
     if ((Get-Date) -gt $deadline) { Say "Docker did not start within $WaitMinutes minutes"; exit 1 }
     Start-Sleep -Seconds 10
 }
@@ -58,8 +61,11 @@ if ($nas -and -not $managed) {
 
 for ($attempt = 1; $attempt -le 5; $attempt++) {
     Say "docker compose up (attempt $attempt)"
+    $ErrorActionPreference = "Continue"
     & docker compose up -d --wait *>> $Log
-    if ($LASTEXITCODE -eq 0) { Say "the board is running"; exit 0 }
+    $upOk = $LASTEXITCODE -eq 0
+    $ErrorActionPreference = "Stop"
+    if ($upOk) { Say "the board is running"; exit 0 }
     Start-Sleep -Seconds 30
 }
 Say "could not start the board; see $Log"

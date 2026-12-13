@@ -39,7 +39,10 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
 
 function Invoke-Docker {
     $out = & docker @args
-    if ($LASTEXITCODE -ne 0) { throw "docker $($args -join ' ') failed" }
+    if ($LASTEXITCODE -ne 0) {
+        $safe = ($args -join ' ') -replace 'password=[^,\s]+', 'password=***'
+        throw "docker $safe failed"
+    }
     return $out
 }
 
@@ -76,16 +79,29 @@ function Set-EnvValue([string]$name, [string]$value) {
 }
 
 # 1. what the web UI asked for
+$allowedKeys = @(
+    "LIBRARY_SOURCE", "LIBRARY_HOST_PATH", "LIBRARY_MODE", "NAS_HOST",
+    "SMB_SHARE", "SMB_VERSION", "SMB_USERNAME", "SMB_PASSWORD",
+    "NFS_EXPORT", "NFS_VERSION", "LIBRARY_CLIENT_PATH"
+)
 $lines = & docker compose exec -T app board library-target
 if ($LASTEXITCODE -ne 0) { throw "could not reach the app container; is the board running (docker compose ps)?" }
 $target = [ordered]@{}
-foreach ($line in $lines) { if ($line -match '^([A-Z_]+)=(.*)$') { $target[$Matches[1]] = $Matches[2] } }
+foreach ($line in $lines) {
+    if ($line -match '^([A-Z_]+)=(.*)$') {
+        $k = $Matches[1]; $v = $Matches[2]
+        if ($allowedKeys -notcontains $k) { throw "unexpected key from app: $k" }
+        if ($v -match '[\x00-\x1f\x7f]') { throw "$k contains control characters" }
+        $target[$k] = $v
+    }
+}
 if ($target.Count -eq 0) {
     Write-Host "No pending library change. Choose one in the web UI: Settings -> Library."
     exit 0
 }
 $source = $target["LIBRARY_SOURCE"]
 $target.Remove("LIBRARY_SOURCE")
+if (@("bind", "smb", "nfs") -notcontains $source) { throw "unsupported LIBRARY_SOURCE: $source" }
 function Get-Wanted([string]$name) { if ($target.Contains($name)) { return $target[$name] } return (Get-EnvValue $name) }
 
 if ($AskPassword) {
@@ -109,32 +125,47 @@ $image = (Invoke-Docker inspect --format "{{.Config.Image}}" $cid).Trim()
 $libraryVolume = (Invoke-Docker inspect --format '{{range .Mounts}}{{if eq .Destination "/library"}}{{.Name}}{{end}}{{end}}' $cid).Trim()
 
 $hostName = Get-Wanted "NAS_HOST"
-if ($source -eq "bind") {
-    $folder = Get-Wanted "LIBRARY_HOST_PATH"
-    $full = if ([IO.Path]::IsPathRooted($folder)) { $folder } else { Join-Path $Root $folder }
-    if (-not (Test-Path -LiteralPath $full -PathType Container)) { throw "folder not found: $full" }
-    $count = @(Get-ChildItem -LiteralPath $full -Force | Select-Object -First 1000).Count
-} else {
-    $probe = "artwork-board-probe-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
-    if ($source -eq "smb") {
-        $password = Get-Wanted "SMB_PASSWORD"
-        if ($password.Contains(",")) { throw "the SMB password contains a comma, which Docker's CIFS options cannot carry" }
-        $mode = if ((Get-Wanted "LIBRARY_MODE") -eq "rw") { "rw" } else { "ro" }
-        $opts = "addr=$hostName,username=$(Get-Wanted 'SMB_USERNAME'),password=$password,vers=$(Get-Wanted 'SMB_VERSION'),$mode,iocharset=utf8,noserverino"
-        Invoke-Docker volume create --driver local --opt type=cifs --opt "device=//$hostName/$(Get-Wanted 'SMB_SHARE')" --opt "o=$opts" $probe | Out-Null
-    } else {
-        $mode = if ((Get-Wanted "LIBRARY_MODE") -eq "rw") { "rw" } else { "ro" }
-        $opts = "addr=$hostName,nfsvers=$(Get-Wanted 'NFS_VERSION'),$mode,soft,timeo=150,retrans=3"
-        Invoke-Docker volume create --driver local --opt type=nfs --opt "device=:$(Get-Wanted 'NFS_EXPORT')" --opt "o=$opts" $probe | Out-Null
+switch ($source) {
+    "bind" {
+        $folder = Get-Wanted "LIBRARY_HOST_PATH"
+        $full = if ([IO.Path]::IsPathRooted($folder)) { $folder } else { Join-Path $Root $folder }
+        if (-not (Test-Path -LiteralPath $full -PathType Container)) { throw "folder not found: $full" }
+        $count = @(Get-ChildItem -LiteralPath $full -Force | Select-Object -First 1000).Count
     }
-    try {
-        Write-Host "Test-mounting the new location..."
-        $listing = & docker run --rm --entrypoint ls -v "${probe}:/probe:ro" $image -A /probe
-        if ($LASTEXITCODE -ne 0) { throw "Docker could not mount the new location (wrong address, share, user or password?). Nothing was changed." }
-        $count = @($listing).Count
-    } finally {
-        try { & docker volume rm $probe | Out-Null } catch { Write-Warning "could not remove test volume $probe" }
+    { $_ -in @("smb", "nfs") } {
+        if ($hostName -notmatch '^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$' -and $hostName -notmatch '^\[?[0-9A-Fa-f:]+\]?$') {
+            throw "invalid NAS_HOST: $hostName"
+        }
+        $rawMode = Get-Wanted "LIBRARY_MODE"
+        if ($rawMode -notin @("rw", "ro")) { throw "invalid LIBRARY_MODE: $rawMode" }
+        $probe = "artwork-board-probe-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
+        if ($source -eq "smb") {
+            $password = Get-Wanted "SMB_PASSWORD"
+            $share = Get-Wanted "SMB_SHARE"
+            $user = Get-Wanted "SMB_USERNAME"
+            $ver = Get-Wanted "SMB_VERSION"
+            if ("$password$user$share$ver".Contains(",")) { throw "SMB fields cannot contain a comma" }
+            $opts = "addr=$hostName,username=$user,password=$password,vers=$ver,$rawMode,iocharset=utf8,noserverino"
+            Invoke-Docker volume create --driver local --opt type=cifs --opt "device=//$hostName/$share" --opt "o=$opts" $probe | Out-Null
+        } else {
+            $export = Get-Wanted "NFS_EXPORT"
+            $ver = Get-Wanted "NFS_VERSION"
+            if ("$export$ver".Contains(",")) { throw "NFS fields cannot contain a comma" }
+            $opts = "addr=$hostName,nfsvers=$ver,$rawMode,soft,timeo=150,retrans=3"
+            Invoke-Docker volume create --driver local --opt type=nfs --opt "device=:$export" --opt "o=$opts" $probe | Out-Null
+        }
+        try {
+            Write-Host "Test-mounting the new location..."
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try { $listing = & docker run --rm --entrypoint ls -v "${probe}:/probe:ro" $image -A /probe } finally { $ErrorActionPreference = $prevPref }
+            if ($LASTEXITCODE -ne 0) { throw "Docker could not mount the new location (wrong address, share, user or password?). Nothing was changed." }
+            $count = @($listing).Count
+        } finally {
+            try { & docker volume rm $probe | Out-Null } catch { Write-Warning "could not remove test volume $probe" }
+        }
     }
+    default { throw "unsupported LIBRARY_SOURCE: $source" }
 }
 Write-Host "OK: the new location is reachable ($count entries at the top level)."
 if ($count -eq 0) { Write-Warning "It is empty. Check the folder path before applying." }

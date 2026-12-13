@@ -25,7 +25,8 @@
 # to be typed again. SMB_PASSWORD is only read that once; after that it lives (mode 0600) in
 # the data volume and can be removed from .env.
 x-managed: &managed
-  # SYS_ADMIN to mount; DAC_READ_SEARCH because mount.cifs refuses to run without it
+  # SYS_ADMIN to mount; DAC_READ_SEARCH because mount.cifs refuses to run without it.
+  # Replaces base no-new-privileges so mount.cifs / mount.nfs can execute if setuid.
   cap_add: [SYS_ADMIN, DAC_READ_SEARCH]
   security_opt: ["apparmor:unconfined"]
   environment:

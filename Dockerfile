@@ -19,21 +19,23 @@ RUN mkdir -p /workspace/backend && npm run build
 # The Rust routines for duplicate grouping and clustering (backend/native -> the
 # board_native wheel, see app/native.py). abi3, so only a change under backend/native
 # rebuilds this stage. The compiler version comes from backend/native/rust-toolchain.toml.
+FROM rust:1.83.0-slim-bookworm AS rust-toolchain
+
 FROM python:3.12.8-slim-bookworm AS native
-ENV PATH=/root/.cargo/bin:$PATH \
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
+COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
+COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential curl ca-certificates \
+    && apt-get install -y --no-install-recommends build-essential ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-       | sh -s -- -y --profile minimal --default-toolchain none \
     && pip install "maturin==1.7.8"
 WORKDIR /native
-COPY backend/native/rust-toolchain.toml ./
-RUN rustup show active-toolchain || rustup toolchain install
 COPY backend/native/ ./
-RUN maturin build --release --locked --out /wheels
+RUN rm -f rust-toolchain.toml && rustc --version && maturin build --release --locked --out /wheels
 
 # ---------------------------------------------------------------------------- runtime
 FROM python:3.12.8-slim-bookworm AS runtime
