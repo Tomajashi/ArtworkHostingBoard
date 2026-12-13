@@ -219,3 +219,200 @@ def test_bad_input_is_refused():
         native.optics(np.zeros((4, 4)), 9, 0.5, 2)
     with pytest.raises(ValueError, match="uint8"):
         native.region_diff(np.zeros((4, 4, 4), np.uint8), np.zeros((4, 4, 3), np.uint8), 16)
+
+
+def test_complete_linkage_matches_python(python_only):
+    rng = np.random.default_rng(7)
+    cases = []
+    for _ in range(25):
+        members = rng.choice(1000, size=int(rng.integers(2, 40)), replace=False).tolist()
+        same_pairs: set[tuple[int, int]] = set()
+        for i, a in enumerate(members):
+            for b in members[i + 1 :]:
+                if rng.random() < 0.35:
+                    same_pairs.add((min(a, b), max(a, b)))
+        fast = dedup._complete_linkage(members, same_pairs)
+        assert native.complete_linkage(members, same_pairs) == fast
+        cases.append((members, same_pairs, fast))
+    python_only()
+    for members, same_pairs, fast in cases:
+        assert dedup._complete_linkage(members, same_pairs) == fast
+
+
+def test_diff_heatmap_matches_numpy():
+    rng = np.random.default_rng(8)
+    for case in range(12):
+        h, w = (int(v) for v in rng.integers(16, 180, 2))
+        b = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+        if case % 2:
+            a = np.clip(b.astype(int) + rng.integers(-40, 40, b.shape), 0, 255).astype(np.uint8)
+        else:
+            a = rng.integers(0, 256, (*rng.integers(16, 180, 2).tolist(), 3), dtype=np.uint8)
+        expected = dedup._diff_heatmap_numpy(a, b, 8)
+        got = native.diff_heatmap(a, b, 8)
+        assert got.shape == expected.shape and got.dtype == np.uint8
+        assert np.allclose(got, expected, atol=1)
+
+
+def test_gc_sweep_matches_python(session, tmp_path, monkeypatch, python_only):
+    import datetime as dt
+    import os
+    import shutil
+    import time
+
+    from app.enums import PathFlag
+    from app.models import Detection, Image, ImagePath
+    from app.pipeline import gc, thumbs
+
+    now = dt.datetime.now(dt.UTC)
+    active = Image(sha256="gc-active", width=100, height=100, format="png")
+    active2 = Image(sha256="gc-active2", width=100, height=100, format="png")
+    trashed = Image(sha256="gc-trashed", width=100, height=100, format="png", trashed_at=now)
+    missing = Image(sha256="gc-missing", width=100, height=100, format="png")
+    session.add_all([active, active2, trashed, missing])
+    session.flush()
+    session.add_all(
+        [
+            ImagePath(image_id=active.id, path="/lib/a.png", flag=PathFlag.ok, last_seen_at=now),
+            ImagePath(image_id=active2.id, path="/lib/a2.png", flag=PathFlag.ok, last_seen_at=now),
+            ImagePath(
+                image_id=trashed.id, path="/lib/t.png", flag=PathFlag.trashed, last_seen_at=now
+            ),
+            ImagePath(
+                image_id=missing.id,
+                path="/lib/m.png",
+                flag=PathFlag.missing,
+                last_seen_at=now - dt.timedelta(days=20),
+            ),
+        ]
+    )
+    det = Detection(image_id=active.id, x=0.1, y=0.1, w=0.5, h=0.5)
+    session.add(det)
+    session.commit()
+
+    monkeypatch.setattr(settings, "preview_cache_max_mb", 1)
+    monkeypatch.setattr(settings, "gc_prune_missing_days", 7)
+
+    def _populate(root):
+        monkeypatch.setattr(settings, "data_path", root)
+        thumbs.ensure_dirs()
+        now_ts = time.time()
+
+        def put(p, size, age=10.0):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"z" * size)
+            ts = now_ts - age
+            os.utime(p, (ts, ts))
+
+        put(thumbs.thumb_path(active.id, 256), 100)
+        put(thumbs.thumb_path(active.id, 1280), 700_000, age=100)
+        put(thumbs.thumb_path(active2.id, 1280), 700_000, age=5000)
+        put(thumbs.thumb_path(trashed.id, 256), 80)
+        put(thumbs.thumb_path(trashed.id, 1280), 60)
+        put(thumbs.thumb_path(missing.id, 256), 50)
+        put(thumbs.thumb_path(missing.id, 1280), 900_000, age=5000)
+        put(thumbs.thumb_path(999_111, 256), 40)
+        put(thumbs.thumb_path(active.id, 512), 70)
+        put(settings.thumb_dir / "777" / ".tmpfile.tmp", 30, age=7200)
+        put(settings.thumb_dir / "777" / ".fresh.tmp", 30, age=60)
+        put(thumbs.crop_path(det.id, 224), 45)
+        put(thumbs.crop_path(999_222, 224), 55)
+        put(settings.cache_dir / "session.key", 32, age=99999)
+        put(settings.cache_dir / "worker.heartbeat", 32, age=99999)
+        put(settings.cache_dir / "old.part", 25, age=7200)
+
+    def _snapshot(root):
+        return sorted(str(p.relative_to(root)) for p in root.rglob("*"))
+
+    rust_root = tmp_path / "rust"
+    py_root = tmp_path / "py"
+    _populate(rust_root)
+    shutil.copytree(rust_root, py_root)
+
+    monkeypatch.setattr(settings, "data_path", rust_root)
+    rust_dry = gc.collect_garbage(session, dry_run=True)
+    rust_real = gc.collect_garbage(session, dry_run=False)
+    rust_tree = _snapshot(rust_root)
+
+    python_only()
+    monkeypatch.setattr(settings, "data_path", py_root)
+    py_dry = gc.collect_garbage(session, dry_run=True)
+    py_real = gc.collect_garbage(session, dry_run=False)
+    py_tree = _snapshot(py_root)
+
+    assert rust_dry == py_dry
+    assert rust_real == py_real
+    assert rust_tree == py_tree
+
+
+def test_optics_f32_and_symmetrize_match_reference():
+    from sklearn.cluster import OPTICS
+
+    rng = np.random.default_rng(13)
+    raw = rng.uniform(-0.1, 0.9, size=(80, 80)).astype(np.float32)
+    sym_ref = np.clip((raw + raw.T) / 2.0, 0.0, None)
+    np.fill_diagonal(sym_ref, 0.0)
+    sym_got = native.symmetrize_distance(raw.copy())
+    assert sym_got.dtype == np.float32
+    assert np.array_equal(sym_got, sym_ref)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for seed in range(12):
+            dist_f32 = _distances(seed, 90).astype(np.float32)
+            for min_samples, eps, min_size in [(2, 0.1836, 3), (5, 0.5, 2)]:
+                expected = OPTICS(
+                    max_eps=eps,
+                    min_samples=min_samples,
+                    min_cluster_size=min_size,
+                    metric="precomputed",
+                ).fit_predict(dist_f32.astype(np.float64))
+                got = native.optics(dist_f32, min_samples, eps, min_size)
+                assert np.array_equal(got, expected), (seed, min_samples, eps, min_size)
+
+
+def test_dbscan_matches_scikit_learn():
+    from sklearn.cluster import DBSCAN
+
+    for seed in range(24):
+        n = int(np.random.default_rng(seed).integers(3, 180))
+        dist_f32 = _distances(seed, n)
+        for dtype in (np.float32, np.float64):
+            mat = dist_f32.astype(dtype)
+            for eps, min_samples in [(0.15, 2), (0.35, 3), (1e-6, 2), (0.5, 1)]:
+                expected = DBSCAN(
+                    eps=eps, min_samples=min_samples, metric="precomputed"
+                ).fit_predict(mat.astype(np.float64))
+                got = native.dbscan(mat, eps, min_samples)
+                assert np.array_equal(got, expected), (seed, dtype, eps, min_samples)
+
+
+def test_ml_preprocessors_match_pillow(python_only):
+    from app.ml.detect import OnnxYoloDetector
+    from app.ml.embed import CcipEmbedder
+
+    rng = np.random.default_rng(21)
+    for size_hw in [(180, 320), (400, 120), (384, 384)]:
+        arr = rng.integers(0, 256, (*size_hw, 3), dtype=np.uint8)
+        pil = PILImage.fromarray(arr)
+
+        det = OnnxYoloDetector("yolo")
+        det._imgsz = 640
+        fast_lb = det._letterbox(pil)
+
+        emb = CcipEmbedder("ccip")
+        emb.input_size = 384
+        fast_ccip = emb._preprocess(pil)
+
+        python_only()
+        slow_lb = det._letterbox(pil)
+        slow_ccip = emb._preprocess(pil)
+        # restore native_accel for next iteration
+        settings.native_accel = True
+
+        assert fast_lb[1] == pytest.approx(slow_lb[1])
+        assert fast_lb[2:] == slow_lb[2:]
+        assert fast_lb[0].shape == slow_lb[0].shape and fast_lb[0].dtype == np.float32
+        assert np.allclose(fast_lb[0], slow_lb[0], atol=1e-6)
+        assert fast_ccip.shape == slow_ccip.shape and fast_ccip.dtype == np.float32
+        assert np.allclose(fast_ccip, slow_ccip, atol=1e-6)

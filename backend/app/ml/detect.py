@@ -20,6 +20,7 @@ from typing import Any, Protocol
 import numpy as np
 from PIL import Image
 
+from app import native
 from app.ml.store import (
     input_name,
     model_file,
@@ -150,10 +151,13 @@ class OnnxYoloDetector:
         )
 
     def _letterbox(self, image: Image.Image) -> tuple[np.ndarray, float, int, int]:
-        w, h = image.size
+        rgb = image.convert("RGB")
+        if native.enabled():
+            return native.letterbox_nchw(np.asarray(rgb, dtype=np.uint8), self._imgsz)
+        w, h = rgb.size
         scale = min(self._imgsz / w, self._imgsz / h)
         nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
-        resized = image.convert("RGB").resize((nw, nh), Image.Resampling.BILINEAR)
+        resized = rgb.resize((nw, nh), Image.Resampling.BILINEAR)
         canvas = np.full((self._imgsz, self._imgsz, 3), 114, dtype=np.uint8)
         pad_x, pad_y = (self._imgsz - nw) // 2, (self._imgsz - nh) // 2
         canvas[pad_y : pad_y + nh, pad_x : pad_x + nw] = np.asarray(resized)

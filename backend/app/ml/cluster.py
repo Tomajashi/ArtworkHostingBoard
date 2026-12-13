@@ -94,6 +94,8 @@ def _cluster_labels(dist: np.ndarray, embedder: Embedder) -> np.ndarray:
         min_samples = max(1, min(2, n))
 
     if method in ("dbscan", "cosine") or n < max(4, min_samples + 2):
+        if native.enabled():
+            return native.dbscan(dist, eps, min_samples)
         from sklearn.cluster import DBSCAN
 
         return DBSCAN(eps=eps, min_samples=min_samples, metric="precomputed").fit_predict(dist)
@@ -210,9 +212,12 @@ def run_clustering(
         log.warning("Distance matrix shape %s unexpected; using cosine", dist.shape)
         dist = cosine_distance(feats)
     # Distances must be non-negative and symmetric for precomputed metrics.
-    dist = (dist + dist.T) / 2.0
-    dist = np.clip(dist, 0.0, None)
-    np.fill_diagonal(dist, 0.0)
+    if native.enabled() and dist.dtype == np.float32:
+        dist = native.symmetrize_distance(dist)
+    else:
+        dist = (dist + dist.T) / 2.0
+        dist = np.clip(dist, 0.0, None)
+        np.fill_diagonal(dist, 0.0)
 
     labels = _cluster_labels(dist, embedder)
     groups: dict[int, list[int]] = defaultdict(list)

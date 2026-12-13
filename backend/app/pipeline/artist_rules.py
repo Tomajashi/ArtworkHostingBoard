@@ -15,6 +15,7 @@ import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -139,6 +140,7 @@ def _has_nested_repeat(nodes: Any, in_repeat: bool = False) -> bool:
     return False
 
 
+@lru_cache(maxsize=256)
 def validate_regex(pattern: str) -> re.Pattern[str]:
     """Compile a user regex and reject nested repeating quantifiers (ReDoS guard)."""
     try:
@@ -233,8 +235,11 @@ def _dig(data: Any, dotted: str) -> Any:
     for part in dotted.split("."):
         if not isinstance(node, dict):
             return None
-        lowered = {_norm_key(k): v for k, v in node.items()}
-        node = lowered.get(_norm_key(part))
+        if part in node:
+            node = node[part]
+        else:
+            lowered = {_norm_key(k): v for k, v in node.items()}
+            node = lowered.get(_norm_key(part))
         if node is None:
             return None
     return node

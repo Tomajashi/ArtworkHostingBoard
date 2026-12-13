@@ -19,6 +19,7 @@ from typing import Any
 from sqlalchemy import delete, exists, func, select
 from sqlalchemy.orm import Session
 
+from .. import native
 from ..enums import ClusterState, JobStatus, PathFlag
 from ..models import Cluster, Detection, Image, ImagePath, Job, SettingKV
 from ..settings import settings
@@ -374,23 +375,50 @@ def collect_garbage(session: Session, *, dry_run: bool = False) -> GCStats:
         if int(img_id) not in prune_missing_ids
     }
 
-    _sweep_thumbs(
-        stats,
-        all_image_ids=all_image_ids,
-        trashed_only_ids=trashed_only_ids,
-        prune_missing_ids=prune_missing_ids,
-        now_ts=now_ts,
-        dry_run=dry_run,
-        removed_paths=removed_paths,
-    )
-    _sweep_crops(
-        stats,
-        live_detection_ids=live_detection_ids,
-        now_ts=now_ts,
-        dry_run=dry_run,
-        removed_paths=removed_paths,
-    )
-    _sweep_cache(stats, now_ts=now_ts, dry_run=dry_run, removed_paths=removed_paths)
+    if native.enabled():
+        (
+            stats.thumbs_removed,
+            stats.previews_evicted,
+            stats.crops_removed,
+            stats.temp_removed,
+            stats.empty_dirs_removed,
+            stats.bytes_freed,
+            stats.thumbs_bytes,
+            stats.crops_bytes,
+            stats.cache_bytes,
+        ) = native.gc_sweep(
+            str(settings.thumb_dir),
+            str(settings.crop_dir),
+            str(settings.cache_dir),
+            all_image_ids,
+            trashed_only_ids,
+            prune_missing_ids,
+            live_detection_ids,
+            settings.thumb_size,
+            settings.preview_size,
+            settings.preview_cache_max_mb,
+            TEMP_MAX_AGE_SECONDS,
+            now_ts,
+            dry_run=dry_run,
+        )
+    else:
+        _sweep_thumbs(
+            stats,
+            all_image_ids=all_image_ids,
+            trashed_only_ids=trashed_only_ids,
+            prune_missing_ids=prune_missing_ids,
+            now_ts=now_ts,
+            dry_run=dry_run,
+            removed_paths=removed_paths,
+        )
+        _sweep_crops(
+            stats,
+            live_detection_ids=live_detection_ids,
+            now_ts=now_ts,
+            dry_run=dry_run,
+            removed_paths=removed_paths,
+        )
+        _sweep_cache(stats, now_ts=now_ts, dry_run=dry_run, removed_paths=removed_paths)
     _db_housekeeping(session, stats, now_utc, dry_run=dry_run)
 
     if not dry_run:
