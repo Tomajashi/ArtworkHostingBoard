@@ -94,7 +94,13 @@ def passwd_command(
 def config_command() -> None:
     """Show the effective settings (env + defaults, before UI overrides)."""
     data = settings.model_dump(mode="json")
-    for key in ("password_hash", "session_secret", "hf_token", "saucenao_api_key"):
+    for key in (
+        "password_hash",
+        "postgres_password",
+        "session_secret",
+        "hf_token",
+        "saucenao_api_key",
+    ):
         if data.get(key):
             data[key] = "<redacted>"
     data["database_url"] = data["database_url"].split("@")[-1]

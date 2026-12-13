@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import collections
 import datetime as dt
+import hmac
 import logging
 import os
+import secrets
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -32,10 +35,12 @@ from ..tasks.worker import set_worker_paused, worker_paused, worker_status
 from .deps import (
     SESSION_COOKIE,
     SESSION_MAX_AGE,
+    _parse_trusted_proxies,
     cookie_secure_for,
     current_user,
     hash_password,
     invalidate_password_cache,
+    is_trusted_proxy_peer,
     make_token,
     revoke_token,
     verify_password,
@@ -47,6 +52,7 @@ from .schemas import (
     LoginInput,
     PasswordChange,
     SettingsPatch,
+    SetupInput,
 )
 
 log = logging.getLogger(__name__)
@@ -73,12 +79,72 @@ def healthz() -> dict[str, str]:
 PASSWORD_KEY = "password_hash"
 
 _auth_rate_lock = threading.Lock()
-_auth_failures: dict[str, collections.deque[float]] = {}
+_auth_failures: collections.OrderedDict[str, collections.deque[float]] = collections.OrderedDict()
 _AUTH_WINDOW_SECONDS = 60.0
 _AUTH_MAX_FAILURES = 8
 
+_setup_token_lock = threading.Lock()
+_setup_token: str | None = None
+
+
+def _setup_token_path() -> Path:
+    return settings.cache_dir / "setup.token"
+
+
+def ensure_setup_token() -> str:
+    """Return the one-time first-run setup code, generating and logging it once."""
+    global _setup_token
+    with _setup_token_lock:
+        if _setup_token is not None:
+            return _setup_token
+        token_file = _setup_token_path()
+        with suppress(OSError):
+            if token_file.is_file():
+                existing = token_file.read_text(encoding="utf-8").strip()
+                if existing:
+                    _setup_token = existing
+                    return _setup_token
+        token = secrets.token_urlsafe(18)
+        try:
+            token_file.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(token)
+            except Exception:
+                with suppress(OSError):
+                    token_file.unlink()
+                raise
+        except FileExistsError:
+            with suppress(OSError):
+                existing = token_file.read_text(encoding="utf-8").strip()
+                if existing:
+                    _setup_token = existing
+                    return _setup_token
+        except OSError:
+            pass
+        _setup_token = token
+        log.warning(
+            "FIRST-RUN SETUP CODE: %s (enter this in the browser to set the password, "
+            "or pre-seed PASSWORD_HASH via `board passwd`)",
+            token,
+        )
+        return token
+
+
+def clear_setup_token() -> None:
+    global _setup_token
+    with _setup_token_lock:
+        _setup_token = None
+        with suppress(OSError):
+            _setup_token_path().unlink()
+
 
 def _client_ip(request: Request) -> str:
+    if is_trusted_proxy_peer(request):
+        xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        if xff:
+            return xff
     return request.client.host if request.client else "unknown"
 
 
@@ -102,12 +168,24 @@ def _check_auth_rate(ip: str) -> None:
 def _record_auth_failure(ip: str) -> None:
     now = time.monotonic()
     with _auth_rate_lock:
-        bucket = _auth_failures.setdefault(ip, collections.deque())
+        bucket = _auth_failures.get(ip)
+        if bucket is None:
+            bucket = collections.deque()
+            _auth_failures[ip] = bucket
         while bucket and now - bucket[0] > _AUTH_WINDOW_SECONDS:
             bucket.popleft()
         bucket.append(now)
+        _auth_failures.move_to_end(ip)
         if len(_auth_failures) > 4096:
-            _auth_failures.clear()
+            expired = [
+                k
+                for k, dq in _auth_failures.items()
+                if not dq or (now - dq[-1] > _AUTH_WINDOW_SECONDS)
+            ]
+            for k in expired:
+                _auth_failures.pop(k, None)
+            while len(_auth_failures) > 4096:
+                _auth_failures.popitem(last=False)
 
 
 def _clear_auth_failures(ip: str) -> None:
@@ -138,10 +216,13 @@ def _issue_session(request: Request, response: Response, pw_hash: str) -> None:
 def public_config(session: Db) -> dict[str, Any]:
     """Everything the SPA needs before it can authenticate."""
     overrides.refresh_overrides_if_stale(session)
+    needs_setup = settings.auth_mode == "password" and not stored_password_hash(session)
+    if needs_setup:
+        ensure_setup_token()
     return {
         "version": VERSION,
         "auth_mode": settings.auth_mode,
-        "needs_setup": settings.auth_mode == "password" and not stored_password_hash(session),
+        "needs_setup": needs_setup,
         # only the state: where the share is and why it fails is for signed-in users
         "library": _library_brief(session),
         "safe_mode_default": settings.safe_mode_default,
@@ -202,11 +283,17 @@ def login(request: Request, body: LoginInput, response: Response) -> dict[str, A
 
 @router.post("/api/setup")
 def first_run_setup(
-    request: Request, session: Db, body: LoginInput, response: Response
+    request: Request, session: Db, body: SetupInput, response: Response
 ) -> dict[str, Any]:
     """First visit with AUTH_MODE=password and no PASSWORD_HASH: choose the password."""
     if settings.auth_mode != "password" or stored_password_hash(session):
         raise HTTPException(status_code=409, detail="a password is already configured")
+    ip = _client_ip(request)
+    _check_auth_rate(ip)
+    expected = ensure_setup_token()
+    if not body.setup_token or not hmac.compare_digest(body.setup_token.strip(), expected):
+        _record_auth_failure(ip)
+        raise HTTPException(status_code=403, detail="invalid setup code; check the server logs")
     if len(body.password) < 8:
         raise HTTPException(status_code=422, detail="use at least 8 characters")
     pw_hash = hash_password(body.password)
@@ -216,6 +303,8 @@ def first_run_setup(
     except IntegrityError as exc:
         session.rollback()
         raise HTTPException(status_code=409, detail="a password is already configured") from exc
+    _clear_auth_failures(ip)
+    clear_setup_token()
     invalidate_password_cache()
     _issue_session(request, response, pw_hash)
     return {"ok": True, "user": "owner"}
@@ -520,14 +609,26 @@ def _enqueue(
     return {"queued": True, "job": JobOut.model_validate(job)}
 
 
+_ALLOWED_ENQUEUE_TYPES = frozenset({JobType.stats, JobType.cluster, JobType.gc})
+
+
 @router.post("/api/enqueue")
 def enqueue_generic(session: Db, body: EnqueueInput) -> dict[str, Any]:
     try:
         job_type = JobType(body.type)
     except ValueError as exc:
-        choices = ", ".join(j.value for j in JobType)
+        choices = ", ".join(sorted(j.value for j in _ALLOWED_ENQUEUE_TYPES))
         raise HTTPException(status_code=422, detail=f"unknown job type; use: {choices}") from exc
-    return _enqueue(session, job_type, body.payload, priority=body.priority)
+    if job_type not in _ALLOWED_ENQUEUE_TYPES:
+        choices = ", ".join(sorted(j.value for j in _ALLOWED_ENQUEUE_TYPES))
+        raise HTTPException(status_code=422, detail=f"unsupported job type; use: {choices}")
+    return _enqueue(
+        session,
+        job_type,
+        {},
+        priority=body.priority,
+        dedupe_key=f"api:{job_type.value}",
+    )
 
 
 @router.post("/api/scan")
@@ -956,8 +1057,17 @@ def _config_warnings() -> list[str]:
         out.append("The database still uses the example password; set POSTGRES_PASSWORD.")
     if settings.auth_mode == "none":
         out.append("AUTH_MODE=none: anyone who can reach this port can see the whole library.")
-    if settings.auth_mode == "proxy-header" and not settings.trusted_proxies:
-        out.append("AUTH_MODE=proxy-header without TRUSTED_PROXIES trusts any client's header.")
+    if settings.auth_mode == "proxy-header":
+        if not settings.trusted_proxies.strip():
+            out.append("AUTH_MODE=proxy-header without TRUSTED_PROXIES trusts any client's header.")
+        else:
+            nets, invalid = _parse_trusted_proxies(settings.trusted_proxies)
+            if invalid or not nets:
+                bad = ", ".join(invalid) if invalid else "empty"
+                out.append(
+                    f"TRUSTED_PROXIES contains invalid IP/CIDR entry ({bad}); "
+                    "proxy-header authentication is failing closed."
+                )
     if settings.export_path and not os.access(settings.export_path, os.W_OK):
         out.append(f"EXPORT_PATH {settings.export_path} is not writable.")
     return out

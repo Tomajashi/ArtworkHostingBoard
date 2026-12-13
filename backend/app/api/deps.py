@@ -85,11 +85,31 @@ def _secret() -> bytes:
         key_file = settings.cache_dir / "session.key"
         try:
             key_file.parent.mkdir(parents=True, exist_ok=True)
-            if key_file.is_file() and key_file.stat().st_size >= 32:
-                _generated_key = key_file.read_bytes()
-                return _generated_key
             key = secrets.token_bytes(32)
-            key_file.write_bytes(key)
+            try:
+                fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                existing = b""
+                for _ in range(10):
+                    existing = key_file.read_bytes()
+                    if len(existing) >= 32:
+                        break
+                    time.sleep(0.02)
+                if len(existing) >= 32:
+                    _generated_key = existing
+                    return _generated_key
+                key_file.write_bytes(key)
+                with suppress(OSError):
+                    os.chmod(key_file, 0o600)
+                _generated_key = key
+                return _generated_key
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(key)
+            except Exception:
+                with suppress(OSError):
+                    key_file.unlink()
+                raise
             with suppress(OSError):
                 os.chmod(key_file, 0o600)
             _generated_key = key
@@ -139,37 +159,13 @@ def current_password_hash() -> str:
     return value
 
 
-def revoke_token(token: str | None) -> None:
-    if not token or "." not in token:
-        return
-    _, _, sig = token.rpartition(".")
-    if not sig:
-        return
-    with _revoked_lock:
-        if sig in _revoked_sigs:
-            return
-        if len(_revoked_order) >= _MAX_REVOKED:
-            oldest = _revoked_order.popleft()
-            _revoked_sigs.discard(oldest)
-        _revoked_order.append(sig)
-        _revoked_sigs.add(sig)
-
-
-def make_token(user: str, pw_hash: str = "") -> str:
-    exp = int(time.time()) + SESSION_MAX_AGE
-    raw = f"{user}|{exp}|{_pw_tag(pw_hash)}" if pw_hash else f"{user}|{exp}"
-    body = base64.urlsafe_b64encode(raw.encode("utf-8"))
-    signature = hmac.new(_secret(), body, hashlib.sha256).digest()
-    return body.decode() + "." + base64.urlsafe_b64encode(signature).decode()
-
-
-def read_token(token: str | None, expected_pw_hash: str | None = None) -> str | None:
+def _verify_signature_and_exp(token: str | None) -> tuple[str, str, str] | None:
+    """Verify HMAC signature and expiry without consulting revocation or password tag."""
     if not token or "." not in token:
         return None
     body, _, signature = token.rpartition(".")
-    with _revoked_lock:
-        if signature in _revoked_sigs:
-            return None
+    if not signature:
+        return None
     expected = base64.urlsafe_b64encode(
         hmac.new(_secret(), body.encode("utf-8"), hashlib.sha256).digest()
     ).decode()
@@ -190,6 +186,40 @@ def read_token(token: str | None, expected_pw_hash: str | None = None) -> str | 
         return None
     if exp_int < int(time.time()):
         return None
+    return user, tag, signature
+
+
+def revoke_token(token: str | None) -> None:
+    verified = _verify_signature_and_exp(token)
+    if verified is None:
+        return
+    _, _, sig = verified
+    with _revoked_lock:
+        if sig in _revoked_sigs:
+            return
+        if len(_revoked_order) >= _MAX_REVOKED:
+            oldest = _revoked_order.popleft()
+            _revoked_sigs.discard(oldest)
+        _revoked_order.append(sig)
+        _revoked_sigs.add(sig)
+
+
+def make_token(user: str, pw_hash: str = "") -> str:
+    exp = int(time.time()) + SESSION_MAX_AGE
+    raw = f"{user}|{exp}|{_pw_tag(pw_hash)}" if pw_hash else f"{user}|{exp}"
+    body = base64.urlsafe_b64encode(raw.encode("utf-8"))
+    signature = hmac.new(_secret(), body, hashlib.sha256).digest()
+    return body.decode() + "." + base64.urlsafe_b64encode(signature).decode()
+
+
+def read_token(token: str | None, expected_pw_hash: str | None = None) -> str | None:
+    verified = _verify_signature_and_exp(token)
+    if verified is None:
+        return None
+    user, tag, signature = verified
+    with _revoked_lock:
+        if signature in _revoked_sigs:
+            return None
     if expected_pw_hash and (not tag or not hmac.compare_digest(tag, _pw_tag(expected_pw_hash))):
         return None
     return user
@@ -199,8 +229,9 @@ def read_token(token: str | None, expected_pw_hash: str | None = None) -> str | 
 
 
 @lru_cache(maxsize=8)
-def _trusted_networks(raw: str) -> tuple:
+def _parse_trusted_proxies(raw: str) -> tuple[tuple, tuple[str, ...]]:
     nets = []
+    invalid = []
     for part in raw.split(","):
         part = part.strip()
         if not part:
@@ -208,20 +239,37 @@ def _trusted_networks(raw: str) -> tuple:
         try:
             nets.append(ipaddress.ip_network(part, strict=False))
         except ValueError:
-            log.warning("ignoring invalid TRUSTED_PROXIES entry %r", part)
-    return tuple(nets)
+            log.warning("invalid TRUSTED_PROXIES entry %r", part)
+            invalid.append(part)
+    return tuple(nets), tuple(invalid)
+
+
+def _trusted_networks(raw: str) -> tuple:
+    nets, _invalid = _parse_trusted_proxies(raw)
+    return nets
 
 
 def from_trusted_proxy(request: Request) -> bool:
-    nets = _trusted_networks(settings.trusted_proxies)
-    if not nets:
+    raw = settings.trusted_proxies.strip()
+    if not raw:
         return True  # documented: only safe when the port is reachable via the proxy alone
+    nets, invalid = _parse_trusted_proxies(settings.trusted_proxies)
+    if invalid or not nets:
+        log.error("TRUSTED_PROXIES=%r is invalid; failing closed", settings.trusted_proxies)
+        return False
     host = request.client.host if request.client else ""
     try:
         addr = ipaddress.ip_address(host)
     except ValueError:
         return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
     return any(addr in net for net in nets)
+
+
+def is_trusted_proxy_peer(request: Request) -> bool:
+    """True only when TRUSTED_PROXIES is explicitly configured and the peer matches it."""
+    return bool(settings.trusted_proxies.strip()) and from_trusted_proxy(request)
 
 
 def current_user(request: Request) -> Principal:
@@ -255,12 +303,10 @@ def verify_csrf(request: Request) -> None:
     if sec_site and sec_site not in {"same-origin", "none"}:
         raise HTTPException(status_code=403, detail="cross-origin request blocked")
     allowed_origins = {o.strip().rstrip("/") for o in settings.cors_origins.split(",") if o.strip()}
-    req_host = (
-        (request.headers.get("x-forwarded-host") or request.headers.get("host") or "")
-        .split(",")[0]
-        .strip()
-        .lower()
+    forwarded_host = (
+        request.headers.get("x-forwarded-host") if is_trusted_proxy_peer(request) else ""
     )
+    req_host = (forwarded_host or request.headers.get("host") or "").split(",")[0].strip().lower()
     origin = (request.headers.get("origin") or "").strip()
     if origin and origin.rstrip("/") not in allowed_origins:
         origin_host = urlsplit(origin).netloc.lower()
@@ -281,6 +327,8 @@ def verify_csrf(request: Request) -> None:
 def cookie_secure_for(request: Request) -> bool:
     if settings.cookie_secure or request.url.scheme == "https":
         return True
+    if not is_trusted_proxy_peer(request):
+        return False
     proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
     return proto == "https"
 

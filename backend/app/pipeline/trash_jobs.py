@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from ..enums import JobStatus, JobType, PathFlag
 from ..models import Image, Job
+from ..settings import settings
 from . import queue
 from .trash import TrashError, delete_images, forget_resolved_group, resolve_duplicates
 
@@ -67,7 +68,10 @@ def unhide(session: Session, image_ids: list[int]) -> None:
 def queue_delete(session: Session, image_ids: list[int], *, permanent: bool) -> Job:
     ids = list(dict.fromkeys(int(i) for i in image_ids))
     hide(session, ids)
-    return _enqueue(session, {"op": "delete", "image_ids": ids, "permanent": permanent})
+    return _enqueue(
+        session,
+        {"op": "delete", "image_ids": ids, "permanent": permanent, "confirm": True},
+    )
 
 
 def queue_resolve(
@@ -93,6 +97,7 @@ def queue_resolve(
             "image_ids": images,
             "path_ids": list(dict.fromkeys(int(i) for i in trash_paths)),
             "merge": merge,
+            "confirm": True,
         },
     )
 
@@ -113,6 +118,12 @@ def run(session: Session, job: Job) -> None:
     ids = [int(i) for i in payload.get("image_ids") or []]
     result: dict[str, Any] = {}
     try:
+        if not settings.allow_delete:
+            raise TrashError("Deleting is disabled (ALLOW_DELETE=false).")
+        if not payload.get("confirm"):
+            raise TrashError("Delete job missing confirmation.")
+        if len(ids) > 5000:
+            raise TrashError("Delete job exceeds maximum batch size (5000).")
         if payload.get("op") == "resolve":
             _run_resolve(session, payload, ids, result)
         else:

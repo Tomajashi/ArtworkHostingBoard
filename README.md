@@ -52,7 +52,7 @@ docker compose up -d --build
 docker compose exec worker board doctor     # checks mounts, permissions, models
 ```
 
-Open `http://<host>:8000`, choose a password, then **Processing → Scan library now**.
+Open `http://<host>:8000`, enter the one-time setup code logged by `docker compose logs app` and choose a password, then **Processing → Scan library now**.
 
 Library on another machine? Add `-f docker-compose.managed.yml` and pick the share on the setup
 screen (or let Docker mount it with `-f docker-compose.nfs.yml` / `-f docker-compose.smb.yml`;

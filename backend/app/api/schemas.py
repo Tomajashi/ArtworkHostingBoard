@@ -271,10 +271,14 @@ class JobOut(ORMModel):
     finished_at: dt.datetime | None = None
 
 
+class EnqueuePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
 class EnqueueInput(BaseModel):
-    type: str
-    payload: dict[str, Any] = Field(default_factory=dict)
-    priority: int = 50
+    type: Literal["stats", "cluster", "gc"]
+    payload: EnqueuePayload = Field(default_factory=EnqueuePayload)
+    priority: int = Field(default=50, ge=10, le=100)
 
 
 class SettingsPatch(BaseModel):
@@ -304,6 +308,10 @@ class SavedSearchInput(BaseModel):
 
 class LoginInput(BaseModel):
     password: str = Field(max_length=1024)
+
+
+class SetupInput(LoginInput):
+    setup_token: str = Field(default="", max_length=256)
 
 
 class PasswordChange(BaseModel):

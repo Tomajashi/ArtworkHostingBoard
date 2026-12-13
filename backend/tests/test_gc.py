@@ -77,8 +77,10 @@ def test_gc_removes_orphans_stale_sizes_and_keeps_trashed_grid_thumb(
     trashed_thumb = _write_blob(thumbs.thumb_path(trashed.id, 256), 45)
     trashed_preview = _write_blob(thumbs.thumb_path(trashed.id, 1280), 90)
 
-    live_crop = _write_blob(thumbs.crop_path(det.id, 224), 30)
-    orphan_crop = _write_blob(thumbs.crop_path(888_888, 224), 35)
+    live_crop = _write_blob(thumbs.crop_path(active.id, det.id, 224), 30)
+    bad_size_crop = _write_blob(thumbs.crop_path(active.id, det.id, 123), 25)
+    legacy_crop = _write_blob(settings.crop_dir / f"{det.id % 1000:03d}" / f"{det.id}_224.jpg", 20)
+    orphan_crop = _write_blob(thumbs.crop_path(999_999, 888_888, 224), 35)
 
     stats = gc.collect_garbage(session)
     session.commit()
@@ -91,13 +93,15 @@ def test_gc_removes_orphans_stale_sizes_and_keeps_trashed_grid_thumb(
     assert trashed_thumb.is_file()
     assert not trashed_preview.exists()
     assert live_crop.is_file()
+    assert not bad_size_crop.exists()
+    assert not legacy_crop.exists()
     assert not orphan_crop.exists()
     assert not orphan_crop.parent.exists()
 
     assert stats.thumbs_removed == 3
-    assert stats.crops_removed == 1
+    assert stats.crops_removed == 3
     assert stats.empty_dirs_removed == 2
-    assert stats.bytes_freed == 60 + 50 + 90 + 35
+    assert stats.bytes_freed == 60 + 50 + 90 + 35 + 25 + 20
 
 
 def test_gc_prunes_expired_missing_images_only(session, tmp_path, monkeypatch):
@@ -116,9 +120,9 @@ def test_gc_prunes_expired_missing_images_only(session, tmp_path, monkeypatch):
     session.commit()
 
     old_thumb = _write_blob(thumbs.thumb_path(old_missing.id, 256), 50)
-    old_crop = _write_blob(thumbs.crop_path(det_old.id, 224), 40)
+    old_crop = _write_blob(thumbs.crop_path(old_missing.id, det_old.id, 224), 40)
     recent_thumb = _write_blob(thumbs.thumb_path(recent_missing.id, 256), 50)
-    recent_crop = _write_blob(thumbs.crop_path(det_recent.id, 224), 40)
+    recent_crop = _write_blob(thumbs.crop_path(recent_missing.id, det_recent.id, 224), 40)
     active_thumb = _write_blob(thumbs.thumb_path(active.id, 256), 50)
 
     stats = gc.collect_garbage(session)

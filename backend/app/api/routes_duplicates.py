@@ -248,7 +248,7 @@ def resolve_all_groups(session: Db, body: ResolveAllInput):
     job = queue.enqueue(
         session,
         JobType.resolve_duplicates,
-        {"kind": body.kind, "merge": body.merge_metadata},
+        {"kind": body.kind, "merge": body.merge_metadata, "confirm": True},
         dedupe_key=f"resolve-all:{body.kind}",
         priority=22,
     )

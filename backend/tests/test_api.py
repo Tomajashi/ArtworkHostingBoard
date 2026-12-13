@@ -35,6 +35,15 @@ def test_queue_lifecycle(client):
     r = client.post("/api/enqueue", json={"type": "nope"})
     assert r.status_code == 422
 
+    for bad in (
+        {"type": "scan", "payload": {"root": "/host"}},
+        {"type": "delete", "payload": {"op": "delete", "image_ids": [1], "permanent": True}},
+        {"type": "saucenao", "payload": {"image_id": 1}},
+        {"type": "cluster", "payload": {"max_passes": 999999}},
+        {"type": "stats", "priority": 0},
+    ):
+        assert client.post("/api/enqueue", json=bad).status_code == 422, bad
+
     r = client.get("/api/queue?status=pending")
     assert r.json()["total"] >= 1
     job_id = r.json()["items"][0]["id"]
