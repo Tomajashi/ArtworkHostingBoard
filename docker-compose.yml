@@ -115,7 +115,7 @@ services:
       - maintenance_work_mem=${PG_MAINTENANCE_WORK_MEM:-512MB}
       - -c
       - max_connections=100
-    shm_size: 256mb
+    shm_size: 1gb
     volumes:
       - ${POSTGRES_HOST_PATH:-./postgres}:/var/lib/postgresql/data
     healthcheck:
@@ -133,6 +133,10 @@ services:
       context: .
       args:
         ACCEL: ${ACCEL:-cpu}
+    init: true
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: ["no-new-privileges:true"]
     environment: *app-env
     volumes: *app-volumes
     ports:
@@ -154,6 +158,10 @@ services:
     image: ${APP_IMAGE:-artwork-hosting-board:local}
     build: *build  # same image; cached, so this costs nothing
     command: ["board", "worker"]
+    init: true
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: ["no-new-privileges:true"]
     environment: *app-env
     volumes: *app-volumes
     depends_on:

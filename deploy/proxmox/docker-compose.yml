@@ -8,12 +8,13 @@
 # keeps it mounted and starts even while the NAS is off (settings and thumbnails still
 # work; scans and tagging wait for it). See README.md in this folder.
 #
-# Pulls the prebuilt image from GitHub Container Registry; IMAGE_TAG=latest-cuda for an
-# NVIDIA GPU passed through to the VM (and uncomment the worker's deploy block).
+# Pulls the prebuilt image from GitHub Container Registry; set IMAGE_TAG to a release tag
+# (or append @sha256:...) for production pinning, or latest-cuda for an NVIDIA GPU.
 name: artwork-board
 
 x-app: &app
   image: ghcr.io/tomajashi/artworkhostingboard:${IMAGE_TAG:-latest}
+  init: true
   environment: &env
     POSTGRES_HOST: db
     POSTGRES_DB: board
@@ -50,7 +51,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       TZ: ${TZ:-UTC}
     command: ["postgres", "-c", "shared_buffers=512MB", "-c", "maintenance_work_mem=512MB"]
-    shm_size: 256mb
+    shm_size: 1gb
     volumes:
       - ./postgres:/var/lib/postgresql/data
     healthcheck:

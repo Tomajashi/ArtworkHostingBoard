@@ -274,6 +274,7 @@ class Keeper:
         self.cfg: dict[str, Any] | None = None
         self.cfg_stamp: Any = object()  # never equal: the first step loads the location
         self.generation = 0
+        self.rounds = 0
         self.failures = 0
         self.next_try = 0.0
         self.last_probe = 0.0
@@ -329,6 +330,7 @@ class Keeper:
                 self._step()
             finally:
                 with self.applied:
+                    self.rounds += 1
                     self.applied.notify_all()
 
     def _step(self) -> None:
@@ -382,13 +384,21 @@ class Keeper:
     def apply(self, wait: float = 25.0) -> dict[str, Any]:
         """Re-read the saved location now and wait until it is mounted (or failed)."""
         deadline = time.monotonic() + wait
-        start = self.generation
+        start_round = self.rounds
+        target_stamp = lc.stamp()
         self.wake.set()
         with self.applied:
             while time.monotonic() < deadline:
-                if self.generation != start and self.status.get("state") != "connecting":
+                if (
+                    self.rounds > start_round
+                    and self.cfg_stamp == target_stamp
+                    and self.status.get("state") != "connecting"
+                ):
                     break
-                self.applied.wait(timeout=0.5)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.applied.wait(timeout=min(0.5, remaining))
         return self.status
 
     def test(self, data: dict[str, Any], password: str | None) -> dict[str, Any]:
@@ -417,7 +427,11 @@ class Keeper:
             return {"ok": True, "error": None, "sample": names, "count": count}
         finally:
             while len(mounts_at(scratch)) > base:
+                before = len(mounts_at(scratch))
                 unmount(scratch)
+                if len(mounts_at(scratch)) >= before:
+                    log.warning("could not unmount probe %s", scratch)
+                    break
             with contextlib.suppress(OSError):
                 scratch.rmdir()
 
@@ -427,7 +441,7 @@ class Keeper:
             rel = lc.validate({"kind": "folder", "folder": folder})["folder"]
         except lc.ConfigError as exc:
             return {"ok": False, "error": str(exc)}
-        return browse_host(rel)
+        return _browse_unprivileged(rel)
 
     # -- loop --------------------------------------------------------------------
     def run_forever(self) -> None:
@@ -438,6 +452,50 @@ class Keeper:
                 log.exception("mount keeper round failed")
             self.wake.wait(TICK_SECONDS)
             self.wake.clear()
+
+
+def _browse_unprivileged(rel: str) -> dict[str, Any]:
+    """Run ``browse_host`` as PUID:PGID when mountd is root so DAC_READ_SEARCH cannot leak."""
+    if not hasattr(os, "fork") or getattr(os, "geteuid", lambda: -1)() != 0:
+        return browse_host(rel)
+    r_fd, w_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(r_fd)
+            uid, gid = _ids()
+            os.setgid(gid)
+            if hasattr(os, "setgroups"):
+                os.setgroups([])
+            os.setuid(uid)
+            payload = json.dumps(browse_host(rel)).encode("utf-8")
+        except Exception as exc:
+            payload = json.dumps({"ok": False, "error": str(exc), "folders": []}).encode("utf-8")
+        try:
+            view = memoryview(payload)
+            while view:
+                written = os.write(w_fd, view)
+                view = view[written:]
+        finally:
+            os.close(w_fd)
+            os._exit(0)
+    os.close(w_fd)
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while total < (1 << 20):
+            chunk = os.read(r_fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    finally:
+        os.close(r_fd)
+        os.waitpid(pid, 0)
+    try:
+        return json.loads(b"".join(chunks).decode("utf-8"))
+    except ValueError:
+        return {"ok": False, "error": "could not read folder listing", "folders": []}
 
 
 def browse_host(rel: str) -> dict[str, Any]:
