@@ -6,7 +6,6 @@
 //! same result and is used when this module is not installed (see `app/native.py`).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use numpy::ndarray::{Array3, Array4};
@@ -14,8 +13,9 @@ use numpy::{
     IntoPyArray, PyArray1, PyArray3, PyArray4, PyReadonlyArray1, PyReadonlyArray2,
     PyReadonlyArray3, PyReadwriteArray2, PyUntypedArrayMethods,
 };
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use rayon::prelude::*;
 
 mod dbscan;
 mod dedup;
@@ -29,29 +29,31 @@ use dedup::Thumb;
 type Ints<'py> = Bound<'py, PyArray1<i64>>;
 type Floats<'py> = Bound<'py, PyArray1<f64>>;
 
-static POOLS: OnceLock<Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
+type PoolSlot = Option<(usize, Arc<rayon::ThreadPool>)>;
+static POOL: OnceLock<Mutex<PoolSlot>> = OnceLock::new();
 
 /// Run `work` on `threads` rayon threads (0 = the shared pool, one thread per core).
 fn in_pool<R: Send>(threads: usize, work: impl FnOnce() -> R + Send) -> PyResult<R> {
     if threads == 0 {
         return Ok(work());
     }
-    let pools = POOLS.get_or_init(|| Mutex::new(HashMap::new()));
+    let slot = POOL.get_or_init(|| Mutex::new(None));
     let pool = {
-        let mut guard = pools
+        let mut guard = slot
             .lock()
             .map_err(|exc| PyRuntimeError::new_err(exc.to_string()))?;
-        if let Some(existing) = guard.get(&threads) {
-            Arc::clone(existing)
-        } else {
-            let built = Arc::new(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .build()
-                    .map_err(|exc| PyRuntimeError::new_err(exc.to_string()))?,
-            );
-            guard.insert(threads, Arc::clone(&built));
-            built
+        match &*guard {
+            Some((n, existing)) if *n == threads => Arc::clone(existing),
+            _ => {
+                let built = Arc::new(
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .build()
+                        .map_err(|exc| PyRuntimeError::new_err(exc.to_string()))?,
+                );
+                *guard = Some((threads, Arc::clone(&built)));
+                built
+            }
         }
     };
     Ok(pool.install(work))
@@ -85,6 +87,13 @@ fn borrow_1d<'a, T: numpy::Element + Copy>(arr: &'a PyReadonlyArray1<'_, T>) -> 
 fn check_region(region: usize) -> PyResult<()> {
     if region == 0 {
         return Err(PyValueError::new_err("region must be at least 1"));
+    }
+    if region
+        .checked_mul(region)
+        .and_then(|v| v.checked_mul(3))
+        .is_none()
+    {
+        return Err(PyValueError::new_err("region size overflows"));
     }
     Ok(())
 }
@@ -227,6 +236,13 @@ fn resize_bilinear<'py>(
     if height == 0 || width == 0 {
         return Err(PyValueError::new_err("height and width must be positive"));
     }
+    if height
+        .checked_mul(width)
+        .and_then(|v| v.checked_mul(3))
+        .is_none()
+    {
+        return Err(PyValueError::new_err("output image size overflows"));
+    }
     let src = thumb(&image)?;
     let out = py.allow_threads(|| {
         resize::resize_bilinear(&src.pixels, src.height, src.width, height, width)
@@ -237,6 +253,7 @@ fn resize_bilinear<'py>(
 }
 
 fn validate_distance_matrix<'a, T: optics::DistValue + numpy::Element>(
+    py: Python<'_>,
     dist: &'a PyReadonlyArray2<'_, T>,
     min_samples: usize,
     min_cluster_size: usize,
@@ -263,10 +280,13 @@ fn validate_distance_matrix<'a, T: optics::DistValue + numpy::Element>(
         Ok(slice) => Cow::Borrowed(slice),
         Err(_) => Cow::Owned(dist.as_array().iter().copied().collect()),
     };
-    if matrix.iter().any(|v| {
-        let d = v.as_f64();
-        !d.is_finite() || d < 0.0
-    }) {
+    let has_bad = py.allow_threads(|| {
+        matrix.par_iter().any(|v| {
+            let d = v.as_f64();
+            !d.is_finite() || d < 0.0
+        })
+    });
+    if has_bad {
         return Err(PyValueError::new_err(
             "distances must be finite and non-negative",
         ));
@@ -293,12 +313,12 @@ fn optics_py<'py>(
             "min_samples and min_cluster_size must be at least 2",
         ));
     }
-    if !(0.0..=1.0).contains(&xi) || max_eps.is_nan() || max_eps < 0.0 {
+    if !(xi > 0.0 && xi < 1.0) || max_eps.is_nan() || max_eps < 0.0 {
         return Err(PyValueError::new_err(
-            "xi must be within 0..1 and max_eps non-negative",
+            "xi must be strictly within (0, 1) and max_eps non-negative",
         ));
     }
-    let (n, matrix) = validate_distance_matrix(&dist, min_samples, min_cluster_size)?;
+    let (n, matrix) = validate_distance_matrix(py, &dist, min_samples, min_cluster_size)?;
     let labels = py.allow_threads(|| {
         in_pool(threads, || {
             optics::optics_labels(&matrix, n, min_samples, max_eps, min_cluster_size, xi)
@@ -324,12 +344,12 @@ fn optics_f32<'py>(
             "min_samples and min_cluster_size must be at least 2",
         ));
     }
-    if !(0.0..=1.0).contains(&xi) || max_eps.is_nan() || max_eps < 0.0 {
+    if !(xi > 0.0 && xi < 1.0) || max_eps.is_nan() || max_eps < 0.0 {
         return Err(PyValueError::new_err(
-            "xi must be within 0..1 and max_eps non-negative",
+            "xi must be strictly within (0, 1) and max_eps non-negative",
         ));
     }
-    let (n, matrix) = validate_distance_matrix(&dist, min_samples, min_cluster_size)?;
+    let (n, matrix) = validate_distance_matrix(py, &dist, min_samples, min_cluster_size)?;
     let labels = py.allow_threads(|| {
         in_pool(threads, || {
             optics::optics_labels(&matrix, n, min_samples, max_eps, min_cluster_size, xi)
@@ -351,7 +371,7 @@ fn dbscan_f32<'py>(
     if eps.is_nan() || eps < 0.0 {
         return Err(PyValueError::new_err("eps must be non-negative"));
     }
-    let (n, matrix) = validate_distance_matrix(&dist, min_samples, 1)?;
+    let (n, matrix) = validate_distance_matrix(py, &dist, min_samples, 1)?;
     let labels = py.allow_threads(|| {
         in_pool(threads, || {
             dbscan::dbscan_labels(&matrix, n, eps, min_samples)
@@ -373,7 +393,7 @@ fn dbscan_f64<'py>(
     if eps.is_nan() || eps < 0.0 {
         return Err(PyValueError::new_err("eps must be non-negative"));
     }
-    let (n, matrix) = validate_distance_matrix(&dist, min_samples, 1)?;
+    let (n, matrix) = validate_distance_matrix(py, &dist, min_samples, 1)?;
     let labels = py.allow_threads(|| {
         in_pool(threads, || {
             dbscan::dbscan_labels(&matrix, n, eps, min_samples)
@@ -384,7 +404,7 @@ fn dbscan_f64<'py>(
 
 /// symmetrize_distance_f32(dist): in-place `(d + d.T) * 0.5`, clip >= 0, zero diagonal.
 #[pyfunction]
-fn symmetrize_distance_f32(mut dist: PyReadwriteArray2<'_, f32>) -> PyResult<()> {
+fn symmetrize_distance_f32(py: Python<'_>, mut dist: PyReadwriteArray2<'_, f32>) -> PyResult<()> {
     let shape = dist.shape().to_vec();
     let n = shape[0];
     if n == 0 || shape[1] != n {
@@ -395,7 +415,7 @@ fn symmetrize_distance_f32(mut dist: PyReadwriteArray2<'_, f32>) -> PyResult<()>
     let slice = dist
         .as_slice_mut()
         .map_err(|exc| PyValueError::new_err(format!("matrix must be contiguous: {exc}")))?;
-    optics::symmetrize_distance_f32(slice, n);
+    py.allow_threads(|| optics::symmetrize_distance_f32(slice, n));
     Ok(())
 }
 
@@ -410,6 +430,13 @@ fn letterbox_nchw<'py>(
 ) -> PyResult<(Bound<'py, PyArray4<f32>>, f64, usize, usize)> {
     if imgsz == 0 {
         return Err(PyValueError::new_err("imgsz must be positive"));
+    }
+    if imgsz
+        .checked_mul(imgsz)
+        .and_then(|v| v.checked_mul(3))
+        .is_none()
+    {
+        return Err(PyValueError::new_err("imgsz tensor size overflows"));
     }
     let src = thumb(&image)?;
     let (data, scale, pad_x, pad_y) = py.allow_threads(|| {
@@ -432,8 +459,17 @@ fn ccip_preprocess<'py>(
     if size == 0 {
         return Err(PyValueError::new_err("size must be positive"));
     }
-    if std.iter().any(|&v| v == 0.0) {
-        return Err(PyValueError::new_err("std must be non-zero"));
+    if size
+        .checked_mul(size)
+        .and_then(|v| v.checked_mul(3))
+        .is_none()
+    {
+        return Err(PyValueError::new_err("size tensor size overflows"));
+    }
+    if mean.iter().any(|v| !v.is_finite()) || std.iter().any(|&v| !v.is_finite() || v == 0.0) {
+        return Err(PyValueError::new_err(
+            "mean and std must be finite and std must be non-zero",
+        ));
     }
     let src = thumb(&image)?;
     let data = py.allow_threads(|| {
@@ -523,9 +559,56 @@ fn gc_sweep(
     ))
 }
 
+#[pyclass(frozen)]
+struct NativeMatch {
+    groups: Vec<Option<String>>,
+}
+
+#[pymethods]
+impl NativeMatch {
+    #[pyo3(signature = (idx=0))]
+    fn group(&self, idx: usize) -> PyResult<Option<String>> {
+        self.groups
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| PyIndexError::new_err("no such group"))
+    }
+}
+
+/// Linear-time regex compiled with the Rust `regex` crate (immune to ReDoS).
+#[pyclass(frozen)]
+struct NativeRegex {
+    rx: regex::Regex,
+}
+
+#[pymethods]
+impl NativeRegex {
+    #[new]
+    fn new(pattern: &str) -> PyResult<Self> {
+        let rx = regex::RegexBuilder::new(pattern)
+            .size_limit(1 << 20)
+            .dfa_size_limit(1 << 20)
+            .build()
+            .map_err(|exc| PyValueError::new_err(exc.to_string()))?;
+        Ok(Self { rx })
+    }
+
+    fn search(&self, py: Python<'_>, text: &str) -> Option<NativeMatch> {
+        py.allow_threads(|| {
+            let caps = self.rx.captures(text)?;
+            let groups = (0..caps.len())
+                .map(|i| caps.get(i).map(|m| m.as_str().to_owned()))
+                .collect();
+            Some(NativeMatch { groups })
+        })
+    }
+}
+
 #[pymodule]
 fn board_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    module.add_class::<NativeRegex>()?;
+    module.add_class::<NativeMatch>()?;
     module.add_function(wrap_pyfunction!(near_duplicate_groups, module)?)?;
     module.add_function(wrap_pyfunction!(verify_pairs, module)?)?;
     module.add_function(wrap_pyfunction!(region_diff, module)?)?;

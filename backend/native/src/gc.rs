@@ -4,6 +4,7 @@
 //! while executing across shard directories on `rayon` without Python regex/Path allocation or
 //! boxed `set[int]` overhead.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -79,11 +80,21 @@ fn mtime_secs(meta: &fs::Metadata) -> f64 {
 
 #[inline]
 fn remove_file(path: &Path, dry_run: bool, removed_paths: &mut HashSet<PathBuf>) -> bool {
-    if !dry_run && fs::remove_file(path).is_err() {
-        return false;
+    if dry_run {
+        removed_paths.insert(path.to_path_buf());
+        return true;
     }
-    removed_paths.insert(path.to_path_buf());
-    true
+    fs::remove_file(path).is_ok()
+}
+
+fn ensure_sorted(ids: &[i64]) -> Cow<'_, [i64]> {
+    if ids.windows(2).all(|w| w[0] <= w[1]) {
+        Cow::Borrowed(ids)
+    } else {
+        let mut owned = ids.to_vec();
+        owned.sort_unstable();
+        Cow::Owned(owned)
+    }
 }
 
 fn collect_files(root: &Path) -> (Vec<PathBuf>, Vec<(PathBuf, fs::Metadata)>) {
@@ -132,34 +143,53 @@ fn walk_subtree(dir: &Path, out: &mut Vec<(PathBuf, fs::Metadata)>) {
     }
 }
 
-fn prune_empty_subtree(dir: &Path, dry_run: bool, removed_paths: &HashSet<PathBuf>) -> (bool, u64) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return (false, 0);
-    };
-    let mut has_remaining = false;
+fn prune_empty_subtree(dir: &Path, dry_run: bool, removed_paths: &HashSet<PathBuf>) -> u64 {
+    // Iterative post-order traversal avoids stack overflow on deeply nested directories.
+    let mut stack: Vec<(PathBuf, bool)> = vec![(dir.to_path_buf(), false)];
+    let mut removed_dirs: HashSet<PathBuf> = HashSet::new();
     let mut removed_count = 0u64;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+
+    while let Some((cur, visited)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
             continue;
         };
-        if !meta.file_type().is_symlink() && meta.is_dir() {
-            let (child_emptied, child_count) = prune_empty_subtree(&path, dry_run, removed_paths);
-            removed_count += child_count;
-            if !child_emptied {
-                has_remaining = true;
+        if !visited {
+            stack.push((cur.clone(), true));
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.file_type().is_symlink() && meta.is_dir() {
+                    stack.push((path, false));
+                }
             }
-        } else if !removed_paths.contains(&path) {
-            has_remaining = true;
+            continue;
+        }
+        let mut has_remaining = false;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                if !removed_dirs.contains(&path) {
+                    has_remaining = true;
+                    break;
+                }
+            } else if !dry_run || !removed_paths.contains(&path) {
+                has_remaining = true;
+                break;
+            }
+        }
+        if !has_remaining && (dry_run || fs::remove_dir(&cur).is_ok()) {
+            if dry_run {
+                removed_dirs.insert(cur);
+            }
+            removed_count += 1;
         }
     }
-    if has_remaining {
-        return (false, removed_count);
-    }
-    if !dry_run && fs::remove_dir(dir).is_err() {
-        return (false, removed_count);
-    }
-    (true, removed_count + 1)
+    removed_count
 }
 
 fn prune_empty_subdirs(root: &Path, dry_run: bool, removed_paths: &HashSet<PathBuf>) -> u64 {
@@ -177,7 +207,7 @@ fn prune_empty_subdirs(root: &Path, dry_run: bool, removed_paths: &HashSet<PathB
         .collect();
     subdirs
         .par_iter()
-        .map(|dir| prune_empty_subtree(dir, dry_run, removed_paths).1)
+        .map(|dir| prune_empty_subtree(dir, dry_run, removed_paths))
         .sum()
 }
 
@@ -490,13 +520,18 @@ pub fn gc_sweep(
     now_ts: f64,
     dry_run: bool,
 ) -> GcSweepStats {
+    let all_image_ids = ensure_sorted(all_image_ids);
+    let trashed_only_ids = ensure_sorted(trashed_only_ids);
+    let prune_missing_ids = ensure_sorted(prune_missing_ids);
+    let live_detection_ids = ensure_sorted(live_detection_ids);
+    let allowed_crop_sizes = ensure_sorted(allowed_crop_sizes);
     let mut stats = GcSweepStats::default();
     sweep_thumbs(
         Path::new(thumb_dir),
         &mut stats,
-        all_image_ids,
-        trashed_only_ids,
-        prune_missing_ids,
+        &all_image_ids,
+        &trashed_only_ids,
+        &prune_missing_ids,
         thumb_size,
         preview_size,
         preview_cache_max_mb,
@@ -507,8 +542,8 @@ pub fn gc_sweep(
     sweep_crops(
         Path::new(crop_dir),
         &mut stats,
-        live_detection_ids,
-        allowed_crop_sizes,
+        &live_detection_ids,
+        &allowed_crop_sizes,
         temp_max_age_secs,
         now_ts,
         dry_run,

@@ -418,3 +418,34 @@ def test_ml_preprocessors_match_pillow(python_only):
         assert np.allclose(fast_lb[0], slow_lb[0], atol=1e-6)
         assert fast_ccip.shape == slow_ccip.shape and fast_ccip.dtype == np.float32
         assert np.allclose(fast_ccip, slow_ccip, atol=1e-6)
+
+
+def test_symmetrize_preserves_nan_and_validation_rejects_bad_inputs():
+    mat = np.zeros((5, 5), dtype=np.float32)
+    mat[1, 3] = np.nan
+    out = native.symmetrize_distance(mat)
+    assert np.isnan(out[1, 3]) and np.isnan(out[3, 1])
+    with pytest.raises(ValueError):
+        native.optics(out, 2, 0.5, 2)
+
+    valid = _distances(1, 10).astype(np.float32)
+    for bad_xi in (0.0, 1.0, -0.1, float("nan")):
+        with pytest.raises(ValueError):
+            native._mod.optics_f32(valid, 2, 0.5, 2, bad_xi, 0)
+
+    rgb = np.zeros((16, 16, 3), dtype=np.uint8)
+    with pytest.raises(ValueError):
+        native.ccip_preprocess(rgb, 8, (float("nan"), 0.5, 0.5), (0.2, 0.2, 0.2))
+    with pytest.raises(ValueError):
+        native.ccip_preprocess(rgb, 8, (0.5, 0.5, 0.5), (0.0, 0.2, 0.2))
+
+
+def test_native_regex_handles_overlapping_quantifiers_in_linear_time():
+    from app.pipeline import artist_rules
+
+    rx = artist_rules.validate_regex(r".*.*.*.*.*.*.*.*a")
+    assert rx.search("b" * 200) is None
+    m = rx.search("prefix/" + "b" * 50 + "a")
+    assert m is not None and m.group(0).endswith("a")
+    with pytest.raises(ValueError):
+        artist_rules.validate_regex(r"(a)\1")

@@ -18,9 +18,10 @@ pub fn letterbox_nchw(
     let pad_y = (imgsz - nh) / 2;
     let resized = resize_bilinear(pixels, h, w, nh, nw);
 
-    let plane = imgsz * imgsz;
+    let plane = imgsz.checked_mul(imgsz).expect("plane size overflow");
+    let total = plane.checked_mul(3).expect("tensor size overflow");
     let fill = f32::from(pad_value) / 255.0;
-    let mut out = vec![fill; 3 * plane];
+    let mut out = vec![fill; total];
     let inv255 = 1.0f32 / 255.0;
     for y in 0..nh {
         let dst_row = (pad_y + y) * imgsz + pad_x;
@@ -46,8 +47,9 @@ pub fn ccip_preprocess(
     std: [f32; 3],
 ) -> Vec<f32> {
     let resized = resize_bilinear(pixels, h, w, size, size);
-    let plane = size * size;
-    let mut out = vec![0.0f32; 3 * plane];
+    let plane = size.checked_mul(size).expect("plane size overflow");
+    let total = plane.checked_mul(3).expect("tensor size overflow");
+    let mut out = vec![0.0f32; total];
     let inv255 = 1.0f32 / 255.0;
     let inv_std = [1.0f32 / std[0], 1.0f32 / std[1], 1.0f32 / std[2]];
     for (idx, px) in resized.chunks_exact(3).enumerate() {

@@ -29,9 +29,10 @@ fn coeffs(in_size: usize, out_size: usize) -> Coeffs {
     let filterscale = scale.max(1.0);
     let support = filterscale; // the bilinear filter's own support is 1.0
     let ksize = support.ceil() as usize * 2 + 1;
+    let total_weights = out_size.checked_mul(ksize).expect("filter buffer overflow");
     let ss = 1.0 / filterscale;
     let mut bounds = Vec::with_capacity(out_size);
-    let mut weights = vec![0i32; out_size * ksize];
+    let mut weights = vec![0i32; total_weights];
     let mut taps = vec![0f64; ksize];
     for xx in 0..out_size {
         let center = (xx as f64 + 0.5) * scale;
@@ -66,8 +67,13 @@ fn clip8(value: i32) -> u8 {
 
 fn horizontal(src: &[u8], h: usize, w: usize, out_w: usize) -> Vec<u8> {
     let k = coeffs(w, out_w);
-    let mut out = vec![0u8; h * out_w * 3];
-    for (src_row, out_row) in src.chunks_exact(w * 3).zip(out.chunks_exact_mut(out_w * 3)) {
+    let out_stride = out_w.checked_mul(3).expect("stride overflow");
+    let out_len = h.checked_mul(out_stride).expect("image buffer overflow");
+    let mut out = vec![0u8; out_len];
+    for (src_row, out_row) in src
+        .chunks_exact(w * 3)
+        .zip(out.chunks_exact_mut(out_stride))
+    {
         for (xx, px) in out_row.chunks_exact_mut(3).enumerate() {
             let (xmin, count) = k.bounds[xx];
             let weights = &k.weights[xx * k.ksize..xx * k.ksize + count];
@@ -90,8 +96,9 @@ fn horizontal(src: &[u8], h: usize, w: usize, out_w: usize) -> Vec<u8> {
 
 fn vertical(src: &[u8], h: usize, w: usize, out_h: usize) -> Vec<u8> {
     let k = coeffs(h, out_h);
-    let stride = w * 3;
-    let mut out = vec![0u8; out_h * stride];
+    let stride = w.checked_mul(3).expect("stride overflow");
+    let out_len = out_h.checked_mul(stride).expect("image buffer overflow");
+    let mut out = vec![0u8; out_len];
     let mut acc = vec![0i32; stride];
     for (yy, out_row) in out.chunks_exact_mut(stride).enumerate() {
         let (ymin, count) = k.bounds[yy];
