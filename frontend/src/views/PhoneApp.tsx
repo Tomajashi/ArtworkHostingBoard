@@ -13,6 +13,7 @@ type PhoneStatus = {
   expires: string | null;
   fingerprint: string | null;
   openssl: boolean;
+  ca_warning?: string | null;
 };
 
 const LOCAL = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
@@ -37,7 +38,7 @@ export function QrCode({ text, label }: { text: string; label: string }) {
 }
 
 /** ``path`` on this board, as the phone reaches it (its address; optionally another scheme/port). */
-function onPhone(path: string, host: string | null, protocol?: string, port?: number): string {
+function onPhone(path: string, host: string | null, protocol?: string, port?: number | string): string {
   const page = new URL(window.location.href);
   page.hash = "";
   page.search = "";
@@ -74,7 +75,7 @@ export function PhonePanel() {
   // whenever we are currently viewing the board on its self-signed HTTPS port.
   const certUrl =
     window.location.protocol === "https:" && String(window.location.port) === String(s.port)
-      ? onPhone("api/phone/ca.crt", host, "http:", 8000)
+      ? onPhone("api/phone/ca.crt", host, "http:", window.location.port === "8443" ? 8000 : "")
       : onPhone("api/phone/ca.crt", host);
   const httpsUrl = onPhone("./", host, "https:", s.port);
   const covered = host !== null || (!local && s.names.includes(here));
@@ -92,6 +93,7 @@ export function PhonePanel() {
           HTTPS is switched off (<code>HTTPS_LISTEN_PORT=0</code>). Remove that setting and restart the board.
         </p>
       )}
+      {s.ca_warning && <p className="warning-box">{s.ca_warning}</p>}
 
       <section className="library-section">
         <h3>1 · The address your phone uses</h3>

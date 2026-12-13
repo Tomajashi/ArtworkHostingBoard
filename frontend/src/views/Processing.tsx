@@ -60,7 +60,12 @@ export function Processing() {
   const qc = useQueryClient();
   const notice = useNotice();
   const [filter, setFilter] = useState("");
-  const stats = useQuery({ queryKey: ["stats"], queryFn: () => api<Stats>("/api/stats?refresh=true"), refetchInterval: 10_000 });
+  const stats = useQuery({ queryKey: ["stats"], queryFn: () => api<Stats>("/api/stats"), refetchInterval: 10_000 });
+  const refreshStats = useMutation({
+    mutationFn: () => api<Stats>("/api/stats?refresh=true"),
+    onSuccess: (data) => qc.setQueryData(["stats"], data),
+    onError: (e) => notice(e.message),
+  });
   const jobs = useQuery({
     queryKey: ["jobs", filter],
     queryFn: () => api<{ items: Job[]; total: number }>(`/api/queue?limit=100${filter ? `&status=${filter}` : ""}`),
@@ -91,12 +96,21 @@ export function Processing() {
             {worker?.providers ? <span className="muted"> · {worker.providers.join(", ")}</span> : null}
           </p>
         </div>
-        <button
-          className="secondary"
-          onClick={() => run.mutate(() => post(s?.worker_paused ? "/api/queue/resume" : "/api/queue/pause"))}
-        >
-          {s?.worker_paused ? "▶ Resume queue" : "⏸ Pause queue"}
-        </button>
+        <div className="button-row">
+          <button
+            className="secondary"
+            disabled={refreshStats.isPending}
+            onClick={() => refreshStats.mutate()}
+          >
+            {refreshStats.isPending ? "Refreshing…" : "↻ Refresh stats"}
+          </button>
+          <button
+            className="secondary"
+            onClick={() => run.mutate(() => post(s?.worker_paused ? "/api/queue/resume" : "/api/queue/pause"))}
+          >
+            {s?.worker_paused ? "▶ Resume queue" : "⏸ Pause queue"}
+          </button>
+        </div>
       </div>
       {s && (
         <div className="stages">
