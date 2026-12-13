@@ -458,3 +458,68 @@ def test_recheck_runs_a_waiting_assignment_now_instead_of_queueing_another(
     job = session.get(Job, waiting.id)
     assert job.priority == 30
     assert job.run_after.replace(tzinfo=dt.UTC) <= dt.datetime.now(dt.UTC)
+
+
+def test_patch_detection_rejects_nan_and_invalid_values(client, session):
+    img = make_image(session, 701)
+    session.commit()
+    det = detection(session, img, "alice")
+    session.commit()
+    for bad in ({"x": "nan"}, {"y": "inf"}, {"w": 0}, {"x": -0.1}):
+        assert client.patch(f"/api/detections/{det.id}", json=bad).status_code == 422, bad
+    assert (
+        client.patch(
+            f"/api/detections/{det.id}",
+            content=b'{"y": NaN}',
+            headers={"content-type": "application/json"},
+        ).status_code
+        == 422
+    )
+    assert client.patch(f"/api/detections/{det.id}", json={"x": 0.2, "w": 0.3}).status_code == 200
+
+
+def test_unassigned_inbox_count_matches_items_filter(client, session):
+    img = make_image(session, 702)
+    session.commit()
+    cluster = Cluster(size=1, state=ClusterState.new)
+    session.add(cluster)
+    session.flush()
+    # One with embedding + no cluster (shown), one without embedding, one already clustered
+    session.add_all(
+        [
+            Detection(
+                image_id=img.id,
+                x=0.1,
+                y=0.1,
+                w=0.2,
+                h=0.2,
+                status=DetectionStatus.unassigned,
+                embedding=[0.1] * 768,
+                cluster_id=None,
+            ),
+            Detection(
+                image_id=img.id,
+                x=0.3,
+                y=0.1,
+                w=0.2,
+                h=0.2,
+                status=DetectionStatus.unassigned,
+                embedding=None,
+                cluster_id=None,
+            ),
+            Detection(
+                image_id=img.id,
+                x=0.5,
+                y=0.1,
+                w=0.2,
+                h=0.2,
+                status=DetectionStatus.unassigned,
+                embedding=[0.1] * 768,
+                cluster_id=cluster.id,
+            ),
+        ]
+    )
+    session.commit()
+    body = client.get("/api/inbox?status=unassigned").json()
+    assert body["total"] == 1
+    assert len(body["items"]) == 1

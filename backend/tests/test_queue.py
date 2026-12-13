@@ -138,3 +138,30 @@ def test_pause_resume_and_cancel(session):
     assert queue.claim(session) is None
     assert session.query(queue.Job).filter(queue.Job.status == JobStatus.cancelled).count() == 2
     assert session.query(queue.Job).filter(queue.Job.status == JobStatus.running).count() == 1
+
+
+def test_retry_failed_skips_paused_dedupe_and_queue_lists_priority_asc(client, session):
+    from app.models import Job
+
+    paused = Job(
+        type=JobType.tag,
+        status=JobStatus.paused,
+        dedupe_key="tag:99",
+        priority=50,
+    )
+    failed_dup = Job(
+        type=JobType.tag,
+        status=JobStatus.failed,
+        dedupe_key="tag:99",
+        priority=50,
+    )
+    high_prio = Job(type=JobType.stats, status=JobStatus.pending, priority=10)
+    low_prio = Job(type=JobType.gc, status=JobStatus.pending, priority=90)
+    session.add_all([paused, failed_dup, low_prio, high_prio])
+    session.commit()
+
+    assert client.post("/api/queue/retry-failed").json()["retried"] == 0
+    assert client.post("/api/queue/resume").status_code == 200
+
+    items = client.get("/api/queue?status=pending").json()["items"]
+    assert [it["priority"] for it in items] == sorted(it["priority"] for it in items)

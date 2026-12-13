@@ -220,3 +220,24 @@ def test_get_tag_tolerates_a_concurrent_insert(session):
         other.commit()
     again = tag_ops.get_tag(session, "brand_new_tag", TagCategory.general)
     assert again.id == first.id
+
+
+def test_tag_merge_rejects_cycles_and_updates_series_pointers(client, session):
+    s_old = tag_ops.get_tag(session, "old_series", TagCategory.series)
+    s_new = tag_ops.get_tag(session, "new_series", TagCategory.series)
+    char = Tag(name="heroine", category=TagCategory.character, series_tag_id=s_old.id)
+    prev_merged = Tag(name="older_series", category=TagCategory.series, merged_into_id=s_old.id)
+    session.add_all([char, prev_merged])
+    session.commit()
+
+    r = client.post("/api/tags/merge", json={"from_tag": s_old.id, "into_tag": s_new.id})
+    assert r.status_code == 200
+    session.expire_all()
+    assert session.get(Tag, char.id).series_tag_id == s_new.id
+    assert session.get(Tag, prev_merged.id).merged_into_id == s_new.id
+
+    # Reversing or merging an already-merged tag must fail instead of creating a cycle.
+    r_cycle = client.post("/api/tags/merge", json={"from_tag": s_new.id, "into_tag": s_old.id})
+    assert r_cycle.status_code == 409
+    r_dup = client.post("/api/tags/merge", json={"from_tag": s_old.id, "into_tag": s_new.id})
+    assert r_dup.status_code == 409

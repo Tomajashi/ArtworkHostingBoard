@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -80,6 +84,16 @@ async def lifespan(app: FastAPI):
     app.state.running = False
 
 
+def _sanitize_validation(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_validation(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_sanitize_validation(v) for v in value]
+    return value
+
+
 def create_app() -> FastAPI:
     app = FastAPI(
         title="Artwork Hosting Board",
@@ -94,6 +108,13 @@ def create_app() -> FastAPI:
         root_path=settings.base_path,
     )
     app.state.running = True
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(_request: Request, exc: RequestValidationError):
+        return JSONResponse(
+            status_code=422,
+            content={"detail": jsonable_encoder(_sanitize_validation(exc.errors()))},
+        )
 
     @app.middleware("http")
     async def authenticate(request: Request, call_next):

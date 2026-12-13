@@ -84,7 +84,7 @@ def available() -> bool:
 # --------------------------------------------------------------------------- addresses
 
 
-def clean_addresses(values: list[str]) -> list[str]:
+def clean_addresses(values: list[str], *, enforce_limit: bool = True) -> list[str]:
     """Host names and IP addresses the phone may use, normalised; raises on anything else."""
     out: list[str] = []
     for raw in values:
@@ -105,7 +105,7 @@ def clean_addresses(values: list[str]) -> list[str]:
                 raise TlsError(f"{raw!r} is not a host name or an IP address") from None
         if text not in out:
             out.append(text)
-    if len(out) > MAX_ADDRESSES:
+    if enforce_limit and len(out) > MAX_ADDRESSES:
         raise TlsError(f"at most {MAX_ADDRESSES} addresses")
     return out
 
@@ -167,7 +167,7 @@ def issue(names: list[str] | None = None) -> None:
     with _lock:
         ensure_ca()
         names = clean_addresses(list(names if names is not None else addresses()))
-        everything = clean_addresses([*names, *ALWAYS])
+        everything = clean_addresses([*names, *ALWAYS], enforce_limit=False)
         dns = [n for n in everything if not _is_ip(n)]
         ips = [n for n in everything if _is_ip(n)]
         alt = [f"DNS.{i} = {n}" for i, n in enumerate(dns, 1)]
@@ -246,7 +246,7 @@ def ca_fingerprint() -> str | None:
 
 def server_names() -> list[str]:
     """The names in the current certificate (what the phone may use without a warning)."""
-    return clean_addresses([*addresses(), *ALWAYS])
+    return clean_addresses([*addresses(), *ALWAYS], enforce_limit=False)
 
 
 # --------------------------------------------------------------------------- listeners

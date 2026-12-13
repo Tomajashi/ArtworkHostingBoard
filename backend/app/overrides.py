@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 from typing import Any
@@ -160,6 +161,8 @@ def coerce(key: str, raw: Any) -> Any:
         value = float(raw)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{key} must be a number") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"{key} must be a finite number")
     if kind == "int":
         value = int(round(value))
     if low is not None and value < low:
@@ -184,6 +187,7 @@ def load_overrides(session: Session) -> dict[str, Any]:
 
 _settings_lock = threading.Lock()
 _last_refresh = 0.0
+_applied_keys: set[str] = set()
 
 
 def apply_overrides(session: Session) -> dict[str, Any]:
@@ -191,8 +195,12 @@ def apply_overrides(session: Session) -> dict[str, Any]:
     global _last_refresh
     applied = load_overrides(session)
     with _settings_lock:
+        for stale_key in _applied_keys - set(applied):
+            setattr(settings, stale_key, DEFAULTS[stale_key])
+        _applied_keys.difference_update(_applied_keys - set(applied))
         for key, value in applied.items():
             setattr(settings, key, value)
+            _applied_keys.add(key)
         _last_refresh = time.monotonic()
     return applied
 
@@ -224,6 +232,7 @@ def set_overrides(
             row.value = rendered
         with _settings_lock:
             setattr(settings, key, value)
+            _applied_keys.add(key)
         applied[key] = value
     session.commit()
     return applied, rejected

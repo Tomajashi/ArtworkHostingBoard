@@ -424,3 +424,40 @@ def test_emoticon_tags_with_a_leading_colon_are_tags(session):
     _link(session, img, _tag(session, ":d"))
     rows = session.execute(search_statement(session, parse_query(":d"))).scalars()
     assert [row.id for row in rows] == [img.id]
+
+
+def test_safe_mode_default_respects_explicit_rating_all(client, session, monkeypatch):
+    from app.settings import settings
+
+    safe = _image(session, "safe.png")
+    explicit = _image(session, "nsfw.png")
+    explicit.rating = "explicit"
+    session.commit()
+
+    monkeypatch.setattr(settings, "safe_mode_default", True)
+    # Default search hides explicit
+    assert [it["id"] for it in client.get("/api/search?q=").json()["items"]] == [safe.id]
+    # Explicit rating=all or safe_mode=0 cookie overrides safe_mode_default
+    all_ids = {it["id"] for it in client.get("/api/search?q=&rating=all").json()["items"]}
+    assert all_ids == {safe.id, explicit.id}
+    client.cookies.set("safe_mode", "0")
+    cookie_ids = {it["id"] for it in client.get("/api/search?q=").json()["items"]}
+    assert cookie_ids == {safe.id, explicit.id}
+
+
+def test_folder_filter_uses_trailing_slash_and_bad_cursor_is_422(client, session):
+    import base64
+    import json
+
+    a = _image(session, "art/one.png")
+    _b = _image(session, "art_nsfw/two.png")
+    session.commit()
+
+    ids = [it["id"] for it in client.get("/api/search?q=folder:art&rating=all").json()["items"]]
+    assert ids == [a.id]
+
+    bad_cursor = base64.urlsafe_b64encode(
+        json.dumps({"s": "newest", "v": "not-a-float", "id": 1}).encode()
+    ).decode()
+    assert client.get(f"/api/search?cursor={bad_cursor}").status_code == 422
+    assert client.get("/api/search?cursor=!!!not-base64!!!").status_code == 422

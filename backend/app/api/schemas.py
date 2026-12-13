@@ -230,6 +230,13 @@ class DetectionBox(BaseModel):
     name: str | None = None
 
 
+class DetectionPatch(BaseModel):
+    x: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    y: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    w: float | None = Field(default=None, gt=0, le=1, allow_inf_nan=False)
+    h: float | None = Field(default=None, gt=0, le=1, allow_inf_nan=False)
+
+
 class AssignInput(BaseModel):
     tag: int
 
