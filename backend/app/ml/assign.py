@@ -22,7 +22,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from sqlalchemy import func, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.enums import ClusterState, DetectionStatus, TagCategory, TagSource, TagStatus
 from app.ml.embed import Embedder, cosine_distance
@@ -458,6 +458,7 @@ def review_queue(session: Session, *, limit: int = 100, offset: int = 0):
     return (
         session.execute(
             select(Detection)
+            .options(joinedload(Detection.cluster), joinedload(Detection.character_tag))
             .join(Image, Image.id == Detection.image_id)
             .where(Detection.status == DetectionStatus.suggested, Image.trashed_at.is_(None))
             .order_by(Detection.confidence.asc(), Detection.id.desc())

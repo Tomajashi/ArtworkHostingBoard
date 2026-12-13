@@ -12,7 +12,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Res
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select, text
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from ..db import SessionLocal, get_session
 from ..enums import JobType, PathFlag, TagCategory, TagStatus
@@ -325,7 +325,13 @@ def image_detail(
     similar: Annotated[bool, Query()] = True,
     exif: Annotated[bool, Query()] = False,
 ):
-    image = get_image_or_404(session, image_id)
+    image = session.execute(
+        select(Image)
+        .options(selectinload(Image.detections).joinedload(Detection.character_tag))
+        .where(Image.id == image_id)
+    ).scalar_one_or_none()
+    if image is None:
+        raise HTTPException(status_code=404, detail=f"image {image_id} not found")
     grouped = tags_by_image(session, [image_id]).get(image_id, {})
     suggested = tags_by_image(session, [image_id], status=TagStatus.suggested).get(image_id, {})
     detections = [detection_out(d) for d in image.detections]
@@ -387,7 +393,15 @@ def image_detail(
 @router.get("/api/images/{image_id}/detections")
 def image_detections(session: Db, image_id: int):
     get_image_or_404(session, image_id)
-    rows = session.execute(select(Detection).where(Detection.image_id == image_id)).scalars().all()
+    rows = (
+        session.execute(
+            select(Detection)
+            .options(joinedload(Detection.character_tag))
+            .where(Detection.image_id == image_id)
+        )
+        .scalars()
+        .all()
+    )
     return [detection_out(d) for d in rows]
 
 
@@ -580,24 +594,38 @@ def thumb_response(session: Session, image_id: int, size: int) -> FileResponse:
 
 
 @router.get("/thumbs/{image_id}/{size}")
-def thumbnail(session: Db, image_id: int, size: int):
+def thumbnail(image_id: int, size: int):
     if size not in allowed_sizes():
         raise HTTPException(
             status_code=400, detail=f"size must be one of {sorted(allowed_sizes())}"
         )
-    image = session.get(Image, image_id)
-    if (
-        image is not None
-        and (image.format or "").lower() == "gif"
-        and size >= settings.preview_size
-    ):
-        # animated sources keep their animation only at full size
-        return file_response(session, image_id, inline=True)
-    return thumb_response(session, image_id, size)
+    path = thumbs.thumb_path(image_id, size)
+    if path.is_file():
+        if size == settings.preview_size and size != settings.thumb_size:
+            _touch_preview(path)
+        return FileResponse(path, media_type="image/jpeg", headers=CACHE_IMMUTABLE)
+    with SessionLocal() as session:
+        image = get_image_or_404(session, image_id)
+        if (image.format or "").lower() == "gif" and size >= settings.preview_size:
+            # animated sources keep their animation only at full size
+            return file_response(session, image_id, inline=True)
+        try:
+            source = resolve_source(image)
+        except StageError as exc:
+            raise gone_or_offline(exc) from exc
+    try:
+        thumbs.build_thumbs(source, image_id, (size,))
+    except StageError as exc:
+        raise gone_or_offline(exc) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"thumbnail failed: {exc}") from exc
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="thumbnail unavailable")
+    return FileResponse(path, media_type="image/jpeg", headers=CACHE_IMMUTABLE)
 
 
 @router.get("/thumbs/{image_id}/crop/{detection_id}")
-def detection_crop(session: Db, image_id: int, detection_id: int, size: int = 224):
+def detection_crop(image_id: int, detection_id: int, size: int = 224):
     if size not in thumbs.ALLOWED_CROP_SIZES:
         raise HTTPException(
             status_code=400,
@@ -606,21 +634,28 @@ def detection_crop(session: Db, image_id: int, detection_id: int, size: int = 22
     cached = thumbs.crop_path(image_id, detection_id, size)
     if cached.is_file():
         return FileResponse(cached, media_type="image/jpeg", headers=CACHE_IMMUTABLE)
-    detection = session.get(Detection, detection_id)
-    if detection is None or detection.image_id != image_id:
-        raise HTTPException(status_code=404, detail="detection not found")
-    image = get_image_or_404(session, image_id)
+    with SessionLocal() as session:
+        detection = session.get(Detection, detection_id)
+        if detection is None or detection.image_id != image_id:
+            raise HTTPException(status_code=404, detail="detection not found")
+        image = get_image_or_404(session, image_id)
+        try:
+            source = resolve_source(image)
+        except StageError as exc:
+            raise gone_or_offline(exc) from exc
+        x, y, w, h = detection.x, detection.y, detection.w, detection.h
+        det_id = detection.id
+        frame_ms = detection.frame_ms if image.media_kind == "video" else None
     try:
-        source = resolve_source(image)
         blob = thumbs.crop_jpeg(
             source,
-            detection.x,
-            detection.y,
-            detection.w,
-            detection.h,
+            x,
+            y,
+            w,
+            h,
             size,
-            detection.id,
-            frame_ms=detection.frame_ms if image.media_kind == "video" else None,
+            det_id,
+            frame_ms=frame_ms,
             image_id=image_id,
         )
     except (StageError, ImageReadError) as exc:

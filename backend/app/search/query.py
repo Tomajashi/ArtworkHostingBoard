@@ -705,17 +705,6 @@ def build_filters(session: Session, parsed: ParsedQuery, *, rating_max: Any = _U
 
 # --------------------------------------------------------------------------- sorting / cursors
 
-# Sorting by path uses the denormalised ``images.primary_path`` index, falling back to
-# the scalar subquery only when a row has not been backfilled yet.
-_first_path = func.coalesce(
-    Image.primary_path,
-    select(func.min(ImagePath.path))
-    .where(ImagePath.image_id == Image.id)
-    .correlate(Image)
-    .scalar_subquery(),
-    "",
-)
-
 # name -> (expression, ascending, cursor value kind)
 SORTS: dict[str, tuple[Any, bool, str]] = {
     "newest": (Image.file_mtime, False, "float"),
@@ -723,8 +712,8 @@ SORTS: dict[str, tuple[Any, bool, str]] = {
     # ids are assigned when a file is first indexed, so id order *is* "date added"
     "added": (Image.id, False, "int"),
     "added_asc": (Image.id, True, "int"),
-    "name": (_first_path, True, "str"),
-    "path": (_first_path, True, "str"),
+    "name": (Image.primary_path, True, "str"),
+    "path": (Image.primary_path, True, "str"),
     "size": (Image.size_bytes, False, "int"),
     "width": (Image.width, False, "int"),
     "id": (Image.id, True, "int"),
