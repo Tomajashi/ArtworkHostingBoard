@@ -30,7 +30,7 @@ ENV RUSTUP_HOME=/usr/local/rustup \
 COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
 COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential \
+    && apt-get install -y --no-install-recommends build-essential ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && pip install "maturin==1.7.8"
 WORKDIR /native
