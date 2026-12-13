@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import os
@@ -125,7 +126,7 @@ def create_app() -> FastAPI:
                 if path.startswith("/api/"):
                     verify_csrf(request)
                 if needs_auth(path):
-                    request.state.user = current_user(request)
+                    request.state.user = await asyncio.to_thread(current_user, request)
             except HTTPException as exc:
                 response = JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
             else:

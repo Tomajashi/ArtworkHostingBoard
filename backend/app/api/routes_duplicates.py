@@ -315,6 +315,7 @@ def list_trash(
     rows = (
         session.execute(
             select(ImagePath)
+            .options(selectinload(ImagePath.image))
             .where(ImagePath.flag == PathFlag.trashed)
             .order_by(ImagePath.last_seen_at.desc(), ImagePath.id.desc())
             .limit(limit)
@@ -337,6 +338,7 @@ def list_trash(
                 "size_bytes": r.size_bytes,
                 "trashed": r.last_seen_at,
                 "image_still_in_library": r.image.trashed_at is None,
+                "rating": r.image.rating,
             }
             for r in rows
         ],

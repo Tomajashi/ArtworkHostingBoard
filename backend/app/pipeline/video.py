@@ -17,11 +17,10 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
-import imagehash
 from PIL import Image
 
 from ..settings import settings
-from .hashing import ImageReadError, Probe, to_rgb, to_signed64
+from .hashing import ImageReadError, Probe, phash_image, to_rgb, to_signed64
 
 log = logging.getLogger(__name__)
 
@@ -209,7 +208,7 @@ def probe_video(path: Path, *, want_thumb: int | None = None) -> Probe:
         raise VideoReadError("no decodable frames")
     still = frame.image
     width, height = width or still.width, height or still.height
-    phash = str(imagehash.phash(still, hash_size=8))
+    phash = phash_image(still, hash_size=8)
     thumb = None
     if want_thumb:
         thumb = still.copy()
