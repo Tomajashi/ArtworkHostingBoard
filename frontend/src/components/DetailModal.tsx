@@ -90,9 +90,10 @@ export function DetailModal({
   });
 
   const index = ids.indexOf(id);
+  const mountedId = useRef(id);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (["INPUT", "VIDEO"].includes((event.target as HTMLElement)?.tagName)) return;  // arrows seek a video
+      if (["INPUT", "SELECT", "TEXTAREA", "VIDEO"].includes((event.target as HTMLElement)?.tagName)) return;  // arrows seek a video
       if (event.key === "Escape") onClose();
       if (event.key === "Delete") setDeleting(true);
       if (event.key === "ArrowRight" && index >= 0 && index < ids.length - 1) onNavigate(ids[index + 1]);
@@ -102,6 +103,11 @@ export function DetailModal({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose, onNavigate, ids, index]);
   useEffect(() => {
+    if (mountedId.current !== id) {
+      mountedId.current = id;
+      setFindSourceAsk(0);
+    }
+    setExif(false);
     setActiveBox(null);
     setDraft(null);
     setReveal(false);
@@ -300,6 +306,7 @@ export function DetailModal({
               )}
               {activeDetection && (
                 <DetectionPopover
+                  key={activeDetection.id}
                   detection={activeDetection}
                   onClose={() => setActiveBox(null)}
                   onAction={(fn) => run.mutate(fn)}
@@ -435,13 +442,13 @@ export function DetailModal({
                   </div>
                 )}
               </div>
-              {!isVideo && <SourcesPanel imageId={id} trigger={findSourceAsk} />}
+              {!isVideo && <SourcesPanel key={id} imageId={id} trigger={findSourceAsk} />}
               {data.versions.length > 0 && (
                 <Strip title={`Other versions (${data.versions.length})`} ids={data.versions} onPick={onNavigate} />
               )}
               {data.similar.length > 0 && <Strip title="Visually similar" ids={data.similar} onPick={onNavigate} />}
               {data.collections.length > 0 && <p className="muted">In collections: {data.collections.join(", ")}</p>}
-              <details onToggle={(e) => (e.currentTarget as HTMLDetailsElement).open && setExif(true)}>
+              <details open={exif} onToggle={(e) => setExif((e.currentTarget as HTMLDetailsElement).open)}>
                 <summary>File details</summary>
                 {data.paths.map((p) => (
                   <p key={p.path} className={p.flag !== "ok" ? "error" : ""} title={p.client_path ? p.path : undefined}>
@@ -795,13 +802,14 @@ function FileLocation({ paths }: { paths: ImageDetail["paths"] }) {
 }
 
 function Strip({ title, ids, onPick }: { title: string; ids: number[]; onPick: (id: number) => void }) {
+  const safe = useSafeMode();
   return (
     <div className="strip">
       <h3>{title}</h3>
       <div className="strip-row">
         {ids.slice(0, 12).map((other) => (
           <button key={other} onClick={() => onPick(other)}>
-            <img loading="lazy" src={thumbUrl(other)} alt={`Image ${other}`} />
+            <img loading="lazy" src={thumbUrl(other)} alt={`Image ${other}`} className={safe.enabled ? "blurred" : ""} />
           </button>
         ))}
       </div>

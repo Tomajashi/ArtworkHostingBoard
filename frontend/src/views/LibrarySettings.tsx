@@ -308,8 +308,9 @@ function FoldersSection({ chosen }: { chosen: string[] }) {
   const qc = useQueryClient();
   const notice = useNotice();
   const [under, setUnder] = useState("");
+  const chosenKey = chosen.join("\n");
   const [draft, setDraft] = useState<string[]>(chosen);
-  useEffect(() => setDraft(chosen), [chosen]);
+  useEffect(() => setDraft(chosenKey ? chosenKey.split("\n") : []), [chosenKey]);
   const folders = useQuery({
     queryKey: ["library-folders", under],
     queryFn: () => api<Folders>(`/api/library/folders?under=${encodeURIComponent(under)}`),

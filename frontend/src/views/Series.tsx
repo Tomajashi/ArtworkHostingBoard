@@ -7,6 +7,7 @@ import { useNotice } from "../notice";
 import { noShiftTextSelect, useRangeSelect } from "../rangeSelect";
 import { href, navigate } from "../router";
 import { useSafeMode } from "../safe";
+import { useDebouncedValue } from "../useDebounce";
 
 /** `ids` with `id` moved to index `to` (the others keep their order). */
 export function moveTo(ids: number[], id: number, to: number): number[] {
@@ -205,6 +206,7 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
     void qc.invalidateQueries({ queryKey: ["image"] }); // "Series · 3/12" in the detail view
   };
   const reorder = useMutation({
+    scope: { id: `series-order-${id}` },
     mutationFn: (ids: number[]) => put<SeriesDetail>(`/api/series/${id}/order`, { image_ids: ids }),
     // show the new order at once; quick ↑ ↓ clicks each send the whole order
     onMutate: (ids) => {
@@ -496,16 +498,24 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
         <details className={`series-removed${mode !== "read" ? " wide" : ""}`}>
           <summary>Taken out ({d.removed.length}): the board won&apos;t add these back</summary>
           <div className="series-removed-row">
-            {d.removed.map((image) => (
-              <div key={image.id} className="series-removed-item">
-                <button onClick={() => onOpen(image.id, [])} title={image.path ?? undefined}>
-                  <img loading="lazy" src={thumbUrl(image.id)} alt={`Picture ${image.id}`} />
-                </button>
-                <button className="link" disabled={putBack.isPending} onClick={() => putBack.mutate([image.id])}>
-                  Put back
-                </button>
-              </div>
-            ))}
+            {d.removed.map((image) => {
+              const hidden = safe.enabled && ratingAbove(image.rating, safe.ceiling);
+              const hideImg = hidden && safe.style === "hide";
+              return (
+                <div key={image.id} className="series-removed-item">
+                  <button onClick={() => onOpen(image.id, [])} title={image.path ?? undefined}>
+                    {hideImg ? (
+                      <span className="blur-cover">{image.rating}</span>
+                    ) : (
+                      <img loading="lazy" src={thumbUrl(image.id)} alt={`Picture ${image.id}`} className={hidden ? "blurred" : ""} />
+                    )}
+                  </button>
+                  <button className="link" disabled={putBack.isPending} onClick={() => putBack.mutate([image.id])}>
+                    Put back
+                  </button>
+                </div>
+              );
+            })}
           </div>
         </details>
       )}
@@ -521,15 +531,17 @@ export function SeriesList() {
   const notice = useNotice();
   const safe = useSafeMode();
   const [q, setQ] = useState("");
+  const debouncedQ = useDebouncedValue(q, 200);
   const [sort, setSort] = useState("pages");
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [deleting, setDeleting] = useState<number[] | null>(null);
+  useEffect(() => setSelected(new Set()), [debouncedQ]);
   const refresh = () => {
     setSelected(new Set());
     for (const k of ["series-list", "series", "image", "search"]) void qc.invalidateQueries({ queryKey: [k] });
   };
   const selectAll = useMutation({
-    mutationFn: () => api<{ ids: number[] }>(`/api/series/ids?q=${encodeURIComponent(q)}`),
+    mutationFn: () => api<{ ids: number[] }>(`/api/series/ids?q=${encodeURIComponent(debouncedQ)}`),
     onSuccess: (r) => setSelected(new Set(r.ids)),
     onError: (e) => notice(e.message),
   });
@@ -547,9 +559,12 @@ export function SeriesList() {
     onError: (e) => notice(e.message),
   });
   const list = useInfiniteQuery({
-    queryKey: ["series-list", q, sort],
-    queryFn: ({ pageParam }) =>
-      api<SeriesListPage>(`/api/series?limit=${LIST_PAGE}&offset=${pageParam}&sort=${sort}&q=${encodeURIComponent(q)}`),
+    queryKey: ["series-list", debouncedQ, sort],
+    queryFn: ({ pageParam, signal }) =>
+      api<SeriesListPage>(
+        `/api/series?limit=${LIST_PAGE}&offset=${pageParam}&sort=${sort}&q=${encodeURIComponent(debouncedQ)}`,
+        { signal },
+      ),
     initialPageParam: 0,
     getNextPageParam: (page) => (page.offset + page.items.length < page.total ? page.offset + page.items.length : undefined),
   });

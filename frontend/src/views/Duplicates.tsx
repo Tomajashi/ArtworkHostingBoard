@@ -24,7 +24,16 @@ type Member = {
 type Group = { group: string; items: Member[] };
 type DeleteStatus = { enabled: boolean; allow_delete: boolean; library_writable: boolean; trash_dir: string; reason: string | null };
 type Page = { kind: string; total: number; groups: Group[]; delete: DeleteStatus; max_distance?: number };
-type TrashItem = { path_id: number; image_id: number; path: string; trash_path: string; size_bytes: number; trashed: string; image_still_in_library: boolean };
+type TrashItem = {
+  path_id: number;
+  image_id: number;
+  path: string;
+  trash_path: string;
+  size_bytes: number;
+  trashed: string;
+  image_still_in_library: boolean;
+  rating?: Rating;
+};
 
 const PAGE = 15;
 const fileName = (path: string) => path.split(/[\\/]/).pop() ?? path;
@@ -285,18 +294,23 @@ function DeleteAllDialog({ kind, merge, onClose }: { kind: string; merge: boolea
 function MemberCard({ m, best, children, onOpen, diffAgainst }: { m: Member; best?: Member; children?: React.ReactNode; onOpen: () => void; diffAgainst?: number }) {
   const safe = useSafeMode();
   const [showDiff, setShowDiff] = useState(false);
-  const blurred = safe.enabled && ratingAbove(m.rating as Rating, safe.ceiling);
+  const hidden = safe.enabled && ratingAbove(m.rating as Rating, safe.ceiling);
+  const hideImg = hidden && safe.style === "hide";
   const diff = (a: number, b: number, unit = "") => (b && a !== b ? ` (${a > b ? "+" : ""}${Math.round(((a - b) / b) * 100)}%${unit})` : "");
   return (
     <div className={`dup-card${m.recommended ? " best" : ""}`}>
       <button className="dup-thumb" onClick={onOpen} title="Open">
-        <img
-          loading="lazy"
-          src={showDiff && diffAgainst !== undefined ? url(`/api/duplicates/diff?a=${diffAgainst}&b=${m.id}`) : thumbUrl(m.id)}
-          alt=""
-          className={blurred ? "blurred" : ""}
-        />
-        {blurred && <span className="blur-cover">{m.rating}</span>}
+        {hideImg ? (
+          <span className="blur-cover">{m.rating}</span>
+        ) : (
+          <img
+            loading="lazy"
+            src={showDiff && diffAgainst !== undefined ? url(`/api/duplicates/diff?a=${diffAgainst}&b=${m.id}`) : thumbUrl(m.id)}
+            alt=""
+            className={hidden ? "blurred" : ""}
+          />
+        )}
+        {hidden && !hideImg && <span className="blur-cover">{m.rating}</span>}
         {m.recommended && <span className="badge">recommended</span>}
         {showDiff && <span className="badge diff">differences in red</span>}
       </button>
@@ -474,6 +488,7 @@ function ExactGroup({ group, status, onOpen }: { group: Group; status: DeleteSta
 
 function Trash({ onOpen }: { onOpen: (id: number, ids: number[]) => void }) {
   const notice = useNotice();
+  const safe = useSafeMode();
   const refresh = useRefresh();
   const PAGE = 100;
   const trash = useInfiniteQuery({
@@ -535,23 +550,31 @@ function Trash({ onOpen }: { onOpen: (id: number, ids: number[]) => void }) {
         </div>
       )}
       <div className="trash-list">
-        {items.map((item) => (
-          <div key={item.path_id} className="trash-row">
-            <button className="dup-thumb small" onClick={() => onOpen(item.image_id, [item.image_id])}>
-              <img loading="lazy" src={thumbUrl(item.image_id)} alt="" />
-            </button>
-            <div className="trash-info">
-              <b>{fileName(item.path)}</b>
-              <span className="muted" title={item.path}>
-                from {item.path} · {formatBytes(item.size_bytes)}
-                {item.image_still_in_library ? " · another copy is still in the library" : ""}
-              </span>
+        {items.map((item) => {
+          const hidden = safe.enabled && (!item.rating || ratingAbove(item.rating, safe.ceiling));
+          const hideImg = hidden && safe.style === "hide";
+          return (
+            <div key={item.path_id} className="trash-row">
+              <button className="dup-thumb small" onClick={() => onOpen(item.image_id, [item.image_id])}>
+                {hideImg ? (
+                  <span className="blur-cover">{item.rating ?? "hidden"}</span>
+                ) : (
+                  <img loading="lazy" src={thumbUrl(item.image_id)} alt="" className={hidden ? "blurred" : ""} />
+                )}
+              </button>
+              <div className="trash-info">
+                <b>{fileName(item.path)}</b>
+                <span className="muted" title={item.path}>
+                  from {item.path} · {formatBytes(item.size_bytes)}
+                  {item.image_still_in_library ? " · another copy is still in the library" : ""}
+                </span>
+              </div>
+              <button className="secondary" disabled={!firstPage?.delete.enabled || restore.isPending} onClick={() => restore.mutate(item.image_id)}>
+                Restore
+              </button>
             </div>
-            <button className="secondary" disabled={!firstPage?.delete.enabled || restore.isPending} onClick={() => restore.mutate(item.image_id)}>
-              Restore
-            </button>
-          </div>
-        ))}
+          );
+        })}
       </div>
       {trash.hasNextPage && (
         <div className="center">
