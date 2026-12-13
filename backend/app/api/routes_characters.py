@@ -11,7 +11,7 @@ import json
 import logging
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, selectinload
 
@@ -43,6 +43,7 @@ from .schemas import (
     AssignInput,
     BulkAcceptInput,
     DetectionBox,
+    DetectionPatch,
     MoveImagesInput,
     NameClusterInput,
     ReviewDecision,
@@ -210,7 +211,9 @@ def inbox(
             }
         )
     counted = select(func.count()).select_from(Detection).where(Detection.status == total_status)
-    if total_status == DetectionStatus.suggested:  # like review_queue: trashed pictures wait
+    if total_status == DetectionStatus.unassigned:
+        counted = counted.where(Detection.cluster_id.is_(None), Detection.embedding.isnot(None))
+    elif total_status == DetectionStatus.suggested:  # like review_queue: trashed pictures wait
         counted = counted.join(Image, Image.id == Detection.image_id).where(
             Image.trashed_at.is_(None)
         )
@@ -723,9 +726,9 @@ def create_detection(session: Db, image_id: int, payload: DetectionBox):
 
 
 @router.patch("/api/detections/{detection_id}")
-def update_detection(session: Db, detection_id: int, payload: Annotated[dict, Body()]):
+def update_detection(session: Db, detection_id: int, payload: DetectionPatch):
     detection = get_detection_or_404(session, detection_id)
-    box = {k: float(payload[k]) for k in ("x", "y", "w", "h") if k in payload}
+    box = payload.model_dump(exclude_none=True)
     new = {k: box.get(k, getattr(detection, k)) for k in ("x", "y", "w", "h")}
     if min(new.values()) < 0 or new["w"] <= 0 or new["h"] <= 0:
         raise HTTPException(status_code=400, detail="invalid box")

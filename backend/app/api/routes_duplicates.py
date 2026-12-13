@@ -59,7 +59,7 @@ class KeepAllInput(BaseModel):
 
 
 class EmptyInput(BaseModel):
-    image_ids: list[int] | None = None
+    image_ids: list[int] | None = Field(default=None, max_length=5000)
     confirm: bool = False
 
 

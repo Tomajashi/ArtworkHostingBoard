@@ -100,6 +100,10 @@ class QueryError(ValueError):
     """Raised for malformed queries; surfaced to the UI as a 400."""
 
 
+class CursorError(QueryError):
+    """Raised for malformed pagination cursors; surfaced as a 422."""
+
+
 @dataclass
 class Term:
     raw: str
@@ -509,16 +513,19 @@ def rating_ceiling(level: str) -> tuple[str, ...]:
     return RATING_LEVELS[: RATING_LEVELS.index(level) + 1]
 
 
-def rating_clause(rating_max: str | None):
-    """Safe-mode ceiling; falls back to the configured default when not given per-request."""
-    if rating_max is None and settings.safe_mode_default:
-        rating_max = settings.safe_rating_ceiling
+_UNSET: Any = object()
+
+
+def rating_clause(rating_max: Any = _UNSET):
+    """Safe-mode ceiling; falls back to the configured default only when omitted."""
+    if rating_max is _UNSET:
+        rating_max = settings.safe_rating_ceiling if settings.safe_mode_default else None
     if rating_max is None:
         return None
     return Image.rating.in_(rating_ceiling(rating_max))
 
 
-def build_filters(session: Session, parsed: ParsedQuery, *, rating_max: str | None = None) -> list:
+def build_filters(session: Session, parsed: ParsedQuery, *, rating_max: Any = _UNSET) -> list:
     """Compile parsed terms into SQLAlchemy boolean expressions (ANDed together)."""
     clauses: list = []
 
@@ -589,7 +596,8 @@ def build_filters(session: Session, parsed: ParsedQuery, *, rating_max: str | No
 
         if term.field == "folder":
             # Written relative to the library ("pixiv/2024"); container paths work too.
-            pattern = _like_escape(library_prefix(term.value))
+            prefix = library_prefix(term.value).rstrip("/") + "/"
+            pattern = _like_escape(prefix)
             return _path_exists(ImagePath.path.like(f"{pattern}%", escape="\\"))
 
         if term.field in ("path", "name"):
@@ -763,11 +771,18 @@ def _decode_value(value: Any, kind: str) -> Any:
         try:
             return datetime.fromisoformat(str(value))
         except ValueError as exc:
-            raise QueryError("Invalid cursor") from exc
+            raise CursorError("Invalid cursor") from exc
     if kind == "float":
-        return float(value)
+        try:
+            num = float(value)
+        except (TypeError, ValueError) as exc:
+            raise CursorError("Invalid cursor") from exc
+        return num
     if kind == "int":
-        return int(value)
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise CursorError("Invalid cursor") from exc
     return str(value)
 
 
@@ -789,9 +804,9 @@ def decode_cursor(cursor: str | None) -> dict | None:
     try:
         data = json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
     except (ValueError, binascii.Error, UnicodeDecodeError) as exc:
-        raise QueryError("Invalid cursor") from exc
+        raise CursorError("Invalid cursor") from exc
     if not isinstance(data, dict) or "id" not in data:
-        raise QueryError("Invalid cursor")
+        raise CursorError("Invalid cursor")
     return data
 
 
@@ -800,12 +815,18 @@ def apply_cursor(stmt: Select, parsed: ParsedQuery, cursor: str | None) -> Selec
     if not data:
         return stmt
     if data.get("s") != (parsed.sort or "newest"):
-        raise QueryError("Cursor does not belong to this sort order")
+        raise CursorError("Cursor does not belong to this sort order")
     if data.get("seed") is not None:
-        parsed.seed = int(data["seed"])
+        try:
+            parsed.seed = int(data["seed"])
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise CursorError("Invalid cursor") from exc
     expr, ascending, kind = sort_spec(parsed)
     value = _decode_value(data.get("v"), kind)
-    last_id = int(data["id"])
+    try:
+        last_id = int(data["id"])
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CursorError("Invalid cursor") from exc
     if ascending:
         return stmt.where(or_(expr > value, and_(expr == value, Image.id > last_id)))
     return stmt.where(or_(expr < value, and_(expr == value, Image.id < last_id)))
@@ -823,14 +844,17 @@ def search_statement(
     parsed: ParsedQuery,
     cursor: str | None = None,
     *,
-    rating_max: str | None = None,
+    rating_max: Any = _UNSET,
 ) -> Select:
     """``SELECT image, sort_key ...``; ``.scalars()`` still yields the Image rows."""
     filters = build_filters(session, parsed, rating_max=rating_max)
     if cursor:
         data = decode_cursor(cursor)
         if data and data.get("seed") is not None:
-            parsed.seed = int(data["seed"])
+            try:
+                parsed.seed = int(data["seed"])
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise CursorError("Invalid cursor") from exc
     expr, _asc, _kind = sort_spec(parsed)
     stmt = select(Image, expr.label("sort_key"))
     if filters:
@@ -843,7 +867,7 @@ def count_matches(
     session: Session,
     parsed: ParsedQuery,
     *,
-    rating_max: str | None = None,
+    rating_max: Any = _UNSET,
     cap: int | None = None,
 ) -> int:
     filters = build_filters(session, parsed, rating_max=rating_max)

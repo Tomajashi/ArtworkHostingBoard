@@ -377,17 +377,32 @@ def _by_type(session: Session, statuses: list[JobStatus]) -> list[dict[str, Any]
     return out
 
 
+STATS_REFRESH_COOLDOWN_SECONDS = 20.0
+
+
 @router.get("/api/stats")
 def stats_snapshot(session: Db, refresh: bool = False) -> dict[str, Any]:
     row = session.get(Stats, 1)
     data = row.data if (row and row.data) else None
-    if data is None or refresh:
+    should_refresh = data is None
+    if refresh and not should_refresh and row is not None:
+        updated = row.updated_at
+        if updated is None:
+            should_refresh = True
+        else:
+            if updated.tzinfo is None:
+                updated = updated.replace(tzinfo=dt.UTC)
+            age = (dt.datetime.now(dt.UTC) - updated).total_seconds()
+            should_refresh = age >= STATS_REFRESH_COOLDOWN_SECONDS
+    if should_refresh:
         data = compute_stats(session)
+        now = dt.datetime.now(dt.UTC)
         if row is None:
-            row = Stats(id=1, data=data)
+            row = Stats(id=1, data=data, updated_at=now)
             session.add(row)
         else:
             row.data = data
+            row.updated_at = now
         session.commit()
     data["queue"] = _queue_counts(session)
     data["by_stage"] = _by_type(session, [JobStatus.pending, JobStatus.running])
@@ -444,7 +459,9 @@ def list_queue(
     total = int(session.execute(select(func.count()).select_from(stmt.subquery())).scalar() or 0)
     rows = (
         session.execute(
-            stmt.order_by(Job.priority.desc(), Job.created_at.asc()).limit(limit).offset(offset)
+            stmt.order_by(Job.priority.asc(), Job.run_after.asc(), Job.id.asc())
+            .limit(limit)
+            .offset(offset)
         )
         .scalars()
         .all()
@@ -509,7 +526,7 @@ def retry_failed(session: Db) -> dict[str, int]:
         session.execute(
             select(Job.dedupe_key).where(
                 Job.dedupe_key.isnot(None),
-                Job.status.in_([JobStatus.pending, JobStatus.running]),
+                Job.status.in_([JobStatus.pending, JobStatus.running, JobStatus.paused]),
             )
         ).scalars()
     )

@@ -71,8 +71,18 @@ def test_things_that_are_not_addresses_are_refused(bad):
 
 
 def test_at_most_eight_addresses():
+    assert len(tls.clean_addresses([f"10.0.0.{i}" for i in range(8)])) == 8
     with pytest.raises(tls.TlsError):
         tls.clean_addresses([f"10.0.0.{i}" for i in range(9)])
+
+
+@needs_openssl
+def test_eight_user_addresses_succeed_with_always_appended(client):
+    addrs = [f"10.0.0.{i + 1}" for i in range(8)]
+    r = client.put("/api/phone/addresses", json={"addresses": addrs})
+    assert r.status_code == 200
+    assert client.get("/api/phone").status_code == 200
+    assert "localhost" in tls.server_names()
 
 
 @needs_openssl
