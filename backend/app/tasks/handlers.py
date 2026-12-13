@@ -271,8 +271,17 @@ def schedule_assign(session: Session, reason: str) -> None:
 
 
 def handle_scan(session: Session, job: Job) -> None:
+    from ..pipeline.video import video_root
+
     payload: dict[str, Any] = job.payload or {}
     root = Path(payload["root"]) if payload.get("root") else None
+    if root is not None:
+        resolved = root.resolve()
+        lib_root = settings.library_path.resolve()
+        vid_root = video_root().resolve()
+        if not (resolved.is_relative_to(lib_root) or resolved.is_relative_to(vid_root)):
+            raise StageError(f"scan root {root} must stay inside library or video root")
+        root = resolved
     try:
         stats = scan.scan(
             session,
@@ -538,7 +547,7 @@ def embed_detections(session: Session, image: Image, pil, detections: list[Detec
         d.embed_model = embedder.name
         # the crop cache is best-effort; the API rebuilds it on demand
         with suppress(OSError, ImageReadError):
-            thumbs.write_crop(pil, int(d.id), (d.x, d.y, d.w, d.h))
+            thumbs.write_crop(pil, int(d.image_id), int(d.id), (d.x, d.y, d.w, d.h))
     return len(crops)
 
 
@@ -721,7 +730,7 @@ def _detect_batch_collect(
                 log.warning("crop failed for detection %s: %s", d.id, exc)
                 continue
             with suppress(OSError, ImageReadError):
-                thumbs.write_crop(pil, int(d.id), box)
+                thumbs.write_crop(pil, int(image.id), int(d.id), box)
             crop_input = prepare_crop(crop) if callable(prepare_crop) else crop
             embed_queue.append((image, d, crop_input))
         session.commit()
@@ -832,7 +841,7 @@ def detect_video_frames(session: Session, image: Image, frames) -> tuple[int, in
                 log.warning("crop failed for detection %s: %s", d.id, exc)
                 continue
             with suppress(OSError, ImageReadError):
-                thumbs.write_crop(frame.image, int(d.id), (d.x, d.y, d.w, d.h))
+                thumbs.write_crop(frame.image, int(d.image_id), int(d.id), (d.x, d.y, d.w, d.h))
             staged.append((d, prepare_crop(crop) if callable(prepare_crop) else crop))
 
     embedded = 0
@@ -941,9 +950,10 @@ def handle_cluster(session: Session, job: Job) -> None:
     before = pending_count(session)
     total_clusters = 0
     passes = 0
+    max_passes = min(max(1, int(payload.get("max_passes", 20))), 40)
     # Each pass takes one bounded batch (NxN distance matrix); keep going while the pool
     # shrinks so a large first run does not need dozens of separate jobs.
-    while passes < int(payload.get("max_passes", 20)):
+    while passes < max_passes:
         stats = run_clustering(session, embedder, limit=payload.get("limit"))
         passes += 1
         total_clusters += stats.clusters
@@ -1169,6 +1179,8 @@ def handle_resolve_duplicates(session: Session, job: Job) -> None:
     from ..pipeline.dup_bulk import resolve_all
 
     payload: dict[str, Any] = job.payload or {}
+    if not settings.allow_delete or not payload.get("confirm"):
+        raise StageError("resolve_duplicates requires ALLOW_DELETE=true and confirm=True")
     result = resolve_all(
         session,
         str(payload.get("kind", "similar")),

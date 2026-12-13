@@ -164,7 +164,8 @@ export default function App() {
 function Login({ setup, onDone }: { setup: boolean; onDone: () => void }) {
   const [error, setError] = useState("");
   const login = useMutation({
-    mutationFn: (password: string) => post(setup ? "/api/setup" : "/api/login", { password }),
+    mutationFn: (payload: { password: string; setup_token?: string }) =>
+      post(setup ? "/api/setup" : "/api/login", payload),
     onSuccess: onDone,
     onError: (e) => setError(e.message),
   });
@@ -179,12 +180,23 @@ function Login({ setup, onDone }: { setup: boolean; onDone: () => void }) {
           setError("The passwords do not match.");
           return;
         }
-        login.mutate(password);
+        const setup_token = setup ? String(data.get("setup_token") ?? "").trim() : undefined;
+        login.mutate(setup ? { password, setup_token } : { password });
       }}
     >
       <h1>Artwork Board</h1>
-      <p>{setup ? "First run: choose the password for this library." : "Sign in to your private library."}</p>
-      <input name="password" type="password" placeholder="Password" autoFocus required minLength={setup ? 8 : 1} autoComplete={setup ? "new-password" : "current-password"} />
+      <p>{setup ? "First run: enter the setup code from the server logs and choose a password." : "Sign in to your private library."}</p>
+      {setup && (
+        <input
+          name="setup_token"
+          type="text"
+          placeholder="Setup code (from server logs)"
+          autoFocus
+          required
+          autoComplete="one-time-code"
+        />
+      )}
+      <input name="password" type="password" placeholder="Password" autoFocus={!setup} required minLength={setup ? 8 : 1} autoComplete={setup ? "new-password" : "current-password"} />
       {setup && <input name="confirm" type="password" placeholder="Repeat password" required minLength={8} autoComplete="new-password" />}
       <button className="primary" disabled={login.isPending}>
         {setup ? "Set password" : "Sign in"}

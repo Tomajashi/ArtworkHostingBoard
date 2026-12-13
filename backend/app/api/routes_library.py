@@ -579,10 +579,13 @@ def thumbnail(session: Db, image_id: int, size: int):
 
 
 @router.get("/thumbs/{image_id}/crop/{detection_id}")
-def detection_crop(
-    session: Db, image_id: int, detection_id: int, size: Annotated[int, Query(ge=32, le=1024)] = 224
-):
-    cached = thumbs.crop_path(detection_id, size)
+def detection_crop(session: Db, image_id: int, detection_id: int, size: int = 224):
+    if size not in thumbs.ALLOWED_CROP_SIZES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"size must be one of {sorted(thumbs.ALLOWED_CROP_SIZES)}",
+        )
+    cached = thumbs.crop_path(image_id, detection_id, size)
     if cached.is_file():
         return FileResponse(cached, media_type="image/jpeg", headers=CACHE_IMMUTABLE)
     detection = session.get(Detection, detection_id)
@@ -600,6 +603,7 @@ def detection_crop(
             size,
             detection.id,
             frame_ms=detection.frame_ms if image.media_kind == "video" else None,
+            image_id=image_id,
         )
     except (StageError, ImageReadError) as exc:
         raise gone_or_offline(exc) from exc

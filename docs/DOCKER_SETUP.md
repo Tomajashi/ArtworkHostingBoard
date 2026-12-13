@@ -114,7 +114,8 @@ is writable), a read-speed test, writable volumes, database and model status. Fi
 item under `problems` first.
 
 5. Open `http://<host>:8000`. With the default `AUTH_MODE=password` the first visit asks
-   you to choose a password. (Prefer to set it up front? `docker compose run --rm app
+   for the one-time setup code (`docker compose logs app | grep "FIRST-RUN SETUP CODE"`) and
+   lets you choose a password. (Prefer to set it up front? `docker compose run --rm app
    board passwd` prints a `PASSWORD_HASH=` line for `.env`.)
 6. **Processing → Scan library now.** The grid fills as soon as files are hashed
    (thumbnails are made during the scan). Tagging and detection follow in the background;

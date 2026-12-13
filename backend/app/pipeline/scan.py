@@ -230,14 +230,17 @@ def scan(
     from .scope import scan_roots
     from .video import is_video, video_root
 
-    library = settings.library_path
-    videos = video_root()
+    library = settings.library_path.resolve()
+    videos = video_root().resolve()
     # (folder to walk, library root it belongs to, which files count)
     targets: list[tuple[Path, Path, object]] = []
     full_scan = not root
     if root:
-        root = Path(root)
-        in_videos = root == videos or videos in root.parents
+        root = Path(root).resolve()
+        in_videos = root == videos or root.is_relative_to(videos)
+        in_library = root == library or root.is_relative_to(library)
+        if not (in_videos or in_library):
+            raise ScanAborted(f"scan root {root} must stay inside library or video root")
         base = videos if in_videos else library
         targets.append((root, base, is_video if in_videos else is_supported))
     else:

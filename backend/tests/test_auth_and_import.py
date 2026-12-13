@@ -39,15 +39,39 @@ def test_password_mode_protects_thumbnails_and_files(client, monkeypatch):
 
 
 def test_first_run_password_setup(client, monkeypatch):
+    from app.api import routes_system
+
+    routes_system.clear_setup_token()
     monkeypatch.setattr(settings, "auth_mode", "password")
     monkeypatch.setattr(settings, "password_hash", "")
     assert client.get("/api/config").json()["needs_setup"] is True
+    token = routes_system.ensure_setup_token()
     assert client.get("/api/search").status_code == 401
-    assert client.post("/api/setup", json={"password": "short"}).status_code == 422
-    assert client.post("/api/setup", json={"password": "long enough pw"}).status_code == 200
+    assert client.post("/api/setup", json={"password": "long enough pw"}).status_code == 403
+    assert (
+        client.post(
+            "/api/setup", json={"password": "long enough pw", "setup_token": "wrong"}
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post("/api/setup", json={"password": "short", "setup_token": token}).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/setup", json={"password": "long enough pw", "setup_token": token}
+        ).status_code
+        == 200
+    )
     assert client.get("/api/search").status_code == 200  # setup logs you in
     assert client.get("/api/config").json()["needs_setup"] is False
-    assert client.post("/api/setup", json={"password": "hijack attempt"}).status_code == 409
+    assert (
+        client.post(
+            "/api/setup", json={"password": "hijack attempt", "setup_token": token}
+        ).status_code
+        == 409
+    )
     client.cookies.clear()
     assert client.post("/api/login", json={"password": "long enough pw"}).status_code == 200
 
@@ -57,8 +81,52 @@ def test_proxy_header_requires_a_trusted_peer(client, monkeypatch):
     monkeypatch.setattr(settings, "trusted_proxies", "10.0.0.0/8")
     headers = {"x-forwarded-user": "me"}
     assert client.get("/api/search", headers=headers).status_code == 401  # testclient peer
+    # Invalid TRUSTED_PROXIES must fail closed, never open.
+    monkeypatch.setattr(settings, "trusted_proxies", "caddy")
+    assert client.get("/api/search", headers=headers).status_code == 401
+    monkeypatch.setattr(settings, "trusted_proxies", "192.168.1.999")
+    assert client.get("/api/search", headers=headers).status_code == 401
     monkeypatch.setattr(settings, "trusted_proxies", "")
     assert client.get("/api/search", headers=headers).status_code == 200
+    assert "TRUSTED_PROXIES" in " ".join(
+        client.get("/api/system/info", headers=headers).json()["warnings"]
+    )
+    monkeypatch.setattr(settings, "trusted_proxies", "caddy")
+    from app.api.routes_system import _config_warnings
+
+    assert any("failing closed" in w for w in _config_warnings())
+
+
+def test_ipv4_mapped_ipv6_trusted_proxy_normalized(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.api import deps
+
+    monkeypatch.setattr(settings, "trusted_proxies", "172.18.0.0/16")
+    req = SimpleNamespace(client=SimpleNamespace(host="::ffff:172.18.0.5"))
+    assert deps.from_trusted_proxy(req) is True
+    bad = SimpleNamespace(client=SimpleNamespace(host="::ffff:192.168.1.5"))
+    assert deps.from_trusted_proxy(bad) is False
+
+
+def test_cors_and_csp_headers_apply_on_auth_failures(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    monkeypatch.setattr(settings, "auth_mode", "password")
+    monkeypatch.setattr(settings, "password_hash", "pbkdf2_sha256$1$aa$bb")
+    monkeypatch.setattr(settings, "cors_origins", "*, https://board.local")
+    test_app = create_app()
+    with TestClient(test_app) as c:
+        r = c.get("/api/search", headers={"origin": "https://board.local"})
+        assert r.status_code == 401
+        assert r.headers.get("access-control-allow-origin") == "https://board.local"
+        assert "Content-Security-Policy" in r.headers
+        # Wildcard '*' must be dropped when credentials=True
+        r_evil = c.get("/api/search", headers={"origin": "https://evil.example"})
+        assert r_evil.status_code == 401
+        assert "access-control-allow-origin" not in r_evil.headers
 
 
 def _image_at(session, rel: str) -> Image:

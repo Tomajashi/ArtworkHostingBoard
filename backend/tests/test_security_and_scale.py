@@ -75,8 +75,71 @@ def test_session_token_password_binding_and_revocation():
     tok = deps.make_token("owner", h1)
     assert deps.read_token(tok, expected_pw_hash=h1) == "owner"
     assert deps.read_token(tok, expected_pw_hash=h2) is None
+    before = len(deps._revoked_order)
+    deps.revoke_token("a.forged_junk_signature")
+    assert len(deps._revoked_order) == before
     deps.revoke_token(tok)
     assert deps.read_token(tok, expected_pw_hash=h1) is None
+
+
+def test_handler_defense_in_depth_and_crop_ownership(client, session, tmp_path, monkeypatch):
+    from app.models import Job
+    from app.pipeline import saucenao, scan, thumbs, trash_jobs
+    from app.tasks import handlers
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    with pytest.raises(scan.ScanAborted):
+        scan.scan(session, root=outside)
+
+    bad_scan = Job(type=JobType.scan, payload={"root": str(outside)})
+    with pytest.raises(handlers.StageError):
+        handlers.handle_scan(session, bad_scan)
+
+    img1 = Image(sha256="crop-1", width=64, height=64, format="png")
+    img2 = Image(sha256="crop-2", width=64, height=64, format="png")
+    session.add_all([img1, img2])
+    session.flush()
+    det = Detection(image_id=img1.id, x=0.1, y=0.1, w=0.5, h=0.5)
+    session.add(det)
+    session.commit()
+
+    # S1 SauceNAO consent gate inside search_image
+    monkeypatch.setattr(settings, "saucenao_enabled", True)
+    monkeypatch.setattr(settings, "saucenao_api_key", "key-123")
+    with pytest.raises(saucenao.SauceNaoError) as exc_info:
+        saucenao.search_image(session, img1)
+    assert exc_info.value.kind == "consent"
+
+    # S1 delete / resolve_duplicates confirmation checks inside workers
+    monkeypatch.setattr(settings, "allow_delete", True)
+    from app.enums import JobStatus
+
+    unconfirmed_del = Job(
+        type=JobType.delete,
+        status=JobStatus.running,
+        attempts=1,
+        payload={"op": "delete", "image_ids": [img1.id]},
+        max_attempts=1,
+    )
+    session.add(unconfirmed_del)
+    session.commit()
+    trash_jobs.run(session, unconfirmed_del)
+    session.refresh(unconfirmed_del)
+    assert unconfirmed_del.status.value == "failed"
+    assert "confirmation" in (unconfirmed_del.error or "")
+
+    unconfirmed_res = Job(type=JobType.resolve_duplicates, payload={"kind": "similar"})
+    with pytest.raises(handlers.StageError):
+        handlers.handle_resolve_duplicates(session, unconfirmed_res)
+
+    # S9 crop size allowlist and image_id ownership
+    cached = thumbs.crop_path(img1.id, det.id, 224)
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    cached.write_bytes(b"jpeg-bytes")
+    assert client.get(f"/thumbs/{img1.id}/crop/{det.id}?size=123").status_code == 400
+    assert client.get(f"/thumbs/{img2.id}/crop/{det.id}?size=224").status_code == 404
+    assert client.get(f"/thumbs/{img1.id}/crop/{det.id}?size=224").status_code == 200
 
 
 def test_clustering_advances_past_noise_detections(session):

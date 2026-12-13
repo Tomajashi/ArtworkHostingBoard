@@ -23,15 +23,18 @@ except Exception:  # pragma: no cover - depends on system lib
     HAVE_VIPS = False
 
 
+ALLOWED_CROP_SIZES: frozenset[int] = frozenset({96, 160, 224, 384})
+
+
 def thumb_path(image_id: int, size: int) -> Path:
     """Sharded path so no single directory grows to 500k entries."""
     shard = image_id % 1000
     return settings.thumb_dir / f"{shard:03d}" / f"{image_id}_{size}.jpg"
 
 
-def crop_path(detection_id: int, size: int) -> Path:
+def crop_path(image_id: int, detection_id: int, size: int) -> Path:
     shard = detection_id % 1000
-    return settings.crop_dir / f"{shard:03d}" / f"{detection_id}_{size}.jpg"
+    return settings.crop_dir / f"{shard:03d}" / f"{image_id}_{detection_id}_{size}.jpg"
 
 
 def ensure_dirs() -> None:
@@ -107,11 +110,11 @@ def build_thumbs(
     return made
 
 
-def write_crop(img: Image.Image, detection_id: int, box, size: int = 224) -> Path:
+def write_crop(img: Image.Image, image_id: int, detection_id: int, box, size: int = 224) -> Path:
     """Cache a detection crop from an image already in memory."""
     piece = read_crop(img, box[0], box[1], box[2], box[3])
     piece.thumbnail((size, size), Image.Resampling.LANCZOS)
-    out = crop_path(detection_id, size)
+    out = crop_path(image_id, detection_id, size)
     _atomic_write(out, encode_jpeg(piece, quality=85))
     return out
 
@@ -125,10 +128,11 @@ def crop_jpeg(
     size: int = 224,
     detection_id=None,
     frame_ms: int | None = None,
+    image_id: int | None = None,
 ) -> bytes:
     """Crop thumbnail for the character inbox grid (cached under /data/crops)."""
-    if detection_id is not None:
-        cached = crop_path(int(detection_id), size)
+    if detection_id is not None and image_id is not None:
+        cached = crop_path(int(image_id), int(detection_id), size)
         if cached.is_file():
             return cached.read_bytes()
     if frame_ms is not None:  # a video: the frame the detection was found in
@@ -141,13 +145,15 @@ def crop_jpeg(
     piece = read_crop(rgb, x, y, w, h)
     piece.thumbnail((size, size), Image.Resampling.LANCZOS)
     blob = encode_jpeg(piece, quality=85)
-    if detection_id is not None:
+    if detection_id is not None and image_id is not None:
         with suppress(OSError):  # the cache is best-effort
-            _atomic_write(crop_path(int(detection_id), size), blob)
+            _atomic_write(crop_path(int(image_id), int(detection_id), size), blob)
     return blob
 
 
 def drop_crop_cache(detection_id: int) -> None:
-    for path in settings.crop_dir.glob(f"{detection_id % 1000:03d}/{detection_id}_*.jpg"):
-        with suppress(OSError):
-            path.unlink()
+    shard = f"{detection_id % 1000:03d}"
+    for pattern in (f"{shard}/*_{detection_id}_*.jpg", f"{shard}/{detection_id}_*.jpg"):
+        for path in settings.crop_dir.glob(pattern):
+            with suppress(OSError):
+                path.unlink()

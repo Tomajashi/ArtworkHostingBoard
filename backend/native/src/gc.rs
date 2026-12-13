@@ -50,6 +50,26 @@ fn parse_id_size(name: &str) -> Option<(i64, i64)> {
 }
 
 #[inline]
+fn parse_crop_id_size(name: &str) -> Option<(i64, i64, i64)> {
+    let stem = name.strip_suffix(".jpg")?;
+    let mut parts = stem.split('_');
+    let a = parts.next()?;
+    let b = parts.next()?;
+    let c = parts.next()?;
+    if parts.next().is_some()
+        || a.is_empty()
+        || b.is_empty()
+        || c.is_empty()
+        || !a.bytes().all(|ch| ch.is_ascii_digit())
+        || !b.bytes().all(|ch| ch.is_ascii_digit())
+        || !c.bytes().all(|ch| ch.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((a.parse().ok()?, b.parse().ok()?, c.parse().ok()?))
+}
+
+#[inline]
 fn mtime_secs(meta: &fs::Metadata) -> f64 {
     meta.modified()
         .ok()
@@ -324,6 +344,7 @@ struct CropChunkResult {
 fn sweep_crop_files(
     files: Vec<(PathBuf, fs::Metadata)>,
     live_detection_ids: &[i64],
+    allowed_crop_sizes: &[i64],
     temp_max_age_secs: f64,
     now_ts: f64,
     dry_run: bool,
@@ -348,17 +369,26 @@ fn sweep_crop_files(
             }
             continue;
         }
-        let Some((detection_id, _size)) = parse_id_size(name) else {
+        if let Some((_image_id, detection_id, size)) = parse_crop_id_size(name) {
+            if live_detection_ids.binary_search(&detection_id).is_err()
+                || allowed_crop_sizes.binary_search(&size).is_err()
+            {
+                if remove_file(&path, dry_run, &mut res.removed_paths) {
+                    res.crops_removed += 1;
+                    res.bytes_freed += size_bytes;
+                }
+                continue;
+            }
+            res.crops_bytes += size_bytes;
             continue;
-        };
-        if live_detection_ids.binary_search(&detection_id).is_err() {
+        }
+        if parse_id_size(name).is_some() {
             if remove_file(&path, dry_run, &mut res.removed_paths) {
                 res.crops_removed += 1;
                 res.bytes_freed += size_bytes;
             }
             continue;
         }
-        res.crops_bytes += size_bytes;
     }
     res
 }
@@ -367,6 +397,7 @@ fn sweep_crops(
     root: &Path,
     stats: &mut GcSweepStats,
     live_detection_ids: &[i64],
+    allowed_crop_sizes: &[i64],
     temp_max_age_secs: f64,
     now_ts: f64,
     dry_run: bool,
@@ -383,6 +414,7 @@ fn sweep_crops(
             sweep_crop_files(
                 files,
                 live_detection_ids,
+                allowed_crop_sizes,
                 temp_max_age_secs,
                 now_ts,
                 dry_run,
@@ -393,6 +425,7 @@ fn sweep_crops(
         results.push(sweep_crop_files(
             direct_files,
             live_detection_ids,
+            allowed_crop_sizes,
             temp_max_age_secs,
             now_ts,
             dry_run,
@@ -449,6 +482,7 @@ pub fn gc_sweep(
     trashed_only_ids: &[i64],
     prune_missing_ids: &[i64],
     live_detection_ids: &[i64],
+    allowed_crop_sizes: &[i64],
     thumb_size: i64,
     preview_size: i64,
     preview_cache_max_mb: i64,
@@ -474,6 +508,7 @@ pub fn gc_sweep(
         Path::new(crop_dir),
         &mut stats,
         live_detection_ids,
+        allowed_crop_sizes,
         temp_max_age_secs,
         now_ts,
         dry_run,

@@ -21,7 +21,7 @@ from .api.routes_location import router as location_router
 from .api.routes_phone import router as phone_router
 from .api.routes_saucenao import router as saucenao_router
 from .api.routes_series import router as series_router
-from .api.routes_system import VERSION
+from .api.routes_system import VERSION, ensure_setup_token, stored_password_hash
 from .api.routes_system import router as system_router
 from .api.routes_tags import router as tags_router
 from .db import SessionLocal, init_db, wait_for_database
@@ -62,18 +62,18 @@ async def lifespan(app: FastAPI):
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
     )
+    has_stored_pw = bool(settings.password_hash)
     try:
         wait_for_database(timeout=float(os.environ.get("DB_WAIT_SECONDS", "120")))
         init_db()
         with SessionLocal() as session:
             apply_overrides(session)
+            if settings.auth_mode == "password" and not has_stored_pw:
+                has_stored_pw = bool(stored_password_hash(session))
     except Exception:
         log.exception("database setup failed; /healthz will report it")
-    if settings.auth_mode == "password" and not settings.password_hash:
-        log.warning(
-            "AUTH_MODE=password and no PASSWORD_HASH: the first visitor to the web UI chooses "
-            "the password (set PASSWORD_HASH via `board passwd` to pre-seed it)"
-        )
+    if settings.auth_mode == "password" and not has_stored_pw:
+        ensure_setup_token()
     if settings.auth_mode != "none" and not settings.session_secret_is_set:
         log.info("SESSION_SECRET not set; using a generated key stored in /data/cache")
     yield
@@ -95,16 +95,6 @@ def create_app() -> FastAPI:
     )
     app.state.running = True
 
-    origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
-    if origins:
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=origins,
-            allow_credentials=True,
-            allow_methods=["*"],
-            allow_headers=["*"],
-        )
-
     @app.middleware("http")
     async def authenticate(request: Request, call_next):
         """Gate the API and every route that returns library content."""
@@ -116,12 +106,36 @@ def create_app() -> FastAPI:
                 if needs_auth(path):
                     request.state.user = current_user(request)
             except HTTPException as exc:
-                return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
-        response = await call_next(request)
+                response = JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+            else:
+                response = await call_next(request)
+        else:
+            response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "same-origin")
         response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data: blob: https://*.saucenao.com; "
+            "media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; "
+            "connect-src 'self'; object-src 'none'; frame-ancestors 'self'; base-uri 'self'",
+        )
         return response
+
+    origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
+    if "*" in origins:
+        log.warning(
+            "CORS_ORIGINS contains '*'; dropping wildcard origin while allow_credentials=True"
+        )
+        origins = [o for o in origins if o != "*"]
+    if origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
 
     app.include_router(system_router)
     app.include_router(library_router)

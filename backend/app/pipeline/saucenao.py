@@ -423,6 +423,11 @@ def search(jpeg: bytes) -> Answer:
 def search_image(session: Session, image: Image) -> ReverseSearch:
     """Check the feature and the image, search, and store the answer. Caller commits."""
     check_ready(session)
+    if not consented_at(session):
+        raise SauceNaoError(
+            "consent",
+            "Confirm once that pictures may be sent to SauceNAO before searching.",
+        )
     reason = refusal(image)
     if reason:
         raise SauceNaoError("not_allowed", reason)

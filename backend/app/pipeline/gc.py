@@ -24,13 +24,15 @@ from ..enums import ClusterState, JobStatus, PathFlag
 from ..models import Cluster, Detection, Image, ImagePath, Job, SettingKV
 from ..settings import settings
 from . import queue
+from .thumbs import ALLOWED_CROP_SIZES
 
 GC_LAST_KEY = "gc_last"
 TEMP_MAX_AGE_SECONDS = 3600
 PROTECTED_CACHE_FILES = frozenset({"session.key", "worker.heartbeat"})
 
 _THUMB_RE = re.compile(r"^(\d+)_(\d+)\.jpg$")
-_CROP_RE = re.compile(r"^(\d+)_(\d+)\.jpg$")
+_CROP_RE = re.compile(r"^(\d+)_(\d+)_(\d+)\.jpg$")
+_LEGACY_CROP_RE = re.compile(r"^(\d+)_(\d+)\.jpg$")
 
 
 @dataclasses.dataclass
@@ -260,17 +262,24 @@ def _sweep_crops(
             continue
 
         match = _CROP_RE.match(path.name)
-        if match is None:
+        if match is not None:
+            detection_id = int(match.group(2))
+            size = int(match.group(3))
+            if detection_id not in live_detection_ids or size not in ALLOWED_CROP_SIZES:
+                freed = _remove_file(path, st.st_size, dry_run=dry_run, removed_paths=removed_paths)
+                if freed or st.st_size == 0:
+                    stats.crops_removed += 1
+                    stats.bytes_freed += freed
+                continue
+            stats.crops_bytes += st.st_size
             continue
-        detection_id = int(match.group(1))
-        if detection_id not in live_detection_ids:
+
+        if _LEGACY_CROP_RE.match(path.name) is not None:
             freed = _remove_file(path, st.st_size, dry_run=dry_run, removed_paths=removed_paths)
             if freed or st.st_size == 0:
                 stats.crops_removed += 1
                 stats.bytes_freed += freed
             continue
-
-        stats.crops_bytes += st.st_size
 
     stats.empty_dirs_removed += _prune_empty_subdirs(
         root, dry_run=dry_run, removed_paths=removed_paths
@@ -394,6 +403,7 @@ def collect_garbage(session: Session, *, dry_run: bool = False) -> GCStats:
             trashed_only_ids,
             prune_missing_ids,
             live_detection_ids,
+            ALLOWED_CROP_SIZES,
             settings.thumb_size,
             settings.preview_size,
             settings.preview_cache_max_mb,

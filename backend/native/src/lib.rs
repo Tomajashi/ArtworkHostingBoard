@@ -458,6 +458,7 @@ type GcCounts = (u64, u64, u64, u64, u64, u64, u64, u64, u64);
     trashed_only_ids,
     prune_missing_ids,
     live_detection_ids,
+    allowed_crop_sizes,
     thumb_size,
     preview_size,
     preview_cache_max_mb,
@@ -475,6 +476,7 @@ fn gc_sweep(
     trashed_only_ids: PyReadonlyArray1<'_, i64>,
     prune_missing_ids: PyReadonlyArray1<'_, i64>,
     live_detection_ids: PyReadonlyArray1<'_, i64>,
+    allowed_crop_sizes: PyReadonlyArray1<'_, i64>,
     thumb_size: i64,
     preview_size: i64,
     preview_cache_max_mb: i64,
@@ -487,6 +489,7 @@ fn gc_sweep(
     let trashed_ids = borrow_1d(&trashed_only_ids);
     let missing_ids = borrow_1d(&prune_missing_ids);
     let det_ids = borrow_1d(&live_detection_ids);
+    let crop_sizes = borrow_1d(&allowed_crop_sizes);
     let res = py.allow_threads(|| {
         in_pool(threads, || {
             gc::gc_sweep(
@@ -497,6 +500,7 @@ fn gc_sweep(
                 &trashed_ids,
                 &missing_ids,
                 &det_ids,
+                &crop_sizes,
                 thumb_size,
                 preview_size,
                 preview_cache_max_mb,
