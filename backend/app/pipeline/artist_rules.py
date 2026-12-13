@@ -24,6 +24,8 @@ from sqlalchemy.orm import Session
 
 from ..enums import TagCategory, TagSource, TagStatus
 from ..models import ArtistRule, Image, ImagePath, ImageTag, SettingKV, Tag
+from ..native import compile_regex as native_compile_regex
+from ..native import enabled as native_enabled
 from ..settings import settings
 from . import tags as tag_layer
 from .hashing import embedded_text
@@ -115,48 +117,76 @@ def relative_path(image: Image) -> str | None:
         return raw
 
 
-def _has_nested_repeat(nodes: Any, in_repeat: bool = False) -> bool:
-    """Detect nested repeating quantifiers (e.g. ``(a+)+``) that can trigger ReDoS."""
+def _inspect_ast(nodes: Any, in_repeat: bool = False, *, allow_multi_repeat: bool = True) -> None:
+    """Reject nested repeats, backreferences, and unsafe unbounded repeats."""
     import re._parser as rp
 
+    repeat_ops = (rp.MAX_REPEAT, rp.MIN_REPEAT, getattr(rp, "POSSESSIVE_REPEAT", None))
+    groupref_ops = tuple(
+        op
+        for op in (
+            getattr(rp, "GROUPREF", None),
+            getattr(rp, "GROUPREF_EXISTS", None),
+            getattr(rp, "GROUPREF_IGNORE", None),
+        )
+        if op is not None
+    )
+    unbounded_seq = 0
     for op, av in nodes:
-        if op in (rp.MAX_REPEAT, rp.MIN_REPEAT, getattr(rp, "POSSESSIVE_REPEAT", None)):
+        if op in groupref_ops:
+            raise ValueError("backreferences are not allowed in artist rules")
+        if op in repeat_ops:
             _lo, hi, sub = av
             is_rep = hi == rp.MAXREPEAT or hi > 1
             if in_repeat and is_rep:
-                return True
-            if _has_nested_repeat(sub, in_repeat or is_rep):
-                return True
+                raise ValueError("nested repeating quantifiers are not allowed")
+            if hi == rp.MAXREPEAT:
+                unbounded_seq += 1
+                if not allow_multi_repeat and unbounded_seq >= 3:
+                    raise ValueError("too many adjacent unbounded quantifiers")
+            else:
+                unbounded_seq = 0
+            _inspect_ast(sub, in_repeat or is_rep, allow_multi_repeat=allow_multi_repeat)
         elif op == rp.SUBPATTERN:
-            if _has_nested_repeat(av[3], in_repeat):
-                return True
+            unbounded_seq = 0
+            _inspect_ast(av[3], in_repeat, allow_multi_repeat=allow_multi_repeat)
         elif op == rp.BRANCH:
+            unbounded_seq = 0
             for branch in av[1]:
-                if _has_nested_repeat(branch, in_repeat):
-                    return True
+                _inspect_ast(branch, in_repeat, allow_multi_repeat=allow_multi_repeat)
         elif op in (rp.ASSERT, rp.ASSERT_NOT):
-            if _has_nested_repeat(av[1], in_repeat):
-                return True
-    return False
+            unbounded_seq = 0
+            if not allow_multi_repeat:
+                raise ValueError("lookaround assertions are not allowed in artist rules")
+            _inspect_ast(av[1], in_repeat, allow_multi_repeat=allow_multi_repeat)
+        else:
+            unbounded_seq = 0
 
 
 @lru_cache(maxsize=256)
-def validate_regex(pattern: str) -> re.Pattern[str]:
-    """Compile a user regex and reject nested repeating quantifiers (ReDoS guard)."""
+def _compile_rule_regex(pattern: str, use_native: bool):
+    """Compile a user regex with Rust linear-time regex or guarded Python fallback."""
     try:
         import re._parser as rp
 
         parsed = rp.parse(pattern)
-        if _has_nested_repeat(parsed):
-            raise ValueError("nested repeating quantifiers are not allowed")
-    except ImportError:  # pragma: no cover - stdlib fallback
-        pass
+        _inspect_ast(parsed, allow_multi_repeat=use_native)
+    except ImportError as exc:  # pragma: no cover - fail closed if internal parser missing
+        if not use_native and re.search(r"[+*?{]|\\[1-9]", pattern):
+            raise ValueError("regex safety parser unavailable for quantified pattern") from exc
     except re.error as exc:
         raise ValueError(str(exc)) from exc
+    if use_native:
+        return native_compile_regex(pattern)
     try:
         return re.compile(pattern)
     except re.error as exc:
         raise ValueError(str(exc)) from exc
+
+
+def validate_regex(pattern: str):
+    """Compile a user regex with ReDoS protection (Rust linear-time engine when available)."""
+    return _compile_rule_regex(pattern, native_enabled())
 
 
 def _regex_group(rule: ArtistRule, text: str, errors: list[str]) -> str | None:
@@ -171,6 +201,8 @@ def _regex_group(rule: ArtistRule, text: str, errors: list[str]) -> str | None:
     try:
         value = match.group(rule.group)
     except (IndexError, re.error):
+        value = match.group(0)
+    if value is None:
         value = match.group(0)
     return clean_name(value) or None
 
@@ -443,6 +475,16 @@ def apply_rules(
         after = _watermark(session) if new_only else 0
         ids = images_without_artists(session, limit=limit, after_id=after)
     result = ImportResult()
+    valid_rules: list[ArtistRule] = []
+    for rule in rules:
+        try:
+            validate_regex(rule.pattern)
+        except ValueError as exc:
+            msg = f"rule {rule.id} ({rule.name}): skipped invalid regex: {exc}"
+            log.warning(msg)
+            result.errors.append(msg)
+            continue
+        valid_rules.append(rule)
     listings = FolderListings()
 
     for index, image_id in enumerate(ids, start=1):
@@ -450,7 +492,7 @@ def apply_rules(
         if image is None:
             continue
         try:
-            import_image(session, image, rules, result, listings)
+            import_image(session, image, valid_rules, result, listings)
         except OSError as exc:  # unreadable file: record and move on
             result.errors.append(f"image {image_id}: {exc}")
         if index % commit_every == 0:

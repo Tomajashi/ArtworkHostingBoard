@@ -26,16 +26,36 @@ impl DistValue for f32 {
 }
 
 /// In-place symmetrize + clip `>= 0` + zero diagonal on a row-major `n x n` `f32` matrix.
+///
+/// Preserves `NaN` (matching NumPy `np.clip`) so downstream validation catches corrupt
+/// embeddings instead of silently collapsing them to `0.0`. Tiled for cache locality.
 pub fn symmetrize_distance_f32(dist: &mut [f32], n: usize) {
-    for i in 0..n {
-        let diag = i * n + i;
-        dist[diag] = 0.0;
-        for j in (i + 1)..n {
-            let a = dist[i * n + j];
-            let b = dist[j * n + i];
-            let v = ((a + b) * 0.5).max(0.0);
-            dist[i * n + j] = v;
-            dist[j * n + i] = v;
+    const TILE: usize = 64;
+    for bi in (0..n).step_by(TILE) {
+        let i_end = (bi + TILE).min(n);
+        for i in bi..i_end {
+            dist[i * n + i] = 0.0;
+            for j in (i + 1)..i_end {
+                let a = dist[i * n + j];
+                let b = dist[j * n + i];
+                let avg = (a + b) * 0.5;
+                let v = if avg < 0.0 { 0.0 } else { avg };
+                dist[i * n + j] = v;
+                dist[j * n + i] = v;
+            }
+        }
+        for bj in ((bi + TILE)..n).step_by(TILE) {
+            let j_end = (bj + TILE).min(n);
+            for i in bi..i_end {
+                for j in bj..j_end {
+                    let a = dist[i * n + j];
+                    let b = dist[j * n + i];
+                    let avg = (a + b) * 0.5;
+                    let v = if avg < 0.0 { 0.0 } else { avg };
+                    dist[i * n + j] = v;
+                    dist[j * n + i] = v;
+                }
+            }
         }
     }
 }
@@ -284,4 +304,41 @@ pub fn optics_labels<T: DistValue>(
         labels[point] = by_position[position];
     }
     labels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symmetrize_preserves_nan_and_matches_tiled() {
+        let n = 131;
+        let mut mat = vec![0.0f32; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                mat[i * n + j] = ((i * 17 + j * 31) % 100) as f32 / 100.0 - 0.1;
+            }
+        }
+        mat[3 * n + 70] = f32::NAN;
+        let mut naive = mat.clone();
+        for i in 0..n {
+            naive[i * n + i] = 0.0;
+            for j in (i + 1)..n {
+                let avg = (naive[i * n + j] + naive[j * n + i]) * 0.5;
+                let v = if avg < 0.0 { 0.0 } else { avg };
+                naive[i * n + j] = v;
+                naive[j * n + i] = v;
+            }
+        }
+        symmetrize_distance_f32(&mut mat, n);
+        assert!(mat[3 * n + 70].is_nan());
+        assert!(mat[70 * n + 3].is_nan());
+        for (a, b) in mat.iter().zip(naive.iter()) {
+            if a.is_nan() {
+                assert!(b.is_nan());
+            } else {
+                assert_eq!(a, b);
+            }
+        }
+    }
 }

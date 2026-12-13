@@ -181,6 +181,10 @@ def _sorted_ids(ids: set[int]) -> np.ndarray:
     return arr
 
 
+def compile_regex(pattern: str):
+    return _mod.NativeRegex(pattern)
+
+
 def gc_sweep(
     thumb_dir: str,
     crop_dir: str,
