@@ -67,6 +67,17 @@ async function comic(page: Page, state: MockState) {
       s.removed = s.removed.filter((i) => !body!.image_ids!.includes(i));
       s.images.push(...body!.image_ids!);
     }
+    if (rest === "/characters") {
+      const b = body as { characters: string[]; image_ids?: number[] };
+      const target = b.image_ids ? s.images.filter((i) => b.image_ids!.includes(i)) : s.images;
+      return route.fulfill(
+        json({
+          applied: target.length * b.characters.length,
+          images: target.length,
+          characters: b.characters.map((name, idx) => ({ id: 100 + idx, name: name.toLowerCase().replaceAll(" ", "_") })),
+        }),
+      );
+    }
     return route.fulfill(json(out(s)));
   });
   return all;
@@ -227,4 +238,28 @@ test("the series page fits a 375px phone: no sideways scroll, arrange buttons re
   await link.scrollIntoViewIfNeeded();
   const linkBox = (await link.boundingBox())!;
   expect(linkBox.x + linkBox.width).toBeLessThanOrEqual(375);
+});
+
+test("bulk assign characters to the whole series or to selected pages", async ({ page }) => {
+  const state = await mockApi(page);
+  await comic(page, state);
+  await page.goto("/#/series/5");
+
+  const wholeInput = page.getByRole("combobox", { name: "Assign character to series" });
+  await wholeInput.fill("Rem, Ram");
+  await page.getByRole("button", { name: "Assign to all 3 pages" }).click();
+  await expect(page.getByRole("status")).toContainText("Assigned rem, ram to 3 pages.");
+  expect(sent(state, "POST", "/api/series/5/characters")).toEqual([{ characters: ["Rem", "Ram"] }]);
+
+  // Tick pages 1 and 3 and assign a character only to the selected pages
+  await page.getByRole("checkbox", { name: "Select page 1" }).click();
+  await page.getByRole("checkbox", { name: "Select page 3" }).click();
+  const bar = page.getByRole("toolbar", { name: "Page actions" });
+  await bar.getByRole("combobox", { name: "Assign character to selected pages" }).fill("Emilia");
+  await bar.getByRole("button", { name: "Assign 2", exact: true }).click();
+  await expect(page.getByRole("status")).toContainText("Assigned emilia to 2 pages.");
+  expect(sent(state, "POST", "/api/series/5/characters").at(-1)).toEqual({
+    characters: ["Emilia"],
+    image_ids: [3, 2],
+  });
 });

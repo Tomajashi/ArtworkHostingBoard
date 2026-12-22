@@ -428,6 +428,74 @@ def test_queue_detection_from_the_api(client):
     assert client.post("/api/series/detect").json()["queued"] is False  # one at a time
 
 
+def test_bulk_assign_characters_to_series_and_selected_pages(client, session, comic):
+    from app.enums import TagCategory, TagSource, TagStatus
+    from app.models import ImageTag, Tag
+
+    run_detection(session)
+    series = the_series(session)
+    p0, p1, p2 = comic["55555_p0.png"], comic["55555_p1.png"], comic["55555_p2.png"]
+
+    # Assign two characters to the whole series
+    r = client.post(
+        f"/api/series/{series.id}/characters",
+        json={"characters": ["Rem (Re:Zero)", "Ram (Re:Zero)"]},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["images"] == 3
+    assert body["applied"] == 6
+    assert [c["name"] for c in body["characters"]] == ["rem_(re:zero)", "ram_(re:zero)"]
+
+    session.expire_all()
+    rem_tag = session.execute(
+        select(Tag).where(Tag.name == "rem_(re:zero)", Tag.category == TagCategory.character)
+    ).scalar_one()
+    rem_links = (
+        session.execute(select(ImageTag).where(ImageTag.tag_id == rem_tag.id)).scalars().all()
+    )
+    assert {row.image_id for row in rem_links} == {p0, p1, p2}
+    assert all(
+        row.source == TagSource.manual and row.status == TagStatus.confirmed for row in rem_links
+    )
+
+    # Assign another character to only selected pages of the series
+    r2 = client.post(
+        f"/api/series/{series.id}/characters",
+        json={"characters": ["Emilia"], "image_ids": [p0, p2]},
+    )
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["images"] == 2
+    assert r2.json()["applied"] == 2
+    emilia_tag = session.execute(
+        select(Tag).where(Tag.name == "emilia", Tag.category == TagCategory.character)
+    ).scalar_one()
+    emilia_ids = set(
+        session.execute(select(ImageTag.image_id).where(ImageTag.tag_id == emilia_tag.id)).scalars()
+    )
+    assert emilia_ids == {p0, p2}
+
+    # Bulk assign across multiple series via /api/series/bulk/characters
+    r3 = client.post(
+        "/api/series/bulk/characters",
+        json={"series_ids": [series.id], "characters": ["Beatrice"]},
+    )
+    assert r3.status_code == 200, r3.text
+    assert r3.json()["images"] == 3
+    assert r3.json()["series"] == 1
+    assert r3.json()["applied"] == 3
+
+    # Blank names return 400; missing series returns 404
+    assert (
+        client.post(f"/api/series/{series.id}/characters", json={"characters": ["   "]}).status_code
+        == 400
+    )
+    assert (
+        client.post("/api/series/999999/characters", json={"characters": ["Alice"]}).status_code
+        == 404
+    )
+
+
 # --------------------------------------------------------------------------- migration
 
 

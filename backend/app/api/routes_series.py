@@ -5,18 +5,21 @@ from __future__ import annotations
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, selectinload
 
 from ..db import get_session
-from ..enums import JobType, SeriesMemberStatus
-from ..models import Image, Series, SeriesImage
+from ..enums import JobType, SeriesMemberStatus, TagCategory, TagSource, TagStatus
+from ..models import Image, ImageTag, Series, SeriesImage, Tag
 from ..pipeline import queue
 from ..pipeline import series as series_layer
+from ..pipeline.tags import get_tag, set_manual_tag_bulk
 from .routes_library import image_out
 from .schemas import (
     JobOut,
+    SeriesBulkCharactersInput,
     SeriesBulkInput,
+    SeriesCharactersInput,
     SeriesCreateInput,
     SeriesImagesInput,
     SeriesListOut,
@@ -78,6 +81,45 @@ def _commit_and_show(session: Session, series_id: int) -> SeriesOut:
     return series_out(session, series)
 
 
+def _assign_characters_to_images(
+    session: Session, image_ids: list[int], names: list[str]
+) -> tuple[int, list[Tag]]:
+    """Resolve character tags and manually assign them to every image in ``image_ids``."""
+    tags: list[Tag] = []
+    seen_ids: set[int] = set()
+    for raw in names:
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        try:
+            tag = get_tag(session, cleaned, TagCategory.character)
+        except ValueError:
+            continue
+        if tag.id not in seen_ids:
+            seen_ids.add(tag.id)
+            tags.append(tag)
+    if not tags:
+        raise HTTPException(status_code=400, detail="at least one character name is required")
+    applied = 0
+    if image_ids:
+        for tag in tags:
+            applied += set_manual_tag_bulk(session, image_ids, tag)
+            for start in range(0, len(image_ids), 900):
+                chunk = image_ids[start : start + 900]
+                session.execute(
+                    update(ImageTag)
+                    .where(
+                        ImageTag.tag_id == tag.id,
+                        ImageTag.image_id.in_(chunk),
+                        ImageTag.status == TagStatus.confirmed,
+                        ImageTag.source != TagSource.manual,
+                    )
+                    .values(source=TagSource.manual, confidence=1.0)
+                    .execution_options(synchronize_session=False)
+                )
+    return applied, tags
+
+
 @router.get("/api/series", response_model=SeriesListOut)
 def browse_series(
     session: Db,
@@ -129,6 +171,22 @@ def bulk_dissolve(session: Db, payload: SeriesBulkInput) -> dict[str, int]:
     return {"removed": len(rows)}
 
 
+@router.post("/api/series/bulk/characters")
+def bulk_assign_series_characters(
+    session: Db, payload: SeriesBulkCharactersInput
+) -> dict[str, Any]:
+    """Manually assign one or more characters to every picture in the selected series."""
+    image_ids = series_layer.member_ids(session, payload.series_ids)
+    applied, tags = _assign_characters_to_images(session, image_ids, payload.characters)
+    session.commit()
+    return {
+        "applied": applied,
+        "images": len(image_ids),
+        "series": len(set(payload.series_ids)),
+        "characters": [{"id": t.id, "name": t.name} for t in tags],
+    }
+
+
 @router.get("/api/series/{series_id}", response_model=SeriesOut)
 def read_series(session: Db, series_id: int):
     return series_out(session, get_series_or_404(session, series_id))
@@ -175,6 +233,27 @@ def remove_from_series(session: Db, series_id: int, payload: SeriesImagesInput):
     series = get_series_or_404(session, series_id)
     series_layer.remove_images(session, series, payload.image_ids)
     return _commit_and_show(session, series_id)
+
+
+@router.post("/api/series/{series_id}/characters")
+def assign_series_characters(
+    session: Db, series_id: int, payload: SeriesCharactersInput
+) -> dict[str, Any]:
+    """Manually assign one or more characters to all (or selected) pages of a series."""
+    get_series_or_404(session, series_id)
+    member_ids = [image.id for _row, image in series_layer.visible_members(session, series_id)]
+    if payload.image_ids is not None:
+        wanted = set(payload.image_ids)
+        target_ids = [iid for iid in member_ids if iid in wanted]
+    else:
+        target_ids = member_ids
+    applied, tags = _assign_characters_to_images(session, target_ids, payload.characters)
+    session.commit()
+    return {
+        "applied": applied,
+        "images": len(target_ids),
+        "characters": [{"id": t.id, "name": t.name} for t in tags],
+    }
 
 
 @router.delete("/api/series/{series_id}", status_code=204)

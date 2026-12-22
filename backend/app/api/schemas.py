@@ -183,6 +183,20 @@ class SeriesPatch(BaseModel):
     title: str = Field(min_length=1, max_length=256)
 
 
+class SeriesCharactersInput(BaseModel):
+    """Bulk-assign one or more characters to a series (or selected pages of it)."""
+
+    characters: list[str] = Field(min_length=1, max_length=50)
+    image_ids: list[int] | None = Field(default=None, max_length=5000)
+
+
+class SeriesBulkCharactersInput(BaseModel):
+    """Bulk-assign one or more characters to every picture in the selected series."""
+
+    series_ids: list[int] = Field(min_length=1, max_length=5000)
+    characters: list[str] = Field(min_length=1, max_length=50)
+
+
 # --------------------------------------------------------------------------- characters
 
 
