@@ -6,16 +6,25 @@ const item = (id: number) => ({
   person_count: 0, dup_group: null, missing: false, size_bytes: 1000, format: "png",
 });
 
-type Series = { id: number; title: string; kind: string; custom_order: boolean; images: number[]; removed: number[] };
+type SeriesChar = { id: number; name: string; display_name: string | null; count: number };
+type Series = { id: number; title: string; kind: string; custom_order: boolean; images: number[]; removed: number[]; characters: SeriesChar[] };
 
 /** Series 5 holds pictures 3, 1, 2 in that order; the mock keeps its state across requests. */
 async function comic(page: Page, state: MockState) {
   const all: Record<number, Series> = {
-    5: { id: 5, title: "Chapter one", kind: "auto", custom_order: false, images: [3, 1, 2], removed: [] },
+    5: {
+      id: 5,
+      title: "Chapter one",
+      kind: "auto",
+      custom_order: false,
+      images: [3, 1, 2],
+      removed: [],
+      characters: [{ id: 50, name: "wrong_girl", display_name: null, count: 2 }],
+    },
   };
   const out = (s: Series) => ({
     id: s.id, title: s.title, kind: s.kind, custom_order: s.custom_order, size: s.images.length,
-    images: s.images.map(item), removed: s.removed.map(item),
+    images: s.images.map(item), removed: s.removed.map(item), characters: s.characters,
   });
   const json = (body: unknown, status = 200) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
   const log = (method: string, path: string, body: unknown) => state.calls.push({ method, path, body });
@@ -41,7 +50,7 @@ async function comic(page: Page, state: MockState) {
     const method = req.method();
     if (method !== "GET") log(method, path, body);
     if (path === "/api/series" && method === "POST") {
-      const made: Series = { id: 9, title: "page", kind: "manual", custom_order: false, images: body!.image_ids!, removed: [] };
+      const made: Series = { id: 9, title: "page", kind: "manual", custom_order: false, images: body!.image_ids!, removed: [], characters: [] };
       all[9] = made;
       return route.fulfill(json(out(made), 201));
     }
@@ -70,11 +79,32 @@ async function comic(page: Page, state: MockState) {
     if (rest === "/characters") {
       const b = body as { characters: string[]; image_ids?: number[] };
       const target = b.image_ids ? s.images.filter((i) => b.image_ids!.includes(i)) : s.images;
+      const added = b.characters.map((name, idx) => ({
+        id: 100 + idx + s.characters.length,
+        name: name.toLowerCase().replaceAll(" ", "_"),
+        display_name: null,
+        count: target.length,
+      }));
+      for (const c of added) {
+        if (!s.characters.some((x) => x.name === c.name)) s.characters.push(c);
+      }
       return route.fulfill(
         json({
           applied: target.length * b.characters.length,
           images: target.length,
-          characters: b.characters.map((name, idx) => ({ id: 100 + idx, name: name.toLowerCase().replaceAll(" ", "_") })),
+          characters: added.map((c) => ({ id: c.id, name: c.name })),
+        }),
+      );
+    }
+    if (rest === "/characters/remove") {
+      const b = body as { tag_ids: number[] };
+      const removed = s.characters.filter((c) => b.tag_ids.includes(c.id));
+      s.characters = s.characters.filter((c) => !b.tag_ids.includes(c.id));
+      return route.fulfill(
+        json({
+          removed: s.images.length * removed.length,
+          images: s.images.length,
+          characters: removed.map((c) => ({ id: c.id, name: c.name })),
         }),
       );
     }
@@ -240,16 +270,27 @@ test("the series page fits a 375px phone: no sideways scroll, arrange buttons re
   expect(linkBox.x + linkBox.width).toBeLessThanOrEqual(375);
 });
 
-test("bulk assign characters to the whole series or to selected pages", async ({ page }) => {
+test("bulk assign characters to the whole series or to selected pages, and remove existing ones", async ({ page }) => {
   const state = await mockApi(page);
   await comic(page, state);
   await page.goto("/#/series/5");
+
+  // Existing character on the series is shown as a chip and can be removed with ×
+  const chips = page.getByTestId("series-character-chip");
+  await expect(chips).toHaveCount(1);
+  await expect(chips.first()).toContainText("wrong girl");
+  await expect(chips.first()).toContainText("2/3");
+  await page.getByRole("button", { name: "Remove wrong girl from series" }).click();
+  await expect(page.getByRole("status")).toContainText("Removed wrong girl from 3 pages");
+  expect(sent(state, "POST", "/api/series/5/characters/remove")).toEqual([{ tag_ids: [50] }]);
+  await expect(chips).toHaveCount(0);
 
   const wholeInput = page.getByRole("combobox", { name: "Assign character to series" });
   await wholeInput.fill("Rem, Ram");
   await page.getByRole("button", { name: "Assign to all 3 pages" }).click();
   await expect(page.getByRole("status")).toContainText("Assigned rem, ram to 3 pages.");
   expect(sent(state, "POST", "/api/series/5/characters")).toEqual([{ characters: ["Rem", "Ram"] }]);
+  await expect(chips).toHaveCount(2);
 
   // Tick pages 1 and 3 and assign a character only to the selected pages
   await page.getByRole("checkbox", { name: "Select page 1" }).click();

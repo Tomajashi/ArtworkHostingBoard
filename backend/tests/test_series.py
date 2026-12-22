@@ -485,6 +485,30 @@ def test_bulk_assign_characters_to_series_and_selected_pages(client, session, co
     assert r3.json()["series"] == 1
     assert r3.json()["applied"] == 3
 
+    # GET /api/series/{id} lists characters already on the series with page counts
+    detail = client.get(f"/api/series/{series.id}").json()
+    assert [(c["name"], c["count"]) for c in detail["characters"]] == [
+        ("beatrice", 3),
+        ("ram_(re:zero)", 3),
+        ("rem_(re:zero)", 3),
+        ("emilia", 2),
+    ]
+
+    # Remove one character from the whole series
+    rem_remove = client.post(
+        f"/api/series/{series.id}/characters/remove",
+        json={"tag_ids": [rem_tag.id]},
+    )
+    assert rem_remove.status_code == 200, rem_remove.text
+    assert rem_remove.json()["images"] == 3
+    after = client.get(f"/api/series/{series.id}").json()
+    assert "rem_(re:zero)" not in [c["name"] for c in after["characters"]]
+    session.expire_all()
+    rem_rows = (
+        session.execute(select(ImageTag).where(ImageTag.tag_id == rem_tag.id)).scalars().all()
+    )
+    assert all(row.status == TagStatus.rejected for row in rem_rows)
+
     # Blank names return 400; missing series returns 404
     assert (
         client.post(f"/api/series/{series.id}/characters", json={"characters": ["   "]}).status_code
