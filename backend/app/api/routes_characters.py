@@ -12,7 +12,7 @@ import logging
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from ..db import get_session
@@ -36,7 +36,14 @@ from ..ml.cluster import FROZEN_STATES, pending_count, recompute_centroid
 from ..models import Cluster, Detection, Image, ImageTag, Job, SettingKV, Tag, TagAlias, TagCount
 from ..pipeline import thumbs
 from ..pipeline.queue import enqueue
-from ..pipeline.tags import add_alias, get_tag, reject_tag, set_manual_tag, sync_character_tags
+from ..pipeline.tags import (
+    add_alias,
+    bump_counts,
+    get_tag,
+    reject_tag,
+    set_manual_tag,
+    sync_character_tags,
+)
 from ..settings import settings
 from .routes_library import detection_out, image_out
 from .schemas import (
@@ -46,6 +53,7 @@ from .schemas import (
     DetectionPatch,
     MoveImagesInput,
     NameClusterInput,
+    PruneCharacterTagsInput,
     ReviewDecision,
     SplitInput,
     VerifyImagesInput,
@@ -1226,6 +1234,163 @@ def recluster(session: Db, full: Annotated[bool, Query()] = False):
     )
     session.commit()
     return {"cluster_job": cluster_job.id if cluster_job else None}
+
+
+@router.post("/api/characters/prune-missing")
+def prune_missing_character_tags(
+    session: Db, payload: PruneCharacterTagsInput | None = None
+) -> dict[str, Any]:
+    """Check detected images and remove non-manual character tags not present on the image.
+
+    Manually verified tags (``source == manual``) and images that have not been run through
+    person detection yet are never touched. By default, a character tag is removed when the
+    image has no matching confirmed/suggested detection for that character and either:
+    - no live people were detected in the image,
+    - every live person in the image is already confirmed as another character, or
+    - the tag is a stale derived face-match (``knn`` / ``cluster``) with no backing detection.
+
+    With ``include_unassigned=True``, any non-manual character tag lacking a matching
+    detection on a detected image is removed even when unassigned people are present.
+    """
+    opts = payload or PruneCharacterTagsInput()
+    if opts.tag_id is not None:
+        get_character_or_404(session, opts.tag_id)
+
+    live_statuses = (
+        DetectionStatus.unassigned,
+        DetectionStatus.suggested,
+        DetectionStatus.confirmed,
+    )
+    open_statuses = (DetectionStatus.unassigned, DetectionStatus.suggested)
+    det_summary = (
+        select(
+            Detection.image_id.label("image_id"),
+            func.sum(case((Detection.status.in_(live_statuses), 1), else_=0)).label("live_count"),
+            func.sum(case((Detection.status.in_(open_statuses), 1), else_=0)).label("open_count"),
+        )
+        .group_by(Detection.image_id)
+        .subquery()
+    )
+
+    has_matching_det = (
+        select(Detection.id)
+        .where(
+            Detection.image_id == ImageTag.image_id,
+            Detection.character_tag_id == ImageTag.tag_id,
+            Detection.status.in_([DetectionStatus.confirmed, DetectionStatus.suggested]),
+        )
+        .exists()
+    )
+
+    live_count = func.coalesce(det_summary.c.live_count, 0)
+    open_count = func.coalesce(det_summary.c.open_count, 0)
+
+    checked_stmt = (
+        select(func.count(func.distinct(ImageTag.image_id)))
+        .join(Image, Image.id == ImageTag.image_id)
+        .join(Tag, Tag.id == ImageTag.tag_id)
+        .where(
+            Image.trashed_at.is_(None),
+            Image.detected_at.is_not(None),
+            ImageTag.status == TagStatus.confirmed,
+            Tag.category == TagCategory.character,
+        )
+    )
+    if opts.tag_id is not None:
+        checked_stmt = checked_stmt.where(ImageTag.tag_id == opts.tag_id)
+    images_checked = int(session.execute(checked_stmt).scalar_one() or 0)
+
+    cand_stmt = (
+        select(
+            ImageTag.id.label("link_id"),
+            ImageTag.image_id.label("image_id"),
+            ImageTag.tag_id.label("tag_id"),
+            Tag.name.label("character"),
+            ImageTag.source.label("source"),
+            live_count.label("live_count"),
+            open_count.label("open_count"),
+        )
+        .join(Image, Image.id == ImageTag.image_id)
+        .join(Tag, Tag.id == ImageTag.tag_id)
+        .outerjoin(det_summary, det_summary.c.image_id == ImageTag.image_id)
+        .where(
+            Image.trashed_at.is_(None),
+            Image.detected_at.is_not(None),
+            ImageTag.status == TagStatus.confirmed,
+            ImageTag.source != TagSource.manual,
+            Tag.category == TagCategory.character,
+            ~has_matching_det,
+        )
+    )
+    if opts.tag_id is not None:
+        cand_stmt = cand_stmt.where(ImageTag.tag_id == opts.tag_id)
+    if not opts.include_unassigned:
+        cand_stmt = cand_stmt.where(
+            or_(
+                live_count == 0,
+                open_count == 0,
+                ImageTag.source.in_([TagSource.knn, TagSource.cluster]),
+            )
+        )
+
+    rows = session.execute(cand_stmt.order_by(ImageTag.image_id.desc(), ImageTag.tag_id)).all()
+
+    reasons = {
+        "no_people": 0,
+        "other_characters_only": 0,
+        "stale_derived": 0,
+        "no_matching_detection": 0,
+    }
+    samples: list[dict[str, Any]] = []
+    link_ids: list[int] = []
+    affected_images: set[int] = set()
+    tag_ids_to_decrement: list[int] = []
+
+    for r in rows:
+        src = r.source.value if hasattr(r.source, "value") else str(r.source)
+        if int(r.live_count or 0) == 0:
+            reason = "no_people"
+        elif src in (TagSource.knn.value, TagSource.cluster.value):
+            reason = "stale_derived"
+        elif int(r.open_count or 0) == 0:
+            reason = "other_characters_only"
+        else:
+            reason = "no_matching_detection"
+        reasons[reason] += 1
+        link_ids.append(int(r.link_id))
+        affected_images.add(int(r.image_id))
+        tag_ids_to_decrement.append(int(r.tag_id))
+        if len(samples) < 20:
+            samples.append(
+                {
+                    "image_id": int(r.image_id),
+                    "tag_id": int(r.tag_id),
+                    "character": r.character,
+                    "source": src,
+                    "reason": reason,
+                }
+            )
+
+    if not opts.dry_run and link_ids:
+        for start in range(0, len(link_ids), 900):
+            chunk = link_ids[start : start + 900]
+            session.execute(
+                update(ImageTag)
+                .where(ImageTag.id.in_(chunk))
+                .values(status=TagStatus.rejected)
+                .execution_options(synchronize_session=False)
+            )
+        bump_counts(session, tag_ids_to_decrement, -1, status=TagStatus.confirmed)
+        session.commit()
+
+    return {
+        "dry_run": opts.dry_run,
+        "images_checked": images_checked,
+        "images_affected": len(affected_images),
+        "tags_removed": len(link_ids),
+        "reasons": reasons,
+        "samples": samples,
+    }
 
 
 __all__ = ["router"]

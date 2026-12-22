@@ -296,6 +296,14 @@ class VerifyImagesInput(BaseModel):
     image_ids: list[int] = Field(min_length=1, max_length=2000)
 
 
+class PruneCharacterTagsInput(BaseModel):
+    """Scan detected images and remove character tags not present in the image."""
+
+    dry_run: bool = False
+    include_unassigned: bool = False
+    tag_id: int | None = None
+
+
 # --------------------------------------------------------------------------- jobs / system
 
 

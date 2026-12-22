@@ -294,3 +294,123 @@ def test_verify_character_images_and_accept_decision(client, session):
     assert {i["image"]["id"] for i in verified["items"]} == {images[0].id, suggested_img.id}
     unverified = client.get(f"/api/characters/{alice.id}/images?verified=unverified").json()
     assert [i["image"]["id"] for i in unverified["items"]] == [images[1].id]
+
+
+def test_prune_missing_character_tags_respects_manual_and_detection_state(client, session):
+    alice = get_tag(session, "alice", TagCategory.character)
+    bob = get_tag(session, "bob", TagCategory.character)
+    now = dt.datetime.now(dt.UTC)
+
+    # 1. Detected image with 0 people + WD14 tag -> should be pruned (no_people)
+    scenery = make_image(session, 1001)
+    scenery.detected_at = now
+    session.add(
+        ImageTag(
+            image_id=scenery.id,
+            tag_id=bob.id,
+            source=TagSource.wd14,
+            status=TagStatus.confirmed,
+            confidence=0.8,
+        )
+    )
+
+    # 2. Detected image with 1 confirmed person (alice) + false WD14 tag (bob) -> bob pruned
+    solo_alice = make_image(session, 1002)
+    solo_alice.detected_at = now
+    detection(
+        session,
+        solo_alice,
+        "alice",
+        status=DetectionStatus.confirmed,
+        character_tag_id=alice.id,
+        source=TagSource.cluster,
+        confidence=1.0,
+    )
+    sync_character_tags(session, solo_alice.id)
+    session.add(
+        ImageTag(
+            image_id=solo_alice.id,
+            tag_id=bob.id,
+            source=TagSource.wd14,
+            status=TagStatus.confirmed,
+            confidence=0.72,
+        )
+    )
+
+    # 3. Manually verified character tag on a 0-people image -> NEVER pruned
+    manual_img = make_image(session, 1003)
+    manual_img.detected_at = now
+    session.add(
+        ImageTag(
+            image_id=manual_img.id,
+            tag_id=bob.id,
+            source=TagSource.manual,
+            status=TagStatus.confirmed,
+            confidence=1.0,
+        )
+    )
+
+    # 4. Undetected image (detected_at is None) -> NEVER pruned
+    pending_img = make_image(session, 1004)
+    pending_img.detected_at = None
+    session.add(
+        ImageTag(
+            image_id=pending_img.id,
+            tag_id=bob.id,
+            source=TagSource.wd14,
+            status=TagStatus.confirmed,
+            confidence=0.7,
+        )
+    )
+
+    # 5. Unassigned person + WD14 tag -> kept in safe mode, pruned when include_unassigned=True
+    unassigned_img = make_image(session, 1005)
+    unassigned_img.detected_at = now
+    detection(
+        session,
+        unassigned_img,
+        "carol",
+        status=DetectionStatus.unassigned,
+        character_tag_id=None,
+    )
+    session.add(
+        ImageTag(
+            image_id=unassigned_img.id,
+            tag_id=bob.id,
+            source=TagSource.wd14,
+            status=TagStatus.confirmed,
+            confidence=0.68,
+        )
+    )
+    session.commit()
+
+    # Dry run (safe mode): previews scenery + solo_alice without modifying DB
+    preview = client.post("/api/characters/prune-missing", json={"dry_run": True}).json()
+    assert preview["dry_run"] is True
+    assert preview["tags_removed"] == 2
+    assert preview["images_affected"] == 2
+    assert preview["reasons"]["no_people"] == 1
+    assert preview["reasons"]["other_characters_only"] == 1
+    assert link(session, scenery.id, bob.id).status == TagStatus.confirmed
+
+    # Apply safe mode
+    applied = client.post("/api/characters/prune-missing", json={"dry_run": False}).json()
+    assert applied["tags_removed"] == 2
+    session.expire_all()
+    assert link(session, scenery.id, bob.id).status == TagStatus.rejected
+    assert link(session, solo_alice.id, bob.id).status == TagStatus.rejected
+    assert link(session, solo_alice.id, alice.id).status == TagStatus.confirmed
+    assert link(session, manual_img.id, bob.id).status == TagStatus.confirmed
+    assert link(session, pending_img.id, bob.id).status == TagStatus.confirmed
+    assert link(session, unassigned_img.id, bob.id).status == TagStatus.confirmed
+
+    # Strict mode (include_unassigned=True) prunes unassigned_img too, keeps manual & undetected
+    strict = client.post(
+        "/api/characters/prune-missing", json={"dry_run": False, "include_unassigned": True}
+    ).json()
+    assert strict["tags_removed"] == 1
+    assert strict["reasons"]["no_matching_detection"] == 1
+    session.expire_all()
+    assert link(session, unassigned_img.id, bob.id).status == TagStatus.rejected
+    assert link(session, manual_img.id, bob.id).status == TagStatus.confirmed
+    assert link(session, pending_img.id, bob.id).status == TagStatus.confirmed
