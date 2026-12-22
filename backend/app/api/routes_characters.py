@@ -762,11 +762,18 @@ def list_characters(
         .where(Tag.category == TagCategory.character, Tag.merged_into_id.is_(None))
     )
     if q:
+        from sqlalchemy import or_
+        from sqlalchemy.orm import aliased
+
         from ..search.query import token_like_clause
 
-        clause = token_like_clause(Tag.name, q)
-        if clause is not None:
-            stmt = stmt.where(clause)
+        series_tag = aliased(Tag)
+        name_clause = token_like_clause(Tag.name, q)
+        series_clause = token_like_clause(series_tag.name, q)
+        if name_clause is not None and series_clause is not None:
+            stmt = stmt.outerjoin(series_tag, series_tag.id == Tag.series_tag_id).where(
+                or_(name_clause, series_clause)
+            )
     total = session.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
     if sort == "name":
         stmt = stmt.order_by(Tag.name)

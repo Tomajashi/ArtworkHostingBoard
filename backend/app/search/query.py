@@ -398,6 +398,23 @@ def token_like_clause(column, query: str):
     return and_(*(lowered.like(f"%{_like_escape(tok)}%", escape="\\") for tok in tokens))
 
 
+def _characters_with_series_suffix(session: Session, needle: str) -> set[int]:
+    """Every character tag whose name carries ``_(<needle>)`` at the end."""
+    cleaned = needle.strip().lower().replace(" ", "_")
+    if not cleaned:
+        return set()
+    pattern = f"%_({_like_escape(cleaned)})"
+    return set(
+        session.execute(
+            select(Tag.id).where(
+                Tag.category == TagCategory.character,
+                Tag.merged_into_id.is_(None),
+                func.lower(Tag.name).like(pattern, escape="\\"),
+            )
+        ).scalars()
+    )
+
+
 def resolve_tag(session: Session, name: str, category: TagCategory | None = None) -> Resolved:
     """Resolve a query term to tag ids, following aliases, merges, implications and series."""
     needle = name.lower().replace(" ", "_")
@@ -426,14 +443,23 @@ def resolve_tag(session: Session, name: str, category: TagCategory | None = None
             ids.update(
                 session.execute(select(Tag.id).where(Tag.series_tag_id == tag.id)).scalars().all()
             )
+            ids |= _characters_with_series_suffix(session, tag.name)
+            if tag.name != needle:
+                ids |= _characters_with_series_suffix(session, needle)
         # booru semantics: a -> b means every a is also a b, so searching b includes a.
         ids |= _implying(session, ids)
+    elif category in (None, TagCategory.series):
+        # Even without a separate series tag row, match characters carrying _(series) in their name.
+        suffix_ids = _characters_with_series_suffix(session, needle)
+        if suffix_ids:
+            ids |= suffix_ids
+            ids |= _implying(session, ids)
 
     return Resolved(
         tag_ids=sorted(ids),
         series_ids=series_ids,
         name=tag.name if tag else name,
-        found=tag is not None,
+        found=bool(tag is not None or ids),
     )
 
 
@@ -935,7 +961,10 @@ def autocomplete(session: Session, prefix: str, *, limit: int = 10) -> list[dict
     else:
         char_word_match = and_(
             Tag.category == TagCategory.character,
-            func.lower(Tag.name).like(f"%_{_like_escape(tokens[0])}%", escape="\\"),
+            or_(
+                func.lower(Tag.name).like(f"%_{_like_escape(tokens[0])}%", escape="\\"),
+                func.lower(Tag.name).like(f"%({_like_escape(tokens[0])}%", escape="\\"),
+            ),
         )
     match_expr = (
         or_(direct_match, char_word_match)
