@@ -10,6 +10,7 @@ import {
   formatBytes,
   formatDuration,
   ImageDetail,
+  patch,
   post,
   pretty,
   previewUrl,
@@ -25,6 +26,33 @@ import { SourcesPanel, useSauceReady } from "./SauceNao";
 import { TagInput } from "./TagInput";
 
 type Box = { x: number; y: number; w: number; h: number };
+const MIN_BOX = 0.02;
+const HANDLES = ["nw", "n", "ne", "e", "se", "s", "sw", "w"] as const;
+type Handle = (typeof HANDLES)[number];
+type DragKind = "move" | Handle;
+
+const clamp01 = (v: number, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, v));
+const round4 = (v: number) => Math.round(v * 10_000) / 10_000;
+
+function applyBoxDrag(startBox: Box, kind: DragKind, dx: number, dy: number): Box {
+  if (kind === "move") {
+    return {
+      x: clamp01(startBox.x + dx, 0, 1 - startBox.w),
+      y: clamp01(startBox.y + dy, 0, 1 - startBox.h),
+      w: startBox.w,
+      h: startBox.h,
+    };
+  }
+  let left = startBox.x;
+  let right = startBox.x + startBox.w;
+  let top = startBox.y;
+  let bottom = startBox.y + startBox.h;
+  if (kind.includes("w")) left = clamp01(startBox.x + dx, 0, right - MIN_BOX);
+  if (kind.includes("e")) right = clamp01(startBox.x + startBox.w + dx, left + MIN_BOX, 1);
+  if (kind.includes("n")) top = clamp01(startBox.y + dy, 0, bottom - MIN_BOX);
+  if (kind.includes("s")) bottom = clamp01(startBox.y + startBox.h + dy, top + MIN_BOX, 1);
+  return { x: left, y: top, w: right - left, h: bottom - top };
+}
 
 const CATEGORY_ORDER = ["character", "series", "artist", "general", "meta", "custom"];
 
@@ -53,8 +81,10 @@ export function DetailModal({
   const [findSourceAsk, setFindSourceAsk] = useState(findSource ? 1 : 0);
   const [exif, setExif] = useState(false);
   const [drawMode, setDrawMode] = useState(false);
+  const [drawing, setDrawing] = useState(false);
   const [draft, setDraft] = useState<Box | null>(null);
   const [activeBox, setActiveBox] = useState<number | null>(null);
+  const [editingBox, setEditingBox] = useState<{ id: number; box: Box } | null>(null);
   const [newTag, setNewTag] = useState("");
   const [newCategory, setNewCategory] = useState("general");
   const [reveal, setReveal] = useState(false);
@@ -63,6 +93,16 @@ export function DetailModal({
   const frame = useRef<HTMLDivElement>(null);
   const player = useRef<HTMLVideoElement>(null);
   const start = useRef<{ x: number; y: number } | null>(null);
+  const boxDrag = useRef<{
+    target: number | "draft";
+    kind: DragKind;
+    startPt: { x: number; y: number };
+    startClient: { x: number; y: number };
+    startBox: Box;
+    latest: Box;
+    moved: boolean;
+  } | null>(null);
+  const suppressClick = useRef(false);
   const wrap = useRef<HTMLDivElement>(null);
   const dialogRef = useRef<HTMLElement>(null);
   useModalFocusTrap(dialogRef);
@@ -109,24 +149,29 @@ export function DetailModal({
     }
     setExif(false);
     setActiveBox(null);
+    setEditingBox(null);
+    setDrawing(false);
     setDraft(null);
     setReveal(false);
     setDeleting(false);
     setUnplayable(false);
   }, [id]);
 
-  const point = (event: ReactPointerEvent) => {
+  const clientPoint = (clientX: number, clientY: number) => {
     const rect = frame.current!.getBoundingClientRect();
     return {
-      x: Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)),
-      y: Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height)),
+      x: Math.min(1, Math.max(0, (clientX - rect.left) / rect.width)),
+      y: Math.min(1, Math.max(0, (clientY - rect.top) / rect.height)),
     };
   };
+  const point = (event: ReactPointerEvent) => clientPoint(event.clientX, event.clientY);
   const onDown = (event: ReactPointerEvent) => {
-    if (!drawMode) return;
+    if (!drawMode || boxDrag.current) return;
+    if ((event.target as Element).closest(".bbox.draft, .bbox-handle")) return;
     event.preventDefault();
     (event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId);
     start.current = point(event);
+    setDrawing(true);
     setDraft({ ...start.current, w: 0, h: 0 });
   };
   const onMove = (event: ReactPointerEvent) => {
@@ -140,8 +185,70 @@ export function DetailModal({
     });
   };
   const onUp = () => {
+    if (!start.current) return;
     start.current = null;
-    if (draft && (draft.w < 0.02 || draft.h < 0.02)) setDraft(null);
+    setDrawing(false);
+    setDraft((curr) => (curr && curr.w >= MIN_BOX && curr.h >= MIN_BOX ? curr : null));
+  };
+
+  const startBoxDrag = (event: ReactPointerEvent, target: number | "draft", kind: DragKind, startBox: Box) => {
+    if (event.button !== 0 && event.pointerType === "mouse") return;
+    event.stopPropagation();
+    event.preventDefault();
+    if (!frame.current) return;
+    const startPt = clientPoint(event.clientX, event.clientY);
+    boxDrag.current = {
+      target,
+      kind,
+      startPt,
+      startClient: { x: event.clientX, y: event.clientY },
+      startBox,
+      latest: startBox,
+      moved: false,
+    };
+
+    const handleMove = (ev: PointerEvent) => {
+      const drag = boxDrag.current;
+      if (!drag || !frame.current) return;
+      if (!drag.moved && Math.hypot(ev.clientX - drag.startClient.x, ev.clientY - drag.startClient.y) < 3) return;
+      drag.moved = true;
+      const pt = clientPoint(ev.clientX, ev.clientY);
+      const next = applyBoxDrag(drag.startBox, drag.kind, pt.x - drag.startPt.x, pt.y - drag.startPt.y);
+      drag.latest = next;
+      if (drag.target === "draft") setDraft(next);
+      else setEditingBox({ id: drag.target, box: next });
+    };
+
+    const handleUp = () => {
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", handleUp);
+      window.removeEventListener("pointercancel", handleUp);
+      const drag = boxDrag.current;
+      boxDrag.current = null;
+      if (!drag || !drag.moved) return;
+      suppressClick.current = true;
+      window.setTimeout(() => {
+        suppressClick.current = false;
+      }, 0);
+      if (drag.target !== "draft") {
+        const detectionId = drag.target;
+        const payload = {
+          x: round4(drag.latest.x),
+          y: round4(drag.latest.y),
+          w: round4(drag.latest.w),
+          h: round4(drag.latest.h),
+        };
+        run.mutate(async () => {
+          await patch(`/api/detections/${detectionId}`, payload);
+          setEditingBox((curr) => (curr?.id === detectionId ? null : curr));
+          notice("Box updated.");
+        });
+      }
+    };
+
+    window.addEventListener("pointermove", handleMove);
+    window.addEventListener("pointerup", handleUp);
+    window.addEventListener("pointercancel", handleUp);
   };
 
   const data = detail.data;
@@ -235,28 +342,71 @@ export function DetailModal({
                 {!blurred &&
                   data.detections
                     .filter((d) => d.status !== "rejected")
-                    .map((d) => (
-                      <button
-                        key={d.id}
-                        className={`bbox status-${d.status}${activeBox === d.id ? " active" : ""}`}
-                        style={{ left: `${d.x * 100}%`, top: `${d.y * 100}%`, width: `${d.w * 100}%`, height: `${d.h * 100}%` }}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          if (!drawMode) setActiveBox(activeBox === d.id ? null : d.id);
-                        }}
-                        title={d.character ? pretty(d.character) : `Unassigned (${d.status})`}
-                      >
-                        <span className="bbox-label">
-                          {d.character ? pretty(d.character) : d.status === "ignored" ? "ignored" : "?"}
-                          {d.status === "suggested" ? " ?" : ""}
-                        </span>
-                      </button>
-                    ))}
+                    .map((d) => {
+                      const box: Box = editingBox?.id === d.id ? editingBox.box : { x: d.x, y: d.y, w: d.w, h: d.h };
+                      const isActive = activeBox === d.id;
+                      return (
+                        <div
+                          key={d.id}
+                          role="button"
+                          tabIndex={0}
+                          data-testid={`bbox-${d.id}`}
+                          className={`bbox status-${d.status}${isActive ? " active" : ""}`}
+                          style={{ left: `${box.x * 100}%`, top: `${box.y * 100}%`, width: `${box.w * 100}%`, height: `${box.h * 100}%` }}
+                          onPointerDown={(event) => {
+                            if (!drawMode && isActive) startBoxDrag(event, d.id, "move", box);
+                          }}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            if (suppressClick.current || drawMode) return;
+                            setActiveBox(isActive ? null : d.id);
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" || event.key === " ") {
+                              event.preventDefault();
+                              if (!drawMode) setActiveBox(isActive ? null : d.id);
+                            }
+                          }}
+                          title={d.character ? pretty(d.character) : `Unassigned (${d.status})`}
+                        >
+                          <span className="bbox-label">
+                            {d.character ? pretty(d.character) : d.status === "ignored" ? "ignored" : "?"}
+                            {d.status === "suggested" ? " ?" : ""}
+                          </span>
+                          {isActive &&
+                            !drawMode &&
+                            HANDLES.map((h) => (
+                              <span
+                                key={h}
+                                className={`bbox-handle handle-${h}`}
+                                data-testid={`bbox-handle-${h}`}
+                                aria-label={`Resize ${h}`}
+                                onPointerDown={(event) => startBoxDrag(event, d.id, h, box)}
+                              />
+                            ))}
+                        </div>
+                      );
+                    })}
                 {draft && (
                   <div
-                    className="bbox draft"
+                    data-testid="bbox-draft"
+                    className={`bbox draft${drawing ? " drawing" : ""}`}
                     style={{ left: `${draft.x * 100}%`, top: `${draft.y * 100}%`, width: `${draft.w * 100}%`, height: `${draft.h * 100}%` }}
-                  />
+                    onPointerDown={(event) => {
+                      if (!drawing) startBoxDrag(event, "draft", "move", draft);
+                    }}
+                  >
+                    {!drawing &&
+                      HANDLES.map((h) => (
+                        <span
+                          key={h}
+                          className={`bbox-handle handle-${h}`}
+                          data-testid={`draft-handle-${h}`}
+                          aria-label={`Resize draft ${h}`}
+                          onPointerDown={(event) => startBoxDrag(event, "draft", h, draft)}
+                        />
+                      ))}
+                  </div>
                 )}
                 {blurred && (
                   <span className="blur-cover big" onClick={() => setReveal(true)}>
@@ -283,19 +433,25 @@ export function DetailModal({
                 />
               ) : (
               <div className="image-toolbar">
-                <button className={`secondary${drawMode ? " on" : ""}`} onClick={() => { setDrawMode(!drawMode); setDraft(null); setActiveBox(null); }}>
+                <button className={`secondary${drawMode ? " on" : ""}`} onClick={() => { setDrawMode(!drawMode); setDrawing(false); setDraft(null); setActiveBox(null); }}>
                   {drawMode ? "Cancel drawing" : "＋ Add missing character"}
                 </button>
                 <span className="muted">
-                  {data.detections.filter((d) => d.status !== "rejected").length} people · click a box to fix it
+                  {data.detections.filter((d) => d.status !== "rejected").length} people · click a box to edit, drag to move or resize
                 </span>
               </div>
               )}
-              {draft && !start.current && draft.w > 0.02 && (
+              {draft && !drawing && draft.w >= MIN_BOX && draft.h >= MIN_BOX && (
                 <NewBoxPopover
                   onSave={(name) =>
                     run.mutate(async () => {
-                      await post(`/api/images/${id}/detections`, { ...draft, name: name || undefined });
+                      await post(`/api/images/${id}/detections`, {
+                        x: round4(draft.x),
+                        y: round4(draft.y),
+                        w: round4(draft.w),
+                        h: round4(draft.h),
+                        name: name || undefined,
+                      });
                       setDraft(null);
                       setDrawMode(false);
                       notice(name ? `Added ${name}.` : "Box added; it will be clustered.");
@@ -618,7 +774,7 @@ function useTouchViewer({
     });
 
     const onStart = (event: TouchEvent) => {
-      if ((event.target as Element).closest(".popover, .image-toolbar, input, select, textarea")) {
+      if ((event.target as Element).closest(".popover, .image-toolbar, .bbox.active, .bbox.draft, .bbox-handle, input, select, textarea")) {
         gesture = null;
         return;
       }
@@ -820,8 +976,9 @@ function Strip({ title, ids, onPick }: { title: string; ids: number[]; onPick: (
 function NewBoxPopover({ onSave, onCancel }: { onSave: (name: string) => void; onCancel: () => void }) {
   const [name, setName] = useState("");
   return (
-    <div className="popover">
+    <div className="popover" data-testid="new-box-popover">
       <b>Who is this?</b>
+      <p className="muted">Drag the box or its handles to adjust before saving.</p>
       <TagInput value={name} onChange={setName} single category="character" placeholder="character name (optional)" autoFocus onSubmit={(v) => onSave(v.trim())} />
       <div className="button-row">
         <button className="primary" onClick={() => onSave(name.trim())}>
