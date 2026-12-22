@@ -138,3 +138,63 @@ def test_pause_resume_and_cancel(session):
     assert queue.claim(session) is None
     assert session.query(queue.Job).filter(queue.Job.status == JobStatus.cancelled).count() == 2
     assert session.query(queue.Job).filter(queue.Job.status == JobStatus.running).count() == 1
+
+
+def test_retry_failed_skips_paused_dedupe_and_queue_lists_priority_asc(client, session):
+    from app.models import Job
+
+    paused = Job(
+        type=JobType.tag,
+        status=JobStatus.paused,
+        dedupe_key="tag:99",
+        priority=50,
+    )
+    failed_dup = Job(
+        type=JobType.tag,
+        status=JobStatus.failed,
+        dedupe_key="tag:99",
+        priority=50,
+    )
+    high_prio = Job(type=JobType.stats, status=JobStatus.pending, priority=10)
+    low_prio = Job(type=JobType.gc, status=JobStatus.pending, priority=90)
+    session.add_all([paused, failed_dup, low_prio, high_prio])
+    session.commit()
+
+    assert client.post("/api/queue/retry-failed").json()["retried"] == 0
+    assert client.post("/api/queue/resume").status_code == 200
+
+    items = client.get("/api/queue?status=pending").json()["items"]
+    assert [it["priority"] for it in items] == sorted(it["priority"] for it in items)
+
+
+def test_worker_heartbeat_reports_sibling_jobs_so_reaper_keeps_them(session, monkeypatch):
+    import datetime as dt
+
+    from app.tasks import handlers, worker
+
+    j1 = queue.enqueue(session, JobType.tag, {"image_id": 1}, dedupe_key="tag:1")
+    j2 = queue.enqueue(session, JobType.tag, {"image_id": 2}, dedupe_key="tag:2")
+    j3 = queue.enqueue(session, JobType.tag, {"image_id": 3}, dedupe_key="tag:3")
+    session.commit()
+
+    # Backdate started_at past the 2*HEARTBEAT_SECONDS grace window.
+    old_start = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=300)
+    w = worker.Worker(types=[JobType.tag], name="test-batch")
+
+    def fake_tag(s, job):
+        assert int(job.id) == j1.id
+        siblings = handlers.claim_more(s, JobType.tag, 5)
+        assert {int(x.id) for x in siblings} == {j2.id, j3.id}
+        for row in (job, *siblings):
+            row.started_at = old_start
+        s.commit()
+        worker._write_heartbeat([w])
+        reaped = worker.reap_orphaned_jobs(s, grace_seconds=60)
+        assert reaped == 0
+        for row in (job, *siblings):
+            s.refresh(row)
+            assert row.status == JobStatus.running
+
+    monkeypatch.setitem(handlers.HANDLERS, JobType.tag.value, fake_tag)
+    assert w.run_once() is True
+    assert w.snapshot_owned_ids() == set()

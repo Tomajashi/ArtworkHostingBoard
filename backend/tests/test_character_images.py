@@ -133,3 +133,164 @@ def test_several_pictures_go_to_a_new_character_by_name(client, session):
         json={"image_ids": [images[1].id], "tag": alice.id},
     )
     assert same.status_code == 400
+
+
+def test_character_images_filter_by_verified_and_sort_by_confidence(client, session):
+    alice = get_tag(session, "alice", TagCategory.character)
+    cluster = Cluster(state=ClusterState.named, named_tag_id=alice.id, size=3)
+    session.add(cluster)
+    session.flush()
+
+    manual_tag_img = make_image(session, 801)
+    session.add(
+        ImageTag(
+            image_id=manual_tag_img.id,
+            tag_id=alice.id,
+            source=TagSource.manual,
+            status=TagStatus.confirmed,
+            confidence=1.0,
+        )
+    )
+
+    manual_det_img = make_image(session, 802)
+    detection(
+        session,
+        manual_det_img,
+        "alice",
+        status=DetectionStatus.confirmed,
+        character_tag_id=alice.id,
+        cluster_id=cluster.id,
+        source=TagSource.manual,
+        confidence=1.0,
+    )
+    sync_character_tags(session, manual_det_img.id)
+
+    knn_high_img = make_image(session, 803)
+    detection(
+        session,
+        knn_high_img,
+        "alice",
+        status=DetectionStatus.confirmed,
+        character_tag_id=alice.id,
+        cluster_id=cluster.id,
+        source=TagSource.knn,
+        confidence=0.92,
+    )
+    sync_character_tags(session, knn_high_img.id)
+
+    wd14_mid_img = make_image(session, 804)
+    session.add(
+        ImageTag(
+            image_id=wd14_mid_img.id,
+            tag_id=alice.id,
+            source=TagSource.wd14,
+            status=TagStatus.confirmed,
+            confidence=0.75,
+        )
+    )
+
+    # Legacy knn row where ImageTag.confidence was 1.0 but Detection.confidence holds the real score
+    knn_low_img = make_image(session, 805)
+    detection(
+        session,
+        knn_low_img,
+        "alice",
+        status=DetectionStatus.confirmed,
+        character_tag_id=alice.id,
+        cluster_id=cluster.id,
+        source=TagSource.knn,
+        confidence=0.61,
+    )
+    session.add(
+        ImageTag(
+            image_id=knn_low_img.id,
+            tag_id=alice.id,
+            source=TagSource.knn,
+            status=TagStatus.confirmed,
+            confidence=1.0,
+        )
+    )
+    session.commit()
+
+    verified_only = client.get(f"/api/characters/{alice.id}/images?verified=verified").json()
+    assert verified_only["total"] == 2
+    assert {i["image"]["id"] for i in verified_only["items"]} == {
+        manual_tag_img.id,
+        manual_det_img.id,
+    }
+    assert all(i["verified"] is True and i["confidence"] == 1.0 for i in verified_only["items"])
+
+    unverified_only = client.get(f"/api/characters/{alice.id}/images?verified=unverified").json()
+    assert unverified_only["total"] == 3
+    assert {i["image"]["id"] for i in unverified_only["items"]} == {
+        knn_high_img.id,
+        wd14_mid_img.id,
+        knn_low_img.id,
+    }
+    assert all(i["verified"] is False for i in unverified_only["items"])
+
+    asc = client.get(
+        f"/api/characters/{alice.id}/images?verified=unverified&sort=confidence_asc"
+    ).json()
+    assert [i["image"]["id"] for i in asc["items"]] == [
+        knn_low_img.id,
+        wd14_mid_img.id,
+        knn_high_img.id,
+    ]
+    assert [i["confidence"] for i in asc["items"]] == [0.61, 0.75, 0.92]
+
+    desc = client.get(f"/api/characters/{alice.id}/images?sort=confidence_desc").json()
+    assert [i["image"]["id"] for i in desc["items"]] == [
+        manual_det_img.id,
+        manual_tag_img.id,
+        knn_high_img.id,
+        wd14_mid_img.id,
+        knn_low_img.id,
+    ]
+
+    oldest = client.get(f"/api/characters/{alice.id}/images?sort=oldest").json()
+    assert [i["image"]["id"] for i in oldest["items"]] == [
+        manual_tag_img.id,
+        manual_det_img.id,
+        knn_high_img.id,
+        wd14_mid_img.id,
+        knn_low_img.id,
+    ]
+
+    assert client.get(f"/api/characters/{alice.id}/images?verified=bogus").status_code == 400
+    assert client.get(f"/api/characters/{alice.id}/images?sort=bogus").status_code == 400
+
+
+def test_verify_character_images_and_accept_decision(client, session):
+    alice, cluster, images = named_character(session, "alice", 2, 900)
+    suggested_img = make_image(session, 910)
+    sug_det = detection(
+        session,
+        suggested_img,
+        "alice",
+        status=DetectionStatus.suggested,
+        character_tag_id=alice.id,
+        cluster_id=cluster.id,
+        source=TagSource.knn,
+        confidence=0.77,
+    )
+    sync_character_tags(session, suggested_img.id)
+    session.commit()
+
+    # Initially both cluster images are unverified
+    before = client.get(f"/api/characters/{alice.id}/images?verified=unverified").json()
+    assert before["total"] == 2
+
+    # Manually verify one picture directly
+    r = client.post(f"/api/characters/{alice.id}/images/verify", json={"image_ids": [images[0].id]})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"verified": 1}
+
+    # Accept the suggested detection via review decision: also counts as manually verified
+    acc = client.post(f"/api/detections/{sug_det.id}/decision", json={"action": "accept"})
+    assert acc.status_code == 200, acc.text
+
+    verified = client.get(f"/api/characters/{alice.id}/images?verified=verified").json()
+    assert {i["image"]["id"] for i in verified["items"]} == {images[0].id, suggested_img.id}
+    unverified = client.get(f"/api/characters/{alice.id}/images?verified=unverified").json()
+    assert [i["image"]["id"] for i in unverified["items"]] == [images[1].id]

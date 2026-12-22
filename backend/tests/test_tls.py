@@ -71,8 +71,18 @@ def test_things_that_are_not_addresses_are_refused(bad):
 
 
 def test_at_most_eight_addresses():
+    assert len(tls.clean_addresses([f"10.0.0.{i}" for i in range(8)])) == 8
     with pytest.raises(tls.TlsError):
         tls.clean_addresses([f"10.0.0.{i}" for i in range(9)])
+
+
+@needs_openssl
+def test_eight_user_addresses_succeed_with_always_appended(client):
+    addrs = [f"10.0.0.{i + 1}" for i in range(8)]
+    r = client.put("/api/phone/addresses", json={"addresses": addrs})
+    assert r.status_code == 200
+    assert client.get("/api/phone").status_code == 200
+    assert "localhost" in tls.server_names()
 
 
 @needs_openssl
@@ -133,3 +143,54 @@ def test_the_certificate_download_needs_no_sign_in():
 
     assert not needs_auth("/api/phone/ca.crt")
     assert needs_auth("/api/phone")
+
+
+@needs_openssl
+def test_private_ca_has_pathlen_zero_and_name_constraints(tmp_path):
+    tls.issue(["nas.local", "192.168.1.20"])
+    text = tls._openssl("x509", "-noout", "-text", "-in", str(tls.ca_cert()), cwd=tls.tls_dir())
+    assert "CA:TRUE, pathlen:0" in text
+    assert "Name Constraints: critical" in text
+    assert tls.ca_has_name_constraints() is True
+    assert tls.status()["ca_warning"] is None
+
+    # A public domain signed by this constrained CA must be rejected by TLS verification.
+    cnf = tmp_path / "public.cnf"
+    cnf.write_text(
+        "[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = example.com\n"
+        "[ext]\nbasicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature\n"
+        "extendedKeyUsage = serverAuth\nsubjectAltName = DNS:example.com\n",
+        encoding="utf-8",
+    )
+    tls._openssl(
+        "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-nodes", "-keyout", "pub.key", "-out", "pub.csr", "-config", str(cnf),
+        cwd=tmp_path,
+    )  # fmt: skip
+    tls._openssl(
+        "x509", "-req", "-in", "pub.csr", "-CA", str(tls.ca_cert()), "-CAkey",
+        str(tls.ca_key()), "-set_serial", "0x99", "-days", "30", "-extfile", str(cnf),
+        "-extensions", "ext", "-out", "pub.crt", cwd=tmp_path,
+    )  # fmt: skip
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(tmp_path / "pub.crt", tmp_path / "pub.key")
+    with pytest.raises(ssl.SSLCertVerificationError):
+        handshake(ctx, "example.com")
+
+
+@needs_openssl
+def test_legacy_ca_without_name_constraints_surfaces_warning(tmp_path):
+    tls.tls_dir().mkdir(parents=True, exist_ok=True)
+    cnf = tmp_path / "legacy-ca.cnf"
+    cnf.write_text(
+        "[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = Legacy CA\n"
+        "[v3_ca]\nbasicConstraints = critical, CA:TRUE\nkeyUsage = critical, keyCertSign\n",
+        encoding="utf-8",
+    )
+    tls._openssl(
+        "req", "-x509", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-nodes", "-keyout", str(tls.ca_key()), "-out", str(tls.ca_cert()), "-days", "30",
+        "-config", str(cnf), "-extensions", "v3_ca", cwd=tmp_path,
+    )  # fmt: skip
+    assert tls.ca_has_name_constraints() is False
+    assert tls.status()["ca_warning"] is not None

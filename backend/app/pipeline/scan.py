@@ -186,7 +186,7 @@ def _attach_path(
     if image is not None:
         if (image.file_mtime or 0) < mtime:
             image.file_mtime = mtime
-        if image.primary_path is None or path < image.primary_path:
+        if not image.primary_path or path < image.primary_path:
             image.primary_path = path
 
 

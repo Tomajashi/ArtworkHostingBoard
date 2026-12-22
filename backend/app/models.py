@@ -82,7 +82,9 @@ class Image(Base):
     # newest mtime across the image's paths, denormalised so sort:newest is an index scan
     file_mtime: Mapped[float] = mapped_column(Float, default=0.0)
     # lexicographically first live path, denormalised so sort:name / sort:path is an index scan
-    primary_path: Mapped[str | None] = mapped_column(String(1024))
+    primary_path: Mapped[str] = mapped_column(
+        String(1024), nullable=False, default="", server_default=""
+    )
 
     # WD14 rating scores, kept denormalised for fast rating filtering
     rating_general: Mapped[float] = mapped_column(Float, default=0.0)
@@ -295,7 +297,7 @@ class Cluster(Base):
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
 
-    named_tag: Mapped[Tag | None] = relationship(foreign_keys=[named_tag_id], lazy="joined")
+    named_tag: Mapped[Tag | None] = relationship(foreign_keys=[named_tag_id], lazy="select")
 
 
 class Detection(Base):
@@ -349,8 +351,8 @@ class Detection(Base):
     )
 
     image: Mapped[Image] = relationship(back_populates="detections")
-    cluster: Mapped[Cluster | None] = relationship(lazy="joined")
-    character_tag: Mapped[Tag | None] = relationship(foreign_keys=[character_tag_id], lazy="joined")
+    cluster: Mapped[Cluster | None] = relationship(lazy="select")
+    character_tag: Mapped[Tag | None] = relationship(foreign_keys=[character_tag_id], lazy="select")
 
 
 class Job(Base):

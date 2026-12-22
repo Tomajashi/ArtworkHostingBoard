@@ -178,3 +178,68 @@ def test_missing_records_are_404(client):
     assert client.post("/api/detections/999/decision", json={"action": "reject"}).status_code == 404
     assert client.delete("/api/detections/999").status_code == 404
     assert client.get("/api/jobs/999").status_code == 404
+
+
+def test_bulk_tag_add_and_remove_ignore_missing_ids_and_update_counts(client, session):
+    from app.enums import TagCategory, TagSource, TagStatus
+    from app.models import Image, ImagePath, ImageTag, Tag, TagCount
+    from app.pipeline.tags import get_tag
+
+    img = Image(sha256="bulk-1", width=64, height=64, format="png")
+    session.add(img)
+    session.flush()
+    session.add(ImagePath(image_id=img.id, path="/library/bulk-1.png"))
+    suggested_tag = get_tag(session, "smile", TagCategory.general)
+    session.add(
+        ImageTag(
+            image_id=img.id,
+            tag_id=suggested_tag.id,
+            source=TagSource.wd14,
+            status=TagStatus.suggested,
+        )
+    )
+    session.add(TagCount(tag_id=suggested_tag.id, total=1, confirmed=0, suggested=1))
+    session.commit()
+
+    r_add = client.post(
+        "/api/bulk/tags",
+        json={
+            "image_ids": [img.id, 999999],
+            "tags": [{"name": "smile", "category": "general"}, {"name": "blue_hair"}],
+        },
+    )
+    assert r_add.status_code == 200
+    assert r_add.json() == {"applied": 2, "images": 1}
+
+    session.expire_all()
+    tc_smile = session.get(TagCount, suggested_tag.id)
+    assert (tc_smile.total, tc_smile.confirmed, tc_smile.suggested) == (1, 1, 0)
+
+    blue = session.query(Tag).filter(Tag.name == "blue_hair").one()
+    r_rm = client.post(
+        "/api/bulk/tags/remove",
+        json={"image_ids": [img.id, 999999], "tag_ids": [blue.id, 999999]},
+    )
+    assert r_rm.status_code == 200
+    assert r_rm.json() == {"removed": 1}
+    session.expire_all()
+    tc_blue = session.get(TagCount, blue.id)
+    assert tc_blue is None or tc_blue.total == 0
+
+
+def test_stats_refresh_cooldown_skips_redundant_recompute(client, monkeypatch):
+    from app.api import routes_system
+
+    calls = 0
+    orig = routes_system.compute_stats
+
+    def spy(session):
+        nonlocal calls
+        calls += 1
+        return orig(session)
+
+    monkeypatch.setattr(routes_system, "compute_stats", spy)
+    assert client.get("/api/stats").status_code == 200
+    assert calls == 1
+    assert client.get("/api/stats?refresh=true").status_code == 200
+    assert calls == 1  # within 20s cooldown

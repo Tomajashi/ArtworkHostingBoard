@@ -361,7 +361,13 @@ function Tunables() {
   });
   const reset = useMutation({
     mutationFn: (key: string) => del(`/api/settings/${key}`),
-    onSuccess: () => {
+    onSuccess: (_data, key) => {
+      setDraft((d) => {
+        if (!(key in d)) return d;
+        const next = { ...d };
+        delete next[key];
+        return next;
+      });
       void qc.invalidateQueries({ queryKey: ["settings"] });
       void qc.invalidateQueries({ queryKey: ["config"] });
     },
@@ -511,7 +517,14 @@ function RulesPanel() {
     <div className="panel">
       <div className="panel-head">
         <h2>Artist & series import</h2>
-        <button className="secondary" onClick={() => post("/api/rules/apply").then(() => notice("Import queued."))}>
+        <button
+          className="secondary"
+          onClick={() =>
+            void post("/api/rules/apply")
+              .then(() => notice("Import queued."))
+              .catch((e: Error) => notice(e.message))
+          }
+        >
           Run import
         </button>
       </div>
@@ -600,7 +613,14 @@ function AccountPanel() {
     <div className="panel">
       <div className="panel-head">
         <h2>Account</h2>
-        <button className="secondary" onClick={() => post("/api/logout").then(() => window.location.reload())}>
+        <button
+          className="secondary"
+          onClick={() =>
+            void post("/api/logout")
+              .then(() => window.location.reload())
+              .catch((e: Error) => notice(e.message))
+          }
+        >
           Log out
         </button>
       </div>

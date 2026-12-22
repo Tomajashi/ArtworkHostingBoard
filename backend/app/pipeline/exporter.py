@@ -162,29 +162,34 @@ def build_link_tree(
     if not categories:
         raise ValueError(f"export 'by' must be some of {', '.join(FOLDERS)}")
 
-    stmt = select(Image).options(selectinload(Image.paths)).order_by(Image.id)
-    if limit:
-        stmt = stmt.limit(limit)
     total = session.execute(select(func.count()).select_from(Image)).scalar_one()
 
-    batch: list[Image] = []
     processed = 0
-    for image in session.scalars(stmt):
-        batch.append(image)
-        if len(batch) < 500:
-            continue
+    last_id = 0
+    remaining = limit
+    while remaining is None or remaining > 0:
+        chunk_limit = min(500, remaining) if remaining is not None else 500
+        batch = list(
+            session.scalars(
+                select(Image)
+                .options(selectinload(Image.paths))
+                .where(Image.id > last_id)
+                .order_by(Image.id)
+                .limit(chunk_limit)
+            ).all()
+        )
+        if not batch:
+            break
+        last_id = batch[-1].id
+        if remaining is not None:
+            remaining -= len(batch)
         _export_batch(session, batch, categories, root, include_unsorted, result)
         processed += len(batch)
-        batch.clear()
         session.commit()
         if job is not None:
             queue.set_progress(session, job, processed, total)
             session.commit()
-    if batch:
-        _export_batch(session, batch, categories, root, include_unsorted, result)
-        processed += len(batch)
-        if job is not None:
-            queue.set_progress(session, job, processed, total)
+        session.expunge_all()
 
     session.commit()
     if result.errors:
@@ -253,33 +258,51 @@ def write_sidecars(session: Session, out_dir: Path, *, limit: int | None = None)
     if root != out_dir and root not in out_dir.parents:
         raise ValueError("sidecars must be written inside EXPORT_PATH")
     out_dir.mkdir(parents=True, exist_ok=True)
-    stmt = select(Image.id).order_by(Image.id)
-    if limit:
-        stmt = stmt.limit(limit)
+    last_id = 0
+    remaining = limit
     written = 0
-    for image_id in session.execute(stmt).scalars().all():
-        image = session.get(Image, image_id)
-        if image is None:
-            continue
-        rows = session.execute(
-            select(Tag.name, Tag.category)
-            .join(ImageTag, ImageTag.tag_id == Tag.id)
-            .where(ImageTag.image_id == image.id, ImageTag.status == TagStatus.confirmed)
+    while remaining is None or remaining > 0:
+        chunk_limit = min(500, remaining) if remaining is not None else 500
+        images = list(
+            session.scalars(
+                select(Image)
+                .options(selectinload(Image.paths))
+                .where(Image.id > last_id)
+                .order_by(Image.id)
+                .limit(chunk_limit)
+            ).all()
+        )
+        if not images:
+            break
+        last_id = images[-1].id
+        if remaining is not None:
+            remaining -= len(images)
+        image_ids = [img.id for img in images]
+        tags_by_image: dict[int, list[dict[str, str]]] = {iid: [] for iid in image_ids}
+        for iid, tag_name, category in session.execute(
+            select(ImageTag.image_id, Tag.name, Tag.category)
+            .join(Tag, Tag.id == ImageTag.tag_id)
+            .where(ImageTag.image_id.in_(image_ids), ImageTag.status == TagStatus.confirmed)
             .order_by(Tag.category, Tag.name)
-        ).all()
-        payload = {
-            "id": image.id,
-            "path": image.best_path,
-            "sha256": image.sha256,
-            "rating": image.rating,
-            "tags": [{"name": n, "category": c.value} for n, c in rows],
-        }
-        target = out_dir / f"{image.id % 1000:03d}" / f"{image.id}.json"
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            written += 1
-        except OSError as exc:
-            log.warning("sidecar write failed for image %d: %s", image.id, exc)
-    session.commit()
+        ).all():
+            tags_by_image[int(iid)].append({"name": tag_name, "category": category.value})
+        for image in images:
+            payload = {
+                "id": image.id,
+                "path": image.best_path,
+                "sha256": image.sha256,
+                "rating": image.rating,
+                "tags": tags_by_image.get(image.id, []),
+            }
+            target = out_dir / f"{image.id % 1000:03d}" / f"{image.id}.json"
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(
+                    json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                written += 1
+            except OSError as exc:
+                log.warning("sidecar write failed for image %d: %s", image.id, exc)
+        session.commit()
+        session.expunge_all()
     return {"written": written}

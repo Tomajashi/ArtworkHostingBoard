@@ -127,7 +127,7 @@ fn sad(a: &[u8], b: &[u8]) -> u64 {
 /// 0-255 scale. Blocks that reach past the edge are padded by repeating the edge pixels,
 /// like `np.pad(mode="edge")`.
 pub fn region_diff(a: &[u8], b: &[u8], h: usize, w: usize, region: usize) -> (f64, f64) {
-    let stride = w * 3;
+    let stride = w.checked_mul(3).expect("stride overflow");
     let blocks_x = w.div_ceil(region);
     let blocks_y = h.div_ceil(region);
     let mut total = 0u64;
@@ -152,10 +152,9 @@ pub fn region_diff(a: &[u8], b: &[u8], h: usize, w: usize, region: usize) -> (f6
         }
         worst = worst.max(sums.iter().copied().max().unwrap_or(0));
     }
-    (
-        total as f64 / (3 * h * w) as f64,
-        worst as f64 / (3 * region * region) as f64,
-    )
+    let denom = 3.0 * (h as f64) * (w as f64);
+    let block_denom = 3.0 * (region as f64) * (region as f64);
+    (total as f64 / denom, worst as f64 / block_denom)
 }
 
 /// `region_diff` of two thumbnails; `b` is resized to `a`'s size first when they differ.

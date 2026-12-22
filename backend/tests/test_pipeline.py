@@ -151,3 +151,68 @@ def test_unreadable_files_are_reported_and_skipped(make_image, session, library)
     assert stats.unreadable == 1
     assert stats.errors
     assert session.query(Image).count() == 1
+
+
+def test_numpy_phash_matches_golden_imagehash_values():
+    import numpy as np
+    from PIL import Image as PilImage
+    from PIL import ImageDraw
+
+    from app.pipeline.hashing import phash_image
+
+    xx, yy = np.meshgrid(np.arange(64), np.arange(64))
+    arr_h = np.tile(np.linspace(0, 255, 64, dtype=np.uint8), (64, 1))
+    arr_d = ((xx + yy) * 2).astype(np.uint8)
+    cb = (((xx // 8) + (yy // 8)) % 2 * 255).astype(np.uint8)
+    rng = np.random.default_rng(42)
+    noise = rng.integers(0, 256, (96, 96, 3), dtype=np.uint8)
+    ns = PilImage.new("RGB", (120, 37), (20, 40, 80))
+    ImageDraw.Draw(ns).rectangle([10, 5, 90, 30], fill=(220, 190, 50))
+
+    cases = [
+        (PilImage.new("RGB", (64, 64), (128, 128, 128)), "8000000000000000"),
+        (
+            PilImage.fromarray(np.stack([arr_h, arr_h, arr_h], axis=-1), "RGB"),
+            "8000000000000000",
+        ),
+        (
+            PilImage.fromarray(np.stack([arr_d, arr_d // 2, 255 - arr_d], axis=-1), "RGB"),
+            "aa79fc70e4698346",
+        ),
+        (PilImage.fromarray(np.stack([cb, cb, cb], axis=-1), "RGB"), "8000000000000000"),
+        (PilImage.fromarray(noise, "RGB"), "89a9b7f849966c0b"),
+        (ns, "d0d02fd02f2d2d2f"),
+    ]
+    for img, expected in cases:
+        assert phash_image(img) == expected
+
+
+def test_cached_thumb_and_crop_skip_db_and_sort_by_primary_path(
+    client, session, make_image, library, monkeypatch
+):
+    from app.api import routes_library
+    from app.pipeline import thumbs
+    from app.settings import settings
+
+    make_image("b.png", seed=1)
+    p_a = make_image("a.png", seed=2)
+    scan_mod.scan(session, root=library)
+    session.commit()
+
+    # sort:name uses non-null primary_path directly
+    hits = client.get("/api/search?q=sort:name").json()["items"]
+    assert [Path(h["path"]).name for h in hits] == ["a.png", "b.png"]
+
+    # Prime cached thumb + crop files
+    img_id = hits[0]["id"]
+    build = thumbs.build_thumbs(p_a, img_id, (settings.thumb_size,))
+    assert build
+    thumbs.crop_path(img_id, 999, 224).parent.mkdir(parents=True, exist_ok=True)
+    thumbs.crop_path(img_id, 999, 224).write_bytes(b"\xff\xd8\xff\xd9")
+
+    def boom():
+        raise AssertionError("DB session should not open on cached thumbnail/crop hit")
+
+    monkeypatch.setattr(routes_library, "SessionLocal", boom)
+    assert client.get(f"/thumbs/{img_id}/{settings.thumb_size}").status_code == 200
+    assert client.get(f"/thumbs/{img_id}/crop/999?size=224").status_code == 200

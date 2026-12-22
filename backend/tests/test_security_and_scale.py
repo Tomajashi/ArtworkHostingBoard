@@ -64,9 +64,30 @@ def test_reusable_password_requires_matching_host_and_user():
 
 def test_validate_regex_blocks_nested_quantifiers():
     assert artist_rules.validate_regex(r"^([^/]+)/\d+_p\d+").search("alice/12345_p0.png")
-    for evil in (r"(a+)+$", r"^(.+/)+artist$", r"([a-z]*)*x"):
+    for evil in (r"(a+)+$", r"^(.+/)+artist$", r"([a-z]*)*x", r"(a)\1"):
         with pytest.raises(ValueError):
             artist_rules.validate_regex(evil)
+
+
+def test_python_fallback_blocks_adjacent_repeats_and_apply_rules_skips_bad(
+    session, library, make_image, monkeypatch
+):
+    from app.models import ArtistRule
+    from app.pipeline import scan as scan_mod
+
+    monkeypatch.setattr(settings, "native_accel", False)
+    with pytest.raises(ValueError):
+        artist_rules.validate_regex(r".*.*.*.*a")
+
+    make_image("alice/1.png", seed=1)
+    scan_mod.scan(session)
+    session.add(ArtistRule(name="bad", kind="folder_regex", pattern=r"(a+)+$", priority=1))
+    session.add(ArtistRule(name="good", kind="folder_regex", pattern=r"^([^/]+)/", priority=2))
+    session.commit()
+
+    res = artist_rules.apply_rules(session)
+    assert res["artists"] == 1
+    assert any("skipped invalid regex" in e for e in res["errors"])
 
 
 def test_session_token_password_binding_and_revocation():

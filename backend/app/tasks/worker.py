@@ -26,7 +26,7 @@ from ..overrides import RELOAD_KEYS, apply_overrides
 from ..pipeline import queue
 from ..pipeline.location import library_online, library_state
 from ..settings import settings
-from .handlers import StageError, handler_for, reset_models
+from .handlers import StageError, handler_for, reset_models, set_claimed_callback
 
 log = logging.getLogger(__name__)
 
@@ -184,7 +184,20 @@ class Worker:
         self._model_keys: tuple[str, ...] | None = None
         self.current: str | None = None
         self.current_id: int | None = None
+        self._owned_lock = threading.Lock()
+        self._owned_ids: set[int] = set()
         self._online: bool | None = None
+
+    def add_owned_ids(self, ids: Sequence[int]) -> None:
+        with self._owned_lock:
+            self._owned_ids.update(int(i) for i in ids)
+
+    def snapshot_owned_ids(self) -> set[int]:
+        with self._owned_lock:
+            out = set(self._owned_ids)
+        if self.current_id is not None:
+            out.add(self.current_id)
+        return out
 
     def stop(self, *_args) -> None:
         self._stop.set()
@@ -226,6 +239,8 @@ class Worker:
         finally:
             self.current = None
             self.current_id = None
+            with self._owned_lock:
+                self._owned_ids.clear()
             session.close()
 
     def _run_job(self, session, job: Job) -> None:
@@ -234,6 +249,8 @@ class Worker:
         label = f"{job.type.value}#{job_id}"
         self.current = label
         self.current_id = job_id
+        with self._owned_lock:
+            self._owned_ids = {job_id}
         if handler is None:
             queue.fail(session, job, f"no handler for job type {job.type}")
             session.commit()
@@ -249,7 +266,11 @@ class Worker:
 
         log.debug("%s %s starting (attempt %d)", self.name, label, job.attempts)
         try:
-            self._handle(handler, session, job)
+            set_claimed_callback(self.add_owned_ids)
+            try:
+                self._handle(handler, session, job)
+            finally:
+                set_claimed_callback(None)
         except StageError as exc:
             session.rollback()
             self._fail(session, job_id, label, str(exc))
@@ -314,6 +335,9 @@ class Worker:
 
 
 def _write_heartbeat(workers: list[Worker]) -> None:
+    owned_jobs: list[int] = []
+    for w in workers:
+        owned_jobs.extend(sorted(w.snapshot_owned_ids()))
     payload = {
         "ts": time.time(),
         "host": socket.gethostname(),
@@ -321,7 +345,7 @@ def _write_heartbeat(workers: list[Worker]) -> None:
         "threads": len(workers),
         "current": [w.current for w in workers if w.current],
         # job ids owned by this process: anything else marked running is an orphan
-        "jobs": [w.current_id for w in workers if w.current_id is not None],
+        "jobs": owned_jobs,
         "providers": settings.onnx_providers,
         # the worker container mounts the library on its own; the UI shows both
         "library": library_state().get("state"),

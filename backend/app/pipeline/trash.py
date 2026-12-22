@@ -195,7 +195,7 @@ def trash_path_row(session: Session, row: ImagePath, now: dt.datetime) -> None:
 def _refresh_trashed_state(session: Session, image: Image, now: dt.datetime) -> bool:
     """An image is trashed once none of its paths is still in the library."""
     live_paths = [p.path for p in image.paths if p.flag == PathFlag.ok]
-    image.primary_path = min(live_paths) if live_paths else None
+    image.primary_path = min(live_paths) if live_paths else ""
     if not live_paths and image.trashed_at is None:
         image.trashed_at = now
         _drop_queued_jobs(session, [image.id])  # its files are gone: tagging would only fail

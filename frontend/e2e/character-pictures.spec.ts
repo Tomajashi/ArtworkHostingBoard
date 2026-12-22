@@ -6,31 +6,49 @@ const SAUCE_ON = {
   upload_size: 256, quota: null, cooldown: null, queued: 0,
 };
 
-const picture = (id: number, source = "cluster") => ({
+const picture = (id: number, source = "cluster", verified = source === "manual", confidence = verified ? 1.0 : 0.85) => ({
   image: {
     id, path: `/library/art/${id}.png`, width: 800, height: 1200, rating: "general", favorite: false,
     person_count: 1, dup_group: null, missing: false, size_bytes: 1000, format: "png",
   },
   source,
   people: source === "wd14" ? 0 : 1,
+  verified,
+  confidence,
 });
 
-/** Alice (tag 7) with five pictures; moving takes them off her list. */
+/** Alice (tag 7) with five pictures; moving/verifying updates her list. */
 async function alice(page: Page, state: MockState) {
-  let ids = [15, 14, 13, 12, 11];
+  let rows = [
+    picture(15, "manual", true, 1.0),
+    picture(14, "knn", false, 0.91),
+    picture(13, "cluster", false, 0.82),
+    picture(12, "knn", false, 0.64),
+    picture(11, "wd14", false, 0.75),
+  ];
   const json = (body: unknown) => ({ contentType: "application/json", body: JSON.stringify(body) });
   await page.route(/\/api\/characters\/7$/, (route) =>
     route.fulfill(
       json({
         id: 7, name: "alice", display_name: null, description: null, series: null, aliases: [],
-        image_count: ids.length, detections_by_source: { cluster: ids.length }, suggested: 0, clusters: [],
+        image_count: rows.length, detections_by_source: { cluster: rows.length }, suggested: 0, clusters: [],
       }),
     ),
   );
   await page.route(/\/api\/characters\/7\/spot-check/, (route) => route.fulfill(json({ tag: { id: 7, name: "alice" }, items: [] })));
   await page.route(/\/api\/characters\/7\/images\?/, (route) => {
-    const offset = Number(new URL(route.request().url()).searchParams.get("offset") ?? 0);
-    return route.fulfill(json({ total: ids.length, offset, items: ids.slice(offset, offset + 60).map((id) => picture(id, id === 11 ? "wd14" : "cluster")) }));
+    const params = new URL(route.request().url()).searchParams;
+    const offset = Number(params.get("offset") ?? 0);
+    const verified = params.get("verified") ?? "all";
+    const sort = params.get("sort") ?? "newest";
+    let filtered = rows.filter((r) =>
+      verified === "verified" ? r.verified : verified === "unverified" ? !r.verified : true,
+    );
+    if (sort === "oldest") filtered = [...filtered].sort((a, b) => a.image.id - b.image.id);
+    else if (sort === "confidence_desc") filtered = [...filtered].sort((a, b) => b.confidence - a.confidence || b.image.id - a.image.id);
+    else if (sort === "confidence_asc") filtered = [...filtered].sort((a, b) => a.confidence - b.confidence || b.image.id - a.image.id);
+    else filtered = [...filtered].sort((a, b) => b.image.id - a.image.id);
+    return route.fulfill(json({ total: filtered.length, offset, items: filtered.slice(offset, offset + 60) }));
   });
   await page.route("**/api/delete/status", (route) =>
     route.fulfill(json({ enabled: true, allow_delete: true, library_writable: true, trash_dir: ".artwork-board-trash", reason: null })),
@@ -38,7 +56,7 @@ async function alice(page: Page, state: MockState) {
   await page.route("**/api/images/delete", (route) => {
     const body = route.request().postDataJSON() as { image_ids: number[]; permanent: boolean };
     state.calls.push({ method: "POST", path: "/api/images/delete", body });
-    ids = ids.filter((id) => !body.image_ids.includes(id));
+    rows = rows.filter((r) => !body.image_ids.includes(r.image.id));
     const n = body.image_ids.length;
     return route.fulfill(
       json({ queued: true, job: 41, worker_online: true, requested: n }),
@@ -47,8 +65,15 @@ async function alice(page: Page, state: MockState) {
   await page.route(/\/api\/characters\/7\/images\/move$/, (route) => {
     const body = route.request().postDataJSON() as { image_ids: number[]; name?: string };
     state.calls.push({ method: "POST", path: "/api/characters/7/images/move", body });
-    ids = ids.filter((id) => !body.image_ids.includes(id));
+    rows = rows.filter((r) => !body.image_ids.includes(r.image.id));
     return route.fulfill(json({ moved: body.image_ids.length, to: body.name ? { id: 8, name: body.name.toLowerCase() } : null }));
+  });
+  await page.route(/\/api\/characters\/7\/images\/verify$/, (route) => {
+    const body = route.request().postDataJSON() as { image_ids: number[] };
+    state.calls.push({ method: "POST", path: "/api/characters/7/images/verify", body });
+    const ids = new Set(body.image_ids);
+    rows = rows.map((r) => (ids.has(r.image.id) ? { ...r, source: "manual", verified: true, confidence: 1.0 } : r));
+    return route.fulfill(json({ verified: body.image_ids.length }));
   });
 }
 
@@ -153,4 +178,43 @@ test("the picture bar offers 🔎 Find sources while SauceNAO is on", async ({ p
   const bar = page.getByRole("toolbar", { name: "Picture actions" });
   await bar.getByRole("button", { name: "🔎 Find sources…" }).click();
   await expect(page.getByRole("dialog", { name: "Find sources on SauceNAO" })).toBeVisible();
+});
+
+test("character pictures can be filtered by verified status and sorted by confidence", async ({ page }) => {
+  const state = await mockApi(page);
+  await alice(page, state);
+  await page.goto("/#/character/7");
+  const pictures = page.getByTestId("character-picture");
+  await expect(pictures).toHaveCount(5);
+  await expect(pictures.first()).toContainText("✓ Verified");
+
+  const filter = page.getByRole("group", { name: "Verification filter" });
+  await filter.getByRole("button", { name: "Verified", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Pictures (1)" })).toBeVisible();
+  await expect(pictures).toHaveCount(1);
+
+  await filter.getByRole("button", { name: "Unverified", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Pictures (4)" })).toBeVisible();
+  await expect(pictures).toHaveCount(4);
+
+  const sort = page.getByRole("combobox", { name: "Sort pictures" });
+  await sort.selectOption("confidence_asc");
+  await expect(pictures.first()).toContainText("64%");
+  await expect(pictures.last()).toContainText("91%");
+
+  await sort.selectOption("confidence_desc");
+  await expect(pictures.first()).toContainText("91%");
+  await expect(pictures.last()).toContainText("64%");
+
+  // Verifying a picture while on Unverified removes it from the unverified list
+  await page.getByRole("button", { name: "Verify picture 14 as alice" }).click();
+  await expect(page.getByRole("status")).toContainText("Verified 1 picture as alice.");
+  expect(state.calls.filter((c) => c.path.endsWith("/images/verify")).map((c) => c.body)).toEqual([{ image_ids: [14] }]);
+  await expect(pictures).toHaveCount(3);
+  await expect(page.getByRole("heading", { name: "Pictures (3)" })).toBeVisible();
+
+  // Switch to Verified and confirm it now has 2 verified pictures
+  await filter.getByRole("button", { name: "Verified", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Pictures (2)" })).toBeVisible();
+  await expect(pictures).toHaveCount(2);
 });

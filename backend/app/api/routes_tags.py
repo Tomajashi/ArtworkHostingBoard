@@ -274,6 +274,10 @@ def merge_tags(session: Db, payload: MergeInput):
     target = get_tag_or_404(session, payload.into_tag)
     if source.id == target.id:
         raise HTTPException(status_code=400, detail="cannot merge a tag into itself")
+    if source.merged_into_id is not None:
+        raise HTTPException(status_code=409, detail="source tag is already merged")
+    if target.merged_into_id is not None:
+        raise HTTPException(status_code=409, detail="target tag is already merged")
     if source.category != target.category:
         raise HTTPException(
             status_code=400,
@@ -293,6 +297,12 @@ def merge_tags(session: Db, payload: MergeInput):
         update(Cluster).where(Cluster.named_tag_id == source.id).values(named_tag_id=target.id)
     )
     session.execute(update(TagAlias).where(TagAlias.tag_id == source.id).values(tag_id=target.id))
+    session.execute(
+        update(Tag).where(Tag.series_tag_id == source.id).values(series_tag_id=target.id)
+    )
+    session.execute(
+        update(Tag).where(Tag.merged_into_id == source.id).values(merged_into_id=target.id)
+    )
     session.execute(
         delete(TagImplication).where(
             (TagImplication.tag_id == source.id) | (TagImplication.implied_tag_id == source.id)

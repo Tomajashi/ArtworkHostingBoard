@@ -85,3 +85,22 @@ def test_current_values_exposes_every_runtime_key():
     values = overrides.current_values()
     assert set(values) == set(overrides.RUNTIME_KEYS)
     assert all(isinstance(key, str) for key in values)
+
+
+def test_coerce_rejects_nan_and_inf():
+    for bad in ("nan", "NaN", "inf", "-inf", float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            overrides.coerce("general_threshold", bad)
+        with pytest.raises(ValueError):
+            overrides.coerce("detector_max_crops", bad)
+
+
+def test_apply_overrides_restores_default_after_clear(session):
+    default = overrides.DEFAULTS["general_threshold"]
+    overrides.set_overrides(session, {"general_threshold": 0.77})
+    assert settings.general_threshold == pytest.approx(0.77)
+    assert overrides.clear_override(session, "general_threshold") is True
+    # Simulate a second process whose settings object only sees DB deletion via apply_overrides.
+    settings.general_threshold = 0.77
+    overrides.apply_overrides(session)
+    assert settings.general_threshold == pytest.approx(default)

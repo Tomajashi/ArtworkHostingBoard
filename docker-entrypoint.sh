@@ -30,7 +30,17 @@ if [ "$(id -u)" -eq 0 ]; then
     # EXTRA_GIDS=1001,1002: supplementary groups, e.g. the NAS "media" group that owns
     # the library share. (Docker's group_add is lost when gosu switches users.)
     if [ -n "${EXTRA_GIDS:-}" ]; then
-        for extra in $(echo "$EXTRA_GIDS" | tr ',' ' '); do
+        set -f
+        old_ifs="$IFS"
+        IFS=','
+        for extra in $EXTRA_GIDS; do
+            extra="$(printf '%s' "$extra" | tr -d '[:space:]')"
+            case "$extra" in
+                ""|*[!0-9]*)
+                    [ -z "$extra" ] || log "warning: ignoring invalid EXTRA_GIDS entry '$extra'"
+                    continue
+                    ;;
+            esac
             name="$(getent group "$extra" | cut -d: -f1 || true)"
             if [ -z "$name" ]; then
                 name="nasgroup$extra"
@@ -38,11 +48,14 @@ if [ "$(id -u)" -eq 0 ]; then
             fi
             usermod -aG "$name" artwork
         done
+        IFS="$old_ifs"
+        set +f
     fi
 
     # Writable volumes. chown can fail on NFS with root_squash or on SMB mounts; that is
     # fine as long as the directory is already writable, so never abort on it.
-    for dir in /data /models ${EXPORT_PATH:-}; do
+    for dir in /data /models "${EXPORT_PATH:-}"; do
+        [ -n "$dir" ] || continue
         [ -d "$dir" ] || mkdir -p "$dir" 2>/dev/null || true
         if [ -d "$dir" ]; then
             owner="$(stat -c %u "$dir" 2>/dev/null || echo "")"
@@ -72,10 +85,19 @@ if [ "$(id -u)" -eq 0 ]; then
         mkdir -p /run/board
         log "starting the library mount keeper"
         python -m app.mountd &
+        mountd_pid=$!
+        tries=0
+        while [ ! -S /run/board/mountd.sock ] && [ "$tries" -lt 20 ]; do
+            kill -0 "$mountd_pid" 2>/dev/null || break
+            sleep 0.5
+            tries=$((tries + 1))
+        done
     fi
 
+    unset SMB_PASSWORD
     exec gosu artwork "$@"
 fi
 
 # Already non-root (compose `user:` / TrueNAS run-as): just run.
+unset SMB_PASSWORD
 exec "$@"

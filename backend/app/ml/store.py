@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import subprocess
 import tempfile
@@ -253,18 +254,19 @@ def _download(spec: ModelSpec, filename: str, dest: Path) -> Path:
     fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{filename}.", suffix=".part")
     tmp = Path(tmp_name)
     try:
-        with httpx.stream(
-            "GET",
-            url,
-            timeout=httpx.Timeout(180.0, connect=15.0),
-            headers=headers,
-            follow_redirects=True,
-        ) as resp:
-            resp.raise_for_status()
-            total = int(resp.headers.get("content-length") or 0)
-            done = 0
-            next_report = 50_000_000
-            with open(fd, "wb") as fh:
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            with httpx.stream(
+                "GET",
+                url,
+                timeout=httpx.Timeout(180.0, connect=15.0),
+                headers=headers,
+                follow_redirects=True,
+            ) as resp:
+                resp.raise_for_status()
+                total = int(resp.headers.get("content-length") or 0)
+                done = 0
+                next_report = 50_000_000
                 for chunk in resp.iter_bytes(chunk_size=1 << 20):
                     if not chunk:
                         continue
@@ -281,6 +283,9 @@ def _download(spec: ModelSpec, filename: str, dest: Path) -> Path:
                         next_report += 50_000_000
         tmp.replace(dest)
     except Exception:
+        if fd >= 0:
+            with suppress(OSError):
+                os.close(fd)
         tmp.unlink(missing_ok=True)
         raise
     return dest

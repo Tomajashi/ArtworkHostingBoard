@@ -230,6 +230,13 @@ class DetectionBox(BaseModel):
     name: str | None = None
 
 
+class DetectionPatch(BaseModel):
+    x: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    y: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    w: float | None = Field(default=None, gt=0, le=1, allow_inf_nan=False)
+    h: float | None = Field(default=None, gt=0, le=1, allow_inf_nan=False)
+
+
 class AssignInput(BaseModel):
     tag: int
 
@@ -250,6 +257,12 @@ class MoveImagesInput(BaseModel):
     image_ids: list[int] = Field(min_length=1, max_length=2000)
     tag: int | None = None  # move to this character
     name: str | None = None  # ... or to a (possibly new) character by name
+
+
+class VerifyImagesInput(BaseModel):
+    """Mark pictures of a character as manually verified."""
+
+    image_ids: list[int] = Field(min_length=1, max_length=2000)
 
 
 # --------------------------------------------------------------------------- jobs / system

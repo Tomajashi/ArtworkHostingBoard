@@ -27,6 +27,8 @@ function inScope(url) {
 
 const isHtml = (response) => (response.headers.get("content-type") || "").includes("text/html");
 const usableShell = (response) => response.ok && !response.redirected && isHtml(response);
+const usableAsset = (response) =>
+  response.ok && !response.redirected && response.type === "basic" && !isHtml(response);
 
 /** Cache a fresh copy of index.html under both of its names, plus the build files it loads. */
 async function storeShell(response) {
@@ -43,7 +45,7 @@ async function storeShell(response) {
       if (await assets.match(url)) return;
       try {
         const asset = await fetch(url);
-        if (asset.ok) await assets.put(url, asset);
+        if (usableAsset(asset)) await assets.put(url, asset);
       } catch {
         // offline halfway through: the page fetches it again and the asset route caches it
       }
@@ -95,13 +97,11 @@ self.addEventListener("fetch", (event) => {
 
 /** Network first, so a reachable server always serves the current build; the cached shell otherwise. */
 function appShell(event) {
-  const network = fetch(event.request).then((response) => {
-    if (usableShell(response)) {
-      const copy = response.clone();
-      event.waitUntil(storeShell(copy).catch(() => {}));
-    }
-    return response;
-  });
+  const network = fetch(event.request);
+  const cacheFill = network
+    .then((response) => (usableShell(response) ? storeShell(response.clone()) : undefined))
+    .catch(() => {});
+  event.waitUntil(cacheFill);
   event.respondWith(
     (async () => {
       let timer;
@@ -131,6 +131,6 @@ async function cacheFirst(event) {
   const hit = await cache.match(event.request, { ignoreVary: true });
   if (hit) return hit;
   const response = await fetch(event.request);
-  if (response.ok) event.waitUntil(cache.put(event.request, response.clone()));
+  if (usableAsset(response)) event.waitUntil(cache.put(event.request, response.clone()));
   return response;
 }

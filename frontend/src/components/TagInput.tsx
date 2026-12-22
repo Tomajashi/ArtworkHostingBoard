@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { api, pretty, Suggestion } from "../api";
+import { useDebouncedValue } from "../useDebounce";
 
 type Props = {
   value: string;
@@ -41,14 +42,16 @@ export function TagInput({
   const { head, word, negate } = single ? { head: "", word: value, negate: "" } : lastWord(value);
   const term = word.replace(/^(tag|general|character|artist|series):/, (m) => (category ? "" : m));
   const q = category ? `${category}:${term}` : term;
+  const debouncedQ = useDebouncedValue(q, 200);
   const suggestions = useQuery({
-    queryKey: ["autocomplete", q],
-    queryFn: () => api<Suggestion[]>(`/api/autocomplete?q=${encodeURIComponent(q)}&limit=8`),
-    enabled: open && term.replace(/^\w+:/, "").length >= 1,
+    queryKey: ["autocomplete", debouncedQ],
+    queryFn: ({ signal }) =>
+      api<Suggestion[]>(`/api/autocomplete?q=${encodeURIComponent(debouncedQ)}&limit=8`, { signal }),
+    enabled: open && debouncedQ.replace(/^\w+:/, "").length >= 1,
     staleTime: 30_000,
   });
   const items = suggestions.data ?? [];
-  useEffect(() => setActive(0), [q]);
+  useEffect(() => setActive(0), [debouncedQ]);
 
   const pick = (item: Suggestion) => {
     const text = single ? item.name : `${head}${negate}${category ? "" : item.prefix}${item.name} `;
@@ -63,11 +66,13 @@ export function TagInput({
       event.preventDefault();
       setActive((a) => (a + (event.key === "ArrowDown" ? 1 : items.length - 1)) % items.length);
     } else if (open && items.length && (event.key === "Tab" || (event.key === "Enter" && term && !single))) {
-      if (event.key === "Enter" && !event.shiftKey && items[active] && word === items[active].prefix + items[active].name) {
+      const current = items[Math.min(active, items.length - 1)];
+      if (!current) return;
+      if (event.key === "Enter" && !event.shiftKey && word === current.prefix + current.name) {
         return; // already complete: let Enter submit the form
       }
       event.preventDefault();
-      pick(items[active]);
+      pick(current);
     } else if (event.key === "Escape") {
       setOpen(false);
     }

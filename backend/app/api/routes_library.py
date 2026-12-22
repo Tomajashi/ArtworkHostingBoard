@@ -12,7 +12,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Res
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select, text
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from ..db import SessionLocal, get_session
 from ..enums import JobType, PathFlag, TagCategory, TagStatus
@@ -30,9 +30,16 @@ from ..pipeline.hashing import ImageReadError
 from ..pipeline.location import client_path, library_online, offline_message
 from ..pipeline.queue import enqueue
 from ..pipeline.series import membership
-from ..pipeline.tags import get_tag, reject_tag, set_manual_tag
+from ..pipeline.tags import (
+    get_tag,
+    reject_tag,
+    reject_tag_bulk,
+    set_manual_tag,
+    set_manual_tag_bulk,
+)
 from ..pipeline.video import MEDIA_TYPES as VIDEO_MEDIA_TYPES
 from ..search.query import (
+    CursorError,
     QueryError,
     autocomplete,
     count_matches,
@@ -214,6 +221,8 @@ def search(
                 total = raw_total
         else:
             total = -1
+    except CursorError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except QueryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -246,6 +255,8 @@ def search_count(
     try:
         parsed = parse_query(q)
         total = count_matches(session, parsed, rating_max=rating_ceiling(request, rating))
+    except CursorError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except QueryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"total": total}
@@ -314,7 +325,13 @@ def image_detail(
     similar: Annotated[bool, Query()] = True,
     exif: Annotated[bool, Query()] = False,
 ):
-    image = get_image_or_404(session, image_id)
+    image = session.execute(
+        select(Image)
+        .options(selectinload(Image.detections).joinedload(Detection.character_tag))
+        .where(Image.id == image_id)
+    ).scalar_one_or_none()
+    if image is None:
+        raise HTTPException(status_code=404, detail=f"image {image_id} not found")
     grouped = tags_by_image(session, [image_id]).get(image_id, {})
     suggested = tags_by_image(session, [image_id], status=TagStatus.suggested).get(image_id, {})
     detections = [detection_out(d) for d in image.detections]
@@ -376,7 +393,15 @@ def image_detail(
 @router.get("/api/images/{image_id}/detections")
 def image_detections(session: Db, image_id: int):
     get_image_or_404(session, image_id)
-    rows = session.execute(select(Detection).where(Detection.image_id == image_id)).scalars().all()
+    rows = (
+        session.execute(
+            select(Detection)
+            .options(joinedload(Detection.character_tag))
+            .where(Detection.image_id == image_id)
+        )
+        .scalars()
+        .all()
+    )
     return [detection_out(d) for d in rows]
 
 
@@ -440,8 +465,8 @@ def bulk_tags(session: Db, payload: TagBulkInput):
     """Batch tag apply from the grid selection (spec section 7: bulk add)."""
     if not payload.image_ids or not payload.tags:
         raise HTTPException(status_code=400, detail="image_ids and tags are both required")
-    existing = set(
-        session.execute(select(Image.id).where(Image.id.in_(payload.image_ids))).scalars()
+    existing = list(
+        session.execute(select(Image.id).where(Image.id.in_(set(payload.image_ids)))).scalars()
     )
     resolved = []
     for item in payload.tags:
@@ -450,10 +475,9 @@ def bulk_tags(session: Db, payload: TagBulkInput):
         except ValueError:
             continue
     applied = 0
-    for image_id in existing:
+    if existing:
         for tag in resolved:
-            if set_manual_tag(session, image_id, tag):
-                applied += 1
+            applied += set_manual_tag_bulk(session, existing, tag)
     session.commit()
     return {"applied": applied, "images": len(existing)}
 
@@ -465,15 +489,23 @@ def bulk_remove_tags(session: Db, payload: BulkRemoveInput):
 
     if not payload.image_ids or not payload.tag_ids:
         raise HTTPException(status_code=400, detail="image_ids and tag_ids are both required")
+    existing_images = list(
+        session.execute(select(Image.id).where(Image.id.in_(set(payload.image_ids)))).scalars()
+    )
+    existing_tags = list(
+        session.execute(select(Tag).where(Tag.id.in_(set(payload.tag_ids)))).scalars()
+    )
+    if not existing_images or not existing_tags:
+        return {"removed": 0}
     removed = 0
-    for image_id in set(payload.image_ids):
-        changed = False
-        for tag_id in set(payload.tag_ids):
-            if reject_tag(session, image_id, tag_id):
-                removed += 1
-                changed = True
-        if changed:
-            sync_character_tags(session, image_id)
+    char_changed_images: set[int] = set()
+    for tag in existing_tags:
+        delta, changed_ids = reject_tag_bulk(session, existing_images, tag)
+        removed += delta
+        if delta and tag.category == TagCategory.character:
+            char_changed_images.update(changed_ids)
+    for image_id in sorted(char_changed_images):
+        sync_character_tags(session, image_id)
     session.commit()
     return {"removed": removed}
 
@@ -562,24 +594,38 @@ def thumb_response(session: Session, image_id: int, size: int) -> FileResponse:
 
 
 @router.get("/thumbs/{image_id}/{size}")
-def thumbnail(session: Db, image_id: int, size: int):
+def thumbnail(image_id: int, size: int):
     if size not in allowed_sizes():
         raise HTTPException(
             status_code=400, detail=f"size must be one of {sorted(allowed_sizes())}"
         )
-    image = session.get(Image, image_id)
-    if (
-        image is not None
-        and (image.format or "").lower() == "gif"
-        and size >= settings.preview_size
-    ):
-        # animated sources keep their animation only at full size
-        return file_response(session, image_id, inline=True)
-    return thumb_response(session, image_id, size)
+    path = thumbs.thumb_path(image_id, size)
+    if path.is_file():
+        if size == settings.preview_size and size != settings.thumb_size:
+            _touch_preview(path)
+        return FileResponse(path, media_type="image/jpeg", headers=CACHE_IMMUTABLE)
+    with SessionLocal() as session:
+        image = get_image_or_404(session, image_id)
+        if (image.format or "").lower() == "gif" and size >= settings.preview_size:
+            # animated sources keep their animation only at full size
+            return file_response(session, image_id, inline=True)
+        try:
+            source = resolve_source(image)
+        except StageError as exc:
+            raise gone_or_offline(exc) from exc
+    try:
+        thumbs.build_thumbs(source, image_id, (size,))
+    except StageError as exc:
+        raise gone_or_offline(exc) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"thumbnail failed: {exc}") from exc
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="thumbnail unavailable")
+    return FileResponse(path, media_type="image/jpeg", headers=CACHE_IMMUTABLE)
 
 
 @router.get("/thumbs/{image_id}/crop/{detection_id}")
-def detection_crop(session: Db, image_id: int, detection_id: int, size: int = 224):
+def detection_crop(image_id: int, detection_id: int, size: int = 224):
     if size not in thumbs.ALLOWED_CROP_SIZES:
         raise HTTPException(
             status_code=400,
@@ -588,21 +634,28 @@ def detection_crop(session: Db, image_id: int, detection_id: int, size: int = 22
     cached = thumbs.crop_path(image_id, detection_id, size)
     if cached.is_file():
         return FileResponse(cached, media_type="image/jpeg", headers=CACHE_IMMUTABLE)
-    detection = session.get(Detection, detection_id)
-    if detection is None or detection.image_id != image_id:
-        raise HTTPException(status_code=404, detail="detection not found")
-    image = get_image_or_404(session, image_id)
+    with SessionLocal() as session:
+        detection = session.get(Detection, detection_id)
+        if detection is None or detection.image_id != image_id:
+            raise HTTPException(status_code=404, detail="detection not found")
+        image = get_image_or_404(session, image_id)
+        try:
+            source = resolve_source(image)
+        except StageError as exc:
+            raise gone_or_offline(exc) from exc
+        x, y, w, h = detection.x, detection.y, detection.w, detection.h
+        det_id = detection.id
+        frame_ms = detection.frame_ms if image.media_kind == "video" else None
     try:
-        source = resolve_source(image)
         blob = thumbs.crop_jpeg(
             source,
-            detection.x,
-            detection.y,
-            detection.w,
-            detection.h,
+            x,
+            y,
+            w,
+            h,
             size,
-            detection.id,
-            frame_ms=detection.frame_ms if image.media_kind == "video" else None,
+            det_id,
+            frame_ms=frame_ms,
             image_id=image_id,
         )
     except (StageError, ImageReadError) as exc:
@@ -700,7 +753,9 @@ def collection_images(
 
 @router.post("/api/collections/{collection_id}/images", status_code=201)
 def add_to_collection(
-    session: Db, collection_id: int, image_ids: Annotated[list[int], Body(embed=True)]
+    session: Db,
+    collection_id: int,
+    image_ids: Annotated[list[int], Body(embed=True, max_length=5000)],
 ):
     if session.get(Collection, collection_id) is None:
         raise HTTPException(status_code=404, detail="collection not found")
@@ -745,6 +800,8 @@ def list_saved(session: Db):
 def create_saved(session: Db, payload: SavedSearchInput):
     try:
         parse_query(payload.query)
+    except CursorError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except QueryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if session.execute(

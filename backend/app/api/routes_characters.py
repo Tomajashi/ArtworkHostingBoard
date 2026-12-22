@@ -11,9 +11,9 @@ import json
 import logging
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
-from sqlalchemy import func, select, update
-from sqlalchemy.orm import Session, selectinload
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import case, func, select, update
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from ..db import get_session
 from ..enums import (
@@ -43,10 +43,12 @@ from .schemas import (
     AssignInput,
     BulkAcceptInput,
     DetectionBox,
+    DetectionPatch,
     MoveImagesInput,
     NameClusterInput,
     ReviewDecision,
     SplitInput,
+    VerifyImagesInput,
 )
 
 log = logging.getLogger(__name__)
@@ -85,35 +87,70 @@ def character_tag(session: Session, name: str, series: str | None = None) -> Tag
     return tag
 
 
-def cluster_out(session: Session, cluster: Cluster, samples: int = 8) -> dict[str, Any]:
-    crops = session.execute(
-        select(Detection.id, Detection.image_id)
+def clusters_out(session: Session, rows: list[Cluster], samples: int = 8) -> list[dict[str, Any]]:
+    """Serialize ``rows`` with batched crop samples and distinct image counts (2 queries total)."""
+    if not rows:
+        return []
+    cids = [c.id for c in rows]
+    crops_by_cluster: dict[int, list[tuple[int, int]]] = {cid: [] for cid in cids}
+    counts_by_cluster: dict[int, int] = {}
+    ranked = (
+        select(
+            Detection.cluster_id.label("cluster_id"),
+            Detection.id.label("det_id"),
+            Detection.image_id.label("image_id"),
+            func.row_number()
+            .over(
+                partition_by=Detection.cluster_id,
+                order_by=(
+                    Detection.confidence.desc(),
+                    Detection.detector_score.desc(),
+                    Detection.id,
+                ),
+            )
+            .label("rn"),
+        )
         .where(
-            Detection.cluster_id == cluster.id,
+            Detection.cluster_id.in_(cids),
             Detection.status.notin_([DetectionStatus.rejected, DetectionStatus.ignored]),
         )
-        .order_by(Detection.confidence.desc(), Detection.detector_score.desc(), Detection.id)
-        .limit(samples)
-    ).all()
-    images = session.execute(
-        select(func.count(func.distinct(Detection.image_id))).where(
-            Detection.cluster_id == cluster.id
-        )
-    ).scalar_one()
-    return {
-        "id": cluster.id,
-        "size": cluster.size,
-        "image_count": int(images or 0),
-        "state": cluster.state.value,
-        "cohesion": cluster.cohesion,
-        "suggested_name": cluster.suggested_name,
-        "suggested_score": cluster.suggested_score,
-        "review_needed": cluster.review_needed,
-        "named_tag_id": cluster.named_tag_id,
-        "named_tag": cluster.named_tag.name if cluster.named_tag else None,
-        "samples": [{"detection_id": d, "image_id": i} for d, i in crops],
-        "sample_image_ids": list(dict.fromkeys(i for _d, i in crops)),
-    }
+        .subquery()
+    )
+    for cid, did, iid in session.execute(
+        select(ranked.c.cluster_id, ranked.c.det_id, ranked.c.image_id)
+        .where(ranked.c.rn <= samples)
+        .order_by(ranked.c.cluster_id, ranked.c.rn)
+    ).all():
+        crops_by_cluster[int(cid)].append((int(did), int(iid)))
+    for cid, cnt in session.execute(
+        select(Detection.cluster_id, func.count(func.distinct(Detection.image_id)))
+        .where(Detection.cluster_id.in_(cids))
+        .group_by(Detection.cluster_id)
+    ).all():
+        counts_by_cluster[int(cid)] = int(cnt or 0)
+    return [
+        {
+            "id": c.id,
+            "size": c.size,
+            "image_count": counts_by_cluster.get(c.id, 0),
+            "state": c.state.value,
+            "cohesion": c.cohesion,
+            "suggested_name": c.suggested_name,
+            "suggested_score": c.suggested_score,
+            "review_needed": c.review_needed,
+            "named_tag_id": c.named_tag_id,
+            "named_tag": c.named_tag.name if c.named_tag else None,
+            "samples": [
+                {"detection_id": d, "image_id": i} for d, i in crops_by_cluster.get(c.id, [])
+            ],
+            "sample_image_ids": list(dict.fromkeys(i for _d, i in crops_by_cluster.get(c.id, []))),
+        }
+        for c in rows
+    ]
+
+
+def cluster_out(session: Session, cluster: Cluster, samples: int = 8) -> dict[str, Any]:
+    return clusters_out(session, [cluster], samples=samples)[0]
 
 
 def cluster_image_ids(session: Session, cluster_id: int) -> list[int]:
@@ -165,6 +202,7 @@ def inbox(
         rows = (
             session.execute(
                 select(Detection)
+                .options(joinedload(Detection.character_tag), joinedload(Detection.cluster))
                 .where(Detection.status == DetectionStatus.unassigned)
                 .where(Detection.cluster_id.is_(None), Detection.embedding.isnot(None))
                 .order_by(Detection.detector_score.desc(), Detection.id.desc())
@@ -190,17 +228,16 @@ def inbox(
         ).scalars()
     }
     hints = _character_hints(session, image_ids)
-    clusters: dict[int, dict[str, Any]] = {}
+    distinct_clusters = list(
+        {d.cluster.id: d.cluster for d in rows if d.cluster is not None}.values()
+    )
+    clusters = {c["id"]: c for c in clusters_out(session, distinct_clusters, samples=6)}
     items = []
     for detection in rows:
         image = images.get(detection.image_id)
         if image is None:
             continue
-        cluster = None
-        if detection.cluster is not None:
-            if detection.cluster.id not in clusters:
-                clusters[detection.cluster.id] = cluster_out(session, detection.cluster, samples=6)
-            cluster = clusters[detection.cluster.id]
+        cluster = clusters.get(detection.cluster_id) if detection.cluster_id is not None else None
         items.append(
             {
                 "detection": detection_out(detection),
@@ -210,7 +247,9 @@ def inbox(
             }
         )
     counted = select(func.count()).select_from(Detection).where(Detection.status == total_status)
-    if total_status == DetectionStatus.suggested:  # like review_queue: trashed pictures wait
+    if total_status == DetectionStatus.unassigned:
+        counted = counted.where(Detection.cluster_id.is_(None), Detection.embedding.isnot(None))
+    elif total_status == DetectionStatus.suggested:  # like review_queue: trashed pictures wait
         counted = counted.join(Image, Image.id == Detection.image_id).where(
             Image.trashed_at.is_(None)
         )
@@ -353,12 +392,10 @@ def detection_decision(session: Db, detection_id: int, payload: ReviewDecision):
             tag = session.get(Tag, detection.character_tag_id)
         if tag is None:
             raise HTTPException(status_code=400, detail="accept needs a character (tag or name)")
-        changed_character = detection.character_tag_id != tag.id
         detection.character_tag_id = tag.id
         detection.status = DetectionStatus.confirmed
         detection.confidence = 1.0
-        if changed_character or payload.tag is not None or payload.name:
-            detection.source = TagSource.manual
+        detection.source = TagSource.manual
         current = session.get(Cluster, detection.cluster_id) if detection.cluster_id else None
         if current is None or current.named_tag_id != tag.id:
             # file it with the character so it becomes a kNN sample for future matches
@@ -419,71 +456,15 @@ def list_clusters(
             )
         )
     total = session.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
-    stmt = stmt.order_by(Cluster.size.desc(), Cluster.suggested_score.desc(), Cluster.id.desc())
+    stmt = stmt.options(joinedload(Cluster.named_tag)).order_by(
+        Cluster.size.desc(), Cluster.suggested_score.desc(), Cluster.id.desc()
+    )
     rows = session.execute(stmt.limit(limit).offset(offset)).scalars().all()
-    cids = [c.id for c in rows]
-    crops_by_cluster: dict[int, list[tuple[int, int]]] = {cid: [] for cid in cids}
-    counts_by_cluster: dict[int, int] = {}
-    if cids:
-        ranked = (
-            select(
-                Detection.cluster_id.label("cluster_id"),
-                Detection.id.label("det_id"),
-                Detection.image_id.label("image_id"),
-                func.row_number()
-                .over(
-                    partition_by=Detection.cluster_id,
-                    order_by=(
-                        Detection.confidence.desc(),
-                        Detection.detector_score.desc(),
-                        Detection.id,
-                    ),
-                )
-                .label("rn"),
-            )
-            .where(
-                Detection.cluster_id.in_(cids),
-                Detection.status.notin_([DetectionStatus.rejected, DetectionStatus.ignored]),
-            )
-            .subquery()
-        )
-        for cid, did, iid in session.execute(
-            select(ranked.c.cluster_id, ranked.c.det_id, ranked.c.image_id)
-            .where(ranked.c.rn <= 8)
-            .order_by(ranked.c.cluster_id, ranked.c.rn)
-        ).all():
-            crops_by_cluster[int(cid)].append((int(did), int(iid)))
-        for cid, cnt in session.execute(
-            select(Detection.cluster_id, func.count(func.distinct(Detection.image_id)))
-            .where(Detection.cluster_id.in_(cids))
-            .group_by(Detection.cluster_id)
-        ).all():
-            counts_by_cluster[int(cid)] = int(cnt or 0)
     return {
         "total": int(total),
         "offset": offset,
         "min_size": floor,
-        "items": [
-            {
-                "id": c.id,
-                "size": c.size,
-                "image_count": counts_by_cluster.get(c.id, 0),
-                "state": c.state.value,
-                "cohesion": c.cohesion,
-                "suggested_name": c.suggested_name,
-                "suggested_score": c.suggested_score,
-                "review_needed": c.review_needed,
-                "named_tag_id": c.named_tag_id,
-                "named_tag": c.named_tag.name if c.named_tag else None,
-                "samples": [
-                    {"detection_id": d, "image_id": i} for d, i in crops_by_cluster.get(c.id, [])
-                ],
-                "sample_image_ids": list(
-                    dict.fromkeys(i for _d, i in crops_by_cluster.get(c.id, []))
-                ),
-            }
-            for c in rows
-        ],
+        "items": clusters_out(session, list(rows), samples=8),
     }
 
 
@@ -495,6 +476,7 @@ def cluster_detail(session: Db, cluster_id: int, limit: Annotated[int, Query(ge=
         detection_out(d)
         for d in session.execute(
             select(Detection)
+            .options(joinedload(Detection.character_tag))
             .where(Detection.cluster_id == cluster_id)
             .order_by(Detection.status, Detection.confidence.desc(), Detection.id)
             .limit(limit)
@@ -723,9 +705,9 @@ def create_detection(session: Db, image_id: int, payload: DetectionBox):
 
 
 @router.patch("/api/detections/{detection_id}")
-def update_detection(session: Db, detection_id: int, payload: Annotated[dict, Body()]):
+def update_detection(session: Db, detection_id: int, payload: DetectionPatch):
     detection = get_detection_or_404(session, detection_id)
-    box = {k: float(payload[k]) for k in ("x", "y", "w", "h") if k in payload}
+    box = payload.model_dump(exclude_none=True)
     new = {k: box.get(k, getattr(detection, k)) for k in ("x", "y", "w", "h")}
     if min(new.values()) < 0 or new["w"] <= 0 or new["h"] <= 0:
         raise HTTPException(status_code=400, detail="invalid box")
@@ -875,12 +857,17 @@ def character_detail(session: Db, tag_id: int):
     if tag.series_tag_id:
         parent = session.get(Tag, tag.series_tag_id)
         series = {"id": parent.id, "name": parent.name} if parent else None
-    clusters = [
-        cluster_out(session, cluster, samples=6)
-        for cluster in session.execute(
-            select(Cluster).where(Cluster.named_tag_id == tag_id).order_by(Cluster.size.desc())
-        ).scalars()
-    ]
+    cluster_rows = list(
+        session.execute(
+            select(Cluster)
+            .options(joinedload(Cluster.named_tag))
+            .where(Cluster.named_tag_id == tag_id)
+            .order_by(Cluster.size.desc())
+        )
+        .scalars()
+        .all()
+    )
+    clusters = clusters_out(session, cluster_rows, samples=6)
     count = session.execute(
         select(func.count())
         .select_from(ImageTag)
@@ -935,7 +922,11 @@ def character_detections(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=f"unknown status {status!r}") from exc
     rows = (
-        session.execute(stmt.order_by(Detection.confidence.asc(), Detection.id.desc()).limit(limit))
+        session.execute(
+            stmt.options(joinedload(Detection.character_tag))
+            .order_by(Detection.confidence.asc(), Detection.id.desc())
+            .limit(limit)
+        )
         .scalars()
         .all()
     )
@@ -948,46 +939,153 @@ def character_images(
     tag_id: int,
     limit: Annotated[int, Query(ge=1, le=500)] = 120,
     offset: Annotated[int, Query(ge=0)] = 0,
+    verified: Annotated[str, Query(description="all|verified|unverified")] = "all",
+    sort: Annotated[str, Query(description="newest|oldest|confidence_desc|confidence_asc")] = (
+        "newest"
+    ),
 ):
-    """Every picture tagged as this character (what search shows), newest first."""
+    """Every picture tagged as this character, with optional verification filter and sort."""
+    if verified not in ("all", "verified", "unverified"):
+        raise HTTPException(status_code=400, detail=f"unknown verified filter {verified!r}")
+    if sort not in ("newest", "oldest", "confidence_desc", "confidence_asc"):
+        raise HTTPException(status_code=400, detail=f"unknown sort {sort!r}")
     get_character_or_404(session, tag_id)
+
+    det_stats = (
+        select(
+            Detection.image_id.label("image_id"),
+            func.count().label("people"),
+            func.max(
+                case(
+                    (Detection.status == DetectionStatus.confirmed, Detection.confidence),
+                    else_=None,
+                )
+            ).label("det_confidence"),
+            func.max(
+                case(
+                    (
+                        (Detection.status == DetectionStatus.confirmed)
+                        & (Detection.source == TagSource.manual),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ).label("has_manual_det"),
+        )
+        .where(Detection.character_tag_id == tag_id)
+        .group_by(Detection.image_id)
+        .subquery()
+    )
+
+    is_verified_expr = (ImageTag.source == TagSource.manual) | (
+        func.coalesce(det_stats.c.has_manual_det, 0) == 1
+    )
+    confidence_expr = case(
+        (is_verified_expr, 1.0),
+        (
+            ImageTag.source.in_([TagSource.knn, TagSource.cluster]),
+            func.coalesce(det_stats.c.det_confidence, ImageTag.confidence, 0.0),
+        ),
+        (
+            det_stats.c.det_confidence.is_not(None)
+            & (det_stats.c.det_confidence > func.coalesce(ImageTag.confidence, 0.0)),
+            det_stats.c.det_confidence,
+        ),
+        else_=func.coalesce(ImageTag.confidence, 0.0),
+    )
+
     linked = (
-        select(ImageTag.image_id, ImageTag.source)
+        select(
+            ImageTag.image_id.label("image_id"),
+            ImageTag.source.label("source"),
+            func.coalesce(det_stats.c.people, 0).label("people"),
+            is_verified_expr.label("verified"),
+            confidence_expr.label("confidence"),
+        )
         .join(Image, Image.id == ImageTag.image_id)
+        .outerjoin(det_stats, det_stats.c.image_id == ImageTag.image_id)
         .where(
             ImageTag.tag_id == tag_id,
             ImageTag.status == TagStatus.confirmed,
             Image.trashed_at.is_(None),
         )
     )
+    if verified == "verified":
+        linked = linked.where(is_verified_expr)
+    elif verified == "unverified":
+        linked = linked.where(~is_verified_expr)
+
     total = session.execute(select(func.count()).select_from(linked.subquery())).scalar_one()
-    rows = session.execute(
-        linked.order_by(ImageTag.image_id.desc()).limit(limit).offset(offset)
-    ).all()
+
+    if sort == "oldest":
+        order_cols = (ImageTag.image_id.asc(),)
+    elif sort == "confidence_desc":
+        order_cols = (confidence_expr.desc(), ImageTag.image_id.desc())
+    elif sort == "confidence_asc":
+        order_cols = (confidence_expr.asc(), ImageTag.image_id.desc())
+    else:
+        order_cols = (ImageTag.image_id.desc(),)
+
+    rows = session.execute(linked.order_by(*order_cols).limit(limit).offset(offset)).all()
     ids = [int(r.image_id) for r in rows]
-    images = {
-        i.id: i
-        for i in session.execute(
-            select(Image).where(Image.id.in_(ids)).options(selectinload(Image.paths))
-        ).scalars()
-    }
-    people: dict[int, int] = dict(
-        session.execute(
-            select(Detection.image_id, func.count())
-            .where(Detection.image_id.in_(ids), Detection.character_tag_id == tag_id)
-            .group_by(Detection.image_id)
-        ).all()
+    images = (
+        {
+            i.id: i
+            for i in session.execute(
+                select(Image).where(Image.id.in_(ids)).options(selectinload(Image.paths))
+            ).scalars()
+        }
+        if ids
+        else {}
     )
     items = [
         {
-            "image": image_out(images[image_id]),
-            "source": source.value if hasattr(source, "value") else str(source),
-            "people": int(people.get(image_id, 0)),
+            "image": image_out(images[int(r.image_id)]),
+            "source": r.source.value if hasattr(r.source, "value") else str(r.source),
+            "people": int(r.people or 0),
+            "verified": bool(r.verified),
+            "confidence": round(float(r.confidence or 0.0), 4),
         }
-        for image_id, source in ((int(r.image_id), r.source) for r in rows)
-        if image_id in images
+        for r in rows
+        if int(r.image_id) in images
     ]
     return {"total": int(total), "offset": offset, "items": items}
+
+
+@router.post("/api/characters/{tag_id}/images/verify")
+def verify_character_images(session: Db, tag_id: int, payload: VerifyImagesInput):
+    """Mark tagged pictures of this character as manually verified."""
+    get_character_or_404(session, tag_id)
+    matched_ids = list(
+        session.execute(
+            select(ImageTag.image_id).where(
+                ImageTag.image_id.in_(payload.image_ids),
+                ImageTag.tag_id == tag_id,
+                ImageTag.status == TagStatus.confirmed,
+            )
+        ).scalars()
+    )
+    if matched_ids:
+        session.execute(
+            update(ImageTag)
+            .where(
+                ImageTag.image_id.in_(matched_ids),
+                ImageTag.tag_id == tag_id,
+                ImageTag.status == TagStatus.confirmed,
+            )
+            .values(source=TagSource.manual, confidence=1.0)
+        )
+        session.execute(
+            update(Detection)
+            .where(
+                Detection.image_id.in_(matched_ids),
+                Detection.character_tag_id == tag_id,
+                Detection.status == DetectionStatus.confirmed,
+            )
+            .values(source=TagSource.manual, confidence=1.0)
+        )
+        session.commit()
+    return {"verified": len(matched_ids)}
 
 
 @router.post("/api/characters/{tag_id}/images/move")

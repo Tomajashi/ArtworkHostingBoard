@@ -34,17 +34,18 @@ export function Gallery({ query, onOpen }: { query: string; onOpen: OpenImage })
 
   const search = useInfiniteQuery({
     queryKey: ["search", query, ratingParam],
-    queryFn: ({ pageParam }) =>
+    queryFn: ({ pageParam, signal }) =>
       api<SearchPage>(
         `/api/search?q=${encodeURIComponent(query)}&limit=90&rating=${ratingParam}${
           pageParam ? `&cursor=${encodeURIComponent(pageParam)}` : ""
         }`,
+        { signal },
       ),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
   });
 
-  useEffect(() => setSelected(new Set()), [query]);
+  useEffect(() => setSelected(new Set()), [query, ratingParam]);
   useEffect(() => {
     if (!sentinel.current) return;
     const observer = new IntersectionObserver(

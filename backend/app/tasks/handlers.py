@@ -18,7 +18,7 @@ import logging
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from functools import partial
@@ -229,13 +229,24 @@ def open_video_frames(image: Image):
         raise StageError(str(exc)) from exc
 
 
+_owned_jobs_local = threading.local()
+
+
+def set_claimed_callback(cb: Callable[[Sequence[int]], None] | None) -> None:
+    """Bind a per-thread callback so ``claim_more`` reports sibling IDs to the heartbeat."""
+    _owned_jobs_local.cb = cb
+
+
 def claim_more(session: Session, job_type: JobType, limit: int) -> list[Job]:
     """ONNX throughput is far better in batches, so opportunistically grab sibling jobs."""
+    cb = getattr(_owned_jobs_local, "cb", None)
     extra: list[Job] = []
     while len(extra) < limit:
         more = queue.claim(session, types=[job_type])
         if more is None:
             break
+        if cb is not None:
+            cb([int(more.id)])
         extra.append(more)
     return extra
 

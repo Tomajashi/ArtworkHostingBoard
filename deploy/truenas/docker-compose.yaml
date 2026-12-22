@@ -30,10 +30,10 @@ services:
     environment:
       POSTGRES_DB: board
       POSTGRES_USER: board
-      POSTGRES_PASSWORD: CHANGE_ME_db_password
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
       TZ: Europe/Berlin
     command: ["postgres", "-c", "shared_buffers=512MB", "-c", "maintenance_work_mem=512MB"]
-    shm_size: 256mb
+    shm_size: 1gb
     volumes:
       - /mnt/tank/apps/artwork-board/postgres:/var/lib/postgresql/data
     healthcheck:
@@ -45,12 +45,14 @@ services:
     restart: unless-stopped
 
   app:
-    image: ghcr.io/tomajashi/artworkhostingboard:latest
+    # Pin IMAGE_TAG to a release tag or @sha256:... digest once published
+    image: ghcr.io/tomajashi/artworkhostingboard:${IMAGE_TAG:-latest}
+    init: true
     environment: &env
       POSTGRES_HOST: db
       POSTGRES_DB: board
       POSTGRES_USER: board
-      POSTGRES_PASSWORD: CHANGE_ME_db_password
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
       PUID: "568"
       PGID: "568"
       EXTRA_GIDS: ""
@@ -68,7 +70,7 @@ services:
     cap_add: &caps [SYS_ADMIN, DAC_READ_SEARCH]
     security_opt: &security ["apparmor:unconfined"]
     volumes: &vols
-      - /mnt:/host:ro
+      - ${HOST_BROWSE_PATH:?e.g. /mnt/tank/media}:/host:ro
       - /mnt/tank/apps/artwork-board/data:/data
       - /mnt/tank/apps/artwork-board/models:/models
       - /mnt/tank/apps/artwork-board/export:/export
@@ -81,7 +83,8 @@ services:
     restart: unless-stopped
 
   worker:
-    image: ghcr.io/tomajashi/artworkhostingboard:latest
+    image: ghcr.io/tomajashi/artworkhostingboard:${IMAGE_TAG:-latest}
+    init: true
     command: ["board", "worker"]
     environment: *env
     cap_add: *caps

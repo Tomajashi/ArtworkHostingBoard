@@ -42,7 +42,29 @@ env_value() {  # last assignment of $1 in .env, unquoted
 
 TARGET=$(mktemp)
 NEW_ENV=$(mktemp)
-trap 'rm -f "$TARGET" "$NEW_ENV"' EXIT
+PROBE=""
+cleanup() {
+  rm -f "$TARGET" "$NEW_ENV" "$NEW_ENV.next"
+  if [ -n "${PROBE:-}" ]; then
+    docker volume rm "$PROBE" > /dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+
+valid_key() {
+  case "$1" in
+    LIBRARY_SOURCE|LIBRARY_HOST_PATH|LIBRARY_MODE|NAS_HOST|SMB_SHARE|SMB_VERSION|SMB_USERNAME|SMB_PASSWORD|NFS_EXPORT|NFS_VERSION|LIBRARY_CLIENT_PATH)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+check_no_ctl() {
+  if printf '%s' "$2" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    echo "$1 contains control characters" >&2
+    exit 1
+  fi
+}
 
 # 1. what the web UI asked for
 if ! docker compose exec -T app board library-target > "$TARGET"; then
@@ -54,10 +76,31 @@ if ! grep -q '=' "$TARGET"; then
   exit 0
 fi
 
-target_value() { sed -n "s/^$1=//p" "$TARGET" | tail -n 1; }
-wanted() {  # pending value, or the current one from .env
-  if grep -q "^$1=" "$TARGET"; then target_value "$1"; else env_value "$1"; fi
+target_value() {
+  awk -v k="$1" 'index($0, k "=") == 1 { v = substr($0, length(k) + 2) } END { printf "%s", v }' "$TARGET"
 }
+wanted() {  # pending value, or the current one from .env
+  if awk -v k="$1" 'index($0, k "=") == 1 { f = 1 } END { exit(f ? 0 : 1) }' "$TARGET"; then
+    target_value "$1"
+  else
+    env_value "$1"
+  fi
+}
+
+while IFS= read -r line; do
+  case "$line" in
+    *=*)
+      key=${line%%=*}
+      if ! valid_key "$key"; then
+        echo "unexpected key from app: $key" >&2
+        exit 1
+      fi
+      check_no_ctl "$key" "${line#*=}"
+      ;;
+    "") ;;
+    *) echo "unexpected line from app" >&2; exit 1 ;;
+  esac
+done < "$TARGET"
 
 SOURCE=$(target_value LIBRARY_SOURCE)
 sed -i.tmp '/^LIBRARY_SOURCE=/d' "$TARGET" && rm -f "$TARGET.tmp"
@@ -87,35 +130,55 @@ CID=$(docker compose ps -q app | head -n 1)
 IMAGE=$(docker inspect --format '{{.Config.Image}}' "$CID")
 LIBRARY_VOLUME=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/library"}}{{.Name}}{{end}}{{end}}' "$CID")
 HOST=$(wanted NAS_HOST)
-
-if [ "$SOURCE" = bind ]; then
-  FOLDER=$(wanted LIBRARY_HOST_PATH)
-  [ -d "$FOLDER" ] || { echo "folder not found: $FOLDER" >&2; exit 1; }
-  COUNT=$(ls -A "$FOLDER" | wc -l)
-else
-  PROBE="artwork-board-probe-$$"
-  if [ "$SOURCE" = smb ]; then
-    PASS=$(wanted SMB_PASSWORD)
-    case "$PASS" in *,*) echo "the SMB password contains a comma, which Docker's CIFS options cannot carry" >&2; exit 1 ;; esac
-    docker volume create --driver local --opt type=cifs \
-      --opt "device=//$HOST/$(wanted SMB_SHARE)" \
-      --opt "o=addr=$HOST,username=$(wanted SMB_USERNAME),password=$PASS,vers=$(wanted SMB_VERSION),$([ "$(wanted LIBRARY_MODE)" = rw ] && echo rw || echo ro),iocharset=utf8,noserverino" \
-      "$PROBE" > /dev/null
-  else
-    docker volume create --driver local --opt type=nfs \
-      --opt "device=:$(wanted NFS_EXPORT)" \
-      --opt "o=addr=$HOST,nfsvers=$(wanted NFS_VERSION),$([ "$(wanted LIBRARY_MODE)" = rw ] && echo rw || echo ro),soft,timeo=150,retrans=3" \
-      "$PROBE" > /dev/null
-  fi
-  echo "Test-mounting the new location..."
-  if ! LISTING=$(docker run --rm --entrypoint ls -v "$PROBE:/probe:ro" "$IMAGE" -A /probe); then
+case "$SOURCE" in
+  bind)
+    FOLDER=$(wanted LIBRARY_HOST_PATH)
+    [ -d "$FOLDER" ] || { echo "folder not found: $FOLDER" >&2; exit 1; }
+    COUNT=$(ls -A "$FOLDER" | wc -l)
+    ;;
+  smb|nfs)
+    if ! printf '%s' "$HOST" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$|^\[?[0-9A-Fa-f:]+\]?$'; then
+      echo "invalid NAS_HOST: $HOST" >&2
+      exit 1
+    fi
+    MODE=$(wanted LIBRARY_MODE)
+    case "$MODE" in rw|ro) ;; *) echo "invalid LIBRARY_MODE: $MODE" >&2; exit 1 ;; esac
+    PROBE="artwork-board-probe-$$"
+    if [ "$SOURCE" = smb ]; then
+      SHARE=$(wanted SMB_SHARE)
+      USER=$(wanted SMB_USERNAME)
+      VER=$(wanted SMB_VERSION)
+      PASS=$(wanted SMB_PASSWORD)
+      case "$PASS$USER$SHARE$VER" in *,*) echo "SMB fields cannot contain a comma" >&2; exit 1 ;; esac
+      docker volume create --driver local --opt type=cifs \
+        --opt "device=//$HOST/$SHARE" \
+        --opt "o=addr=$HOST,username=$USER,password=$PASS,vers=$VER,$MODE,iocharset=utf8,noserverino" \
+        "$PROBE" > /dev/null
+    else
+      EXPORT=$(wanted NFS_EXPORT)
+      VER=$(wanted NFS_VERSION)
+      case "$EXPORT$VER" in *,*) echo "NFS fields cannot contain a comma" >&2; exit 1 ;; esac
+      docker volume create --driver local --opt type=nfs \
+        --opt "device=:$EXPORT" \
+        --opt "o=addr=$HOST,nfsvers=$VER,$MODE,soft,timeo=150,retrans=3" \
+        "$PROBE" > /dev/null
+    fi
+    echo "Test-mounting the new location..."
+    if ! LISTING=$(docker run --rm --entrypoint ls -v "$PROBE:/probe:ro" "$IMAGE" -A /probe); then
+      docker volume rm "$PROBE" > /dev/null 2>&1 || true
+      PROBE=""
+      echo "Docker could not mount the new location (wrong address, share, user or password?). Nothing was changed." >&2
+      exit 1
+    fi
     docker volume rm "$PROBE" > /dev/null 2>&1 || true
-    echo "Docker could not mount the new location (wrong address, share, user or password?). Nothing was changed." >&2
+    PROBE=""
+    COUNT=$(printf '%s' "$LISTING" | grep -c . || true)
+    ;;
+  *)
+    echo "unsupported LIBRARY_SOURCE: $SOURCE" >&2
     exit 1
-  fi
-  docker volume rm "$PROBE" > /dev/null 2>&1 || true
-  COUNT=$(printf '%s' "$LISTING" | grep -c . || true)
-fi
+    ;;
+esac
 echo "OK: the new location is reachable ($COUNT entries at the top level)."
 [ "$COUNT" -gt 0 ] || echo "WARNING: it is empty. Check the folder path before applying." >&2
 
@@ -139,8 +202,19 @@ while IFS= read -r line; do
   if printf '%s' "$value" | grep -Eq '^[A-Za-z0-9._/:@+-]*$'; then rendered=$value; else rendered="'$value'"; fi
   K="$key" V="$rendered" awk '
     BEGIN { done = 0 }
-    $0 ~ "^[[:space:]]*" ENVIRON["K"] "[[:space:]]*=" { print ENVIRON["K"] "=" ENVIRON["V"]; done = 1; next }
-    { print }
+    {
+      eq = index($0, "=")
+      if (eq > 1) {
+        lhs = substr($0, 1, eq - 1)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", lhs)
+        if (lhs == ENVIRON["K"]) {
+          print ENVIRON["K"] "=" ENVIRON["V"]
+          done = 1
+          next
+        }
+      }
+      print
+    }
     END { if (!done) print ENVIRON["K"] "=" ENVIRON["V"] }
   ' "$NEW_ENV" > "$NEW_ENV.next"
   mv "$NEW_ENV.next" "$NEW_ENV"

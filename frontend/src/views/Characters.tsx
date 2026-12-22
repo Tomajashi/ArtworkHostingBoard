@@ -1,5 +1,5 @@
 import { InfiniteData, QueryClient, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useDeferredValue, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, Character, ClusterDetail, ClusterItem, cropUrl, ImageItem, InboxItem, Job, post, pretty, ratingAbove, thumbUrl } from "../api";
 import { DeleteDialog } from "../components/DeleteDialog";
 import { useModalFocusTrap } from "../components/Modal";
@@ -9,6 +9,7 @@ import { useNotice } from "../notice";
 import { noShiftTextSelect, useRangeSelect } from "../rangeSelect";
 import { useSafeMode } from "../safe";
 import { href, navigate, searchFor } from "../router";
+import { useDebouncedValue } from "../useDebounce";
 
 type Tab = "inbox" | "review" | "named" | "ignored";
 
@@ -90,17 +91,18 @@ export function Characters({ tab, onOpen }: { tab: string; onOpen: (id: number) 
 
 function ClusterList({ state, onOpen }: { state: "new" | "ignored"; onOpen: (id: number) => void }) {
   const [q, setQ] = useState("");
-  const deferredQ = useDeferredValue(q);
+  const debouncedQ = useDebouncedValue(q, 200);
   const [minSize, setMinSize] = useState<number | null>(null);
   const [open, setOpen] = useState<number | null>(null);
   const notice = useNotice();
   const invalidate = useInvalidate();
   const PAGE = 60;
   const clusters = useInfiniteQuery({
-    queryKey: ["clusters", state, deferredQ, minSize],
-    queryFn: ({ pageParam }) =>
+    queryKey: ["clusters", state, debouncedQ, minSize],
+    queryFn: ({ pageParam, signal }) =>
       api<{ total: number; offset: number; min_size: number; items: ClusterItem[] }>(
-        `/api/clusters?state=${state}&limit=${PAGE}&offset=${pageParam}&q=${encodeURIComponent(deferredQ)}${minSize ? `&min_size=${minSize}` : ""}`,
+        `/api/clusters?state=${state}&limit=${PAGE}&offset=${pageParam}&q=${encodeURIComponent(debouncedQ)}${minSize ? `&min_size=${minSize}` : ""}`,
+        { signal },
       ),
     initialPageParam: 0,
     getNextPageParam: (last) => {
@@ -172,6 +174,7 @@ function ClusterList({ state, onOpen }: { state: "new" | "ignored"; onOpen: (id:
 
 function ClusterCard({ cluster, onExpand, onChanged }: { cluster: ClusterItem; onExpand: () => void; onChanged: () => void }) {
   const notice = useNotice();
+  const safe = useSafeMode();
   const [name, setName] = useState("");
   const [series, setSeries] = useState("");
   const [mode, setMode] = useState<"name" | "merge">("name");
@@ -181,28 +184,32 @@ function ClusterCard({ cluster, onExpand, onChanged }: { cluster: ClusterItem; o
     onError: (e) => notice(e.message),
   });
   const suggestion = cluster.suggested_name;
-  const nameIt = (value: string) =>
-    act.mutate(async () => {
-      const r = await post<{ confirmed: number; tag: { name: string } }>(`/api/clusters/${cluster.id}/name`, {
-        name: value,
-        series: series.trim() || undefined,
-        create_alias: true,
-      });
-      notice(`Named ${pretty(r.tag.name)}: ${r.confirmed} detection(s) tagged.`);
+  const postName = async (value: string) => {
+    const r = await post<{ confirmed: number; tag: { name: string } }>(`/api/clusters/${cluster.id}/name`, {
+      name: value,
+      series: series.trim() || undefined,
+      create_alias: true,
     });
-  const mergeInto = async (value: string) => {
-    const target = await api<{ items: ClusterItem[] }>(`/api/clusters?state=all&min_size=1&q=${encodeURIComponent(value)}&limit=5`);
-    const named = target.items.find((c) => c.id !== cluster.id && (c.named_tag === value || c.suggested_name === value)) ?? target.items.find((c) => c.id !== cluster.id);
-    if (!named) {
-      // no cluster yet: naming with an existing character's name merges into that character
-      nameIt(value);
-      return;
-    }
+    notice(`Named ${pretty(r.tag.name)}: ${r.confirmed} detection(s) tagged.`);
+  };
+  const nameIt = (value: string) => act.mutate(() => postName(value));
+  const mergeInto = (value: string) =>
     act.mutate(async () => {
+      const target = await api<{ items: ClusterItem[] }>(`/api/clusters?state=all&min_size=1&q=${encodeURIComponent(value)}&limit=5`);
+      const canonical = value.trim().toLowerCase().replaceAll(" ", "_");
+      const named = target.items.find(
+        (c) =>
+          c.id !== cluster.id &&
+          (c.named_tag?.toLowerCase() === canonical || c.suggested_name?.toLowerCase() === canonical),
+      );
+      if (!named) {
+        // no cluster yet: naming with an existing character's name merges into that character
+        await postName(value);
+        return;
+      }
       await post(`/api/clusters/${cluster.id}/merge?into=${named.id}`);
       notice(`Merged into ${named.named_tag ? pretty(named.named_tag) : `cluster ${named.id}`}.`);
     });
-  };
   return (
     <article className="cluster-card" data-testid="cluster-card">
       <div className="cluster-head">
@@ -220,7 +227,7 @@ function ClusterCard({ cluster, onExpand, onChanged }: { cluster: ClusterItem; o
       </div>
       <button className="cluster-samples" onClick={onExpand} title="Open the cluster to split or reject crops">
         {cluster.samples.map((s) => (
-          <img key={s.detection_id} loading="lazy" src={cropUrl(s.image_id, s.detection_id)} alt="" />
+          <img key={s.detection_id} loading="lazy" src={cropUrl(s.image_id, s.detection_id)} alt="" className={safe.enabled ? "blurred" : ""} />
         ))}
         <span className="more">open ›</span>
       </button>
@@ -274,6 +281,7 @@ function ClusterCard({ cluster, onExpand, onChanged }: { cluster: ClusterItem; o
 
 function ClusterModal({ id, onClose, onOpenImage }: { id: number; onClose: () => void; onOpenImage: (id: number) => void }) {
   const notice = useNotice();
+  const safe = useSafeMode();
   const invalidate = useInvalidate();
   const [picked, setPicked] = useState<Set<number>>(new Set());
   const detail = useQuery({ queryKey: ["cluster", id], queryFn: () => api<ClusterDetail>(`/api/clusters/${id}`) });
@@ -316,7 +324,7 @@ function ClusterModal({ id, onClose, onOpenImage }: { id: number; onClose: () =>
               onDoubleClick={() => onOpenImage(d.image_id)}
               title={`${d.status}${d.confidence ? ` · ${(d.confidence * 100).toFixed(0)}%` : ""}`}
             >
-              <img loading="lazy" src={cropUrl(d.image_id, d.id)} alt="" />
+              <img loading="lazy" src={cropUrl(d.image_id, d.id)} alt="" className={safe.enabled ? "blurred" : ""} />
               {picked.has(d.id) && <span className="check on">✓</span>}
             </button>
           ))}
@@ -371,8 +379,16 @@ function RecheckButton() {
     queryKey: ["recheck-job", running?.jobId],
     queryFn: () => api<Job>(`/api/jobs/${running!.jobId}`),
     enabled: running !== null,
-    refetchInterval: (query) => (query.state.data && JOB_FINISHED.includes(query.state.data.status) ? false : 1500),
+    refetchInterval: (query) =>
+      query.state.status === "error" || (query.state.data && JOB_FINISHED.includes(query.state.data.status))
+        ? false
+        : 1500,
   });
+  useEffect(() => {
+    if (!running || !job.isError) return;
+    setRunning(null);
+    notice(job.error?.message || "Could not check re-check job status.");
+  }, [job.isError, job.error, running, notice]);
   const start = useMutation({
     mutationFn: () => post<{ job_id: number | null; suggested: number }>("/api/inbox/recheck"),
     onSuccess: (r) => (r.job_id ? setRunning({ jobId: r.job_id, before: r.suggested }) : notice("Nothing to re-check.")),
@@ -497,20 +513,27 @@ function ReviewCard({
   onDecide: (body: Record<string, unknown>) => void;
   onDelete: () => void;
 }) {
+  const safe = useSafeMode();
   const [name, setName] = useState("");
   const d = item.detection;
+  const hidden = safe.enabled && ratingAbove(item.image.rating, safe.ceiling);
+  const hideImg = hidden && safe.style === "hide";
   return (
     <article className="review-card" data-testid="review-card">
       <button className="review-crop" onClick={() => onOpen(d.image_id)}>
-        <img loading="lazy" src={cropUrl(d.image_id, d.id)} alt="" />
+        {hideImg ? (
+          <span className="blur-cover">{item.image.rating}</span>
+        ) : (
+          <img loading="lazy" src={cropUrl(d.image_id, d.id)} alt="" className={hidden ? "blurred" : ""} />
+        )}
       </button>
       <div className="review-body">
         <b>{d.character ? pretty(d.character) : "?"}</b>
         <small className="muted">match {((d.confidence ?? 0) * 100).toFixed(0)}%</small>
-        {item.cluster?.samples.length ? (
+        {item.cluster?.samples.length && !hideImg ? (
           <div className="mini-samples" title="Known crops of this character">
             {item.cluster.samples.slice(0, 4).map((s) => (
-              <img key={s.detection_id} src={cropUrl(s.image_id, s.detection_id, 96)} alt="" />
+              <img key={s.detection_id} src={cropUrl(s.image_id, s.detection_id, 96)} alt="" className={safe.enabled ? "blurred" : ""} />
             ))}
           </div>
         ) : null}
@@ -544,14 +567,16 @@ function ReviewCard({
 // --------------------------------------------------------------------------- characters
 
 function CharacterList() {
+  const safe = useSafeMode();
   const [q, setQ] = useState("");
-  const deferredQ = useDeferredValue(q);
+  const debouncedQ = useDebouncedValue(q, 200);
   const PAGE = 120;
   const list = useInfiniteQuery({
-    queryKey: ["characters", deferredQ],
-    queryFn: ({ pageParam }) =>
+    queryKey: ["characters", debouncedQ],
+    queryFn: ({ pageParam, signal }) =>
       api<{ total: number; offset: number; items: Character[] }>(
-        `/api/characters?limit=${PAGE}&offset=${pageParam}&q=${encodeURIComponent(deferredQ)}`,
+        `/api/characters?limit=${PAGE}&offset=${pageParam}&q=${encodeURIComponent(debouncedQ)}`,
+        { signal },
       ),
     initialPageParam: 0,
     getNextPageParam: (last) => {
@@ -579,7 +604,7 @@ function CharacterList() {
           >
             <div className={`character-thumbs n${Math.min(4, c.sample_image_ids.length)}`}>
               {c.sample_image_ids.slice(0, 4).map((i) => (
-                <img key={i} loading="lazy" src={thumbUrl(i)} alt="" />
+                <img key={i} loading="lazy" src={thumbUrl(i)} alt="" className={safe.enabled ? "blurred" : ""} />
               ))}
             </div>
             <div className="character-label">
@@ -727,7 +752,9 @@ export function CharacterPage({ id, onOpen }: { id: number; onOpen: (id: number)
 
 // --------------------------------------------------------------------------- a character's pictures
 
-type CharacterPicture = { image: ImageItem; source: string; people: number };
+type VerifiedFilter = "all" | "verified" | "unverified";
+type PictureSort = "newest" | "oldest" | "confidence_desc" | "confidence_asc";
+type CharacterPicture = { image: ImageItem; source: string; people: number; verified?: boolean; confidence?: number };
 type PicturePage = { total: number; offset: number; items: CharacterPicture[] };
 const PICTURE_PAGE = 60;
 const SOURCE_LABEL: Record<string, string> = {
@@ -738,25 +765,40 @@ const SOURCE_LABEL: Record<string, string> = {
   import: "imported",
 };
 
-/** Every picture of a character: open one, or move / remove one or a selection. */
+/** Every picture of a character: open one, verify, or move / remove one or a selection. */
 function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onOpen: (id: number) => void }) {
   const qc = useQueryClient();
   const notice = useNotice();
   const safe = useSafeMode();
+  const [verifiedFilter, setVerifiedFilter] = useState<VerifiedFilter>("all");
+  const [sort, setSort] = useState<PictureSort>("newest");
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [target, setTarget] = useState("");
   const [deleting, setDeleting] = useState<number[] | null>(null);
   const [focusMove, setFocusMove] = useState(0); // bumping it re-mounts and focuses the input
-  const key = ["character", id, "pictures"];
+  const key = ["character", id, "pictures", verifiedFilter, sort] as const;
   const pictures = useInfiniteQuery({
     queryKey: key,
-    queryFn: ({ pageParam }) => api<PicturePage>(`/api/characters/${id}/images?limit=${PICTURE_PAGE}&offset=${pageParam}`),
+    queryFn: ({ pageParam, signal }) =>
+      api<PicturePage>(
+        `/api/characters/${id}/images?limit=${PICTURE_PAGE}&offset=${pageParam}&verified=${verifiedFilter}&sort=${sort}`,
+        { signal },
+      ),
     initialPageParam: 0,
     getNextPageParam: (page) => (page.offset + page.items.length < page.total ? page.offset + page.items.length : undefined),
   });
   const items = pictures.data?.pages.flatMap((p) => p.items) ?? [];
   const total = pictures.data?.pages[0]?.total ?? 0;
   const shown = items.filter((p) => !(safe.enabled && safe.style === "hide" && ratingAbove(p.image.rating, safe.ceiling)));
+
+  const changeFilter = (next: VerifiedFilter) => {
+    setVerifiedFilter(next);
+    setSelected(new Set());
+  };
+  const changeSort = (next: PictureSort) => {
+    setSort(next);
+    setSelected(new Set());
+  };
 
   const move = useMutation({
     mutationFn: ({ ids, to }: { ids: number[]; to: string | null }) =>
@@ -769,6 +811,35 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
       setTarget("");
       const what = r.moved === 1 ? "1 picture" : `${r.moved} pictures`;
       notice(r.to ? `Moved ${what} to ${pretty(r.to.name)}.` : `Removed ${what} from ${name}.`);
+    },
+    onError: (e) => notice(e.message),
+  });
+
+  const verify = useMutation({
+    mutationFn: (ids: number[]) => post<{ verified: number }>(`/api/characters/${id}/images/verify`, { image_ids: ids }),
+    onSuccess: (r, ids) => {
+      if (verifiedFilter === "unverified") {
+        dropPictures(ids);
+      } else {
+        const done = new Set(ids);
+        qc.setQueryData<InfiniteData<PicturePage>>(key, (data) => {
+          if (!data) return data;
+          return {
+            ...data,
+            pages: data.pages.map((p) => ({
+              ...p,
+              items: p.items.map((item) =>
+                done.has(item.image.id) ? { ...item, verified: true, source: "manual", confidence: 1 } : item,
+              ),
+            })),
+          };
+        });
+        setSelected(new Set());
+        void qc.invalidateQueries({ queryKey: ["character", id] });
+        void qc.invalidateQueries({ queryKey: ["image"] });
+      }
+      const what = r.verified === 1 ? "1 picture" : `${r.verified} pictures`;
+      notice(`Verified ${what} as ${name}.`);
     },
     onError: (e) => notice(e.message),
   });
@@ -790,6 +861,9 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
 
   const pick = useRangeSelect(shown.map((p) => p.image.id), selected, setSelected);
   const ids = [...selected];
+  const unverifiedSelected = shown
+    .filter((p) => selected.has(p.image.id) && !(p.verified ?? p.source === "manual"))
+    .map((p) => p.image.id);
   const moveTo = (to: string) => {
     if (to.trim() && ids.length) move.mutate({ ids, to: to.trim() });
   };
@@ -800,15 +874,68 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
         <div>
           <h2>Pictures ({total.toLocaleString()})</h2>
           <p className="muted">
-            Click a picture to open it. Tick pictures (or Ctrl-click; Shift-click ticks everything in between) to move them to another character or remove them from {name}.
+            Click a picture to open it. Tick pictures (or Ctrl-click; Shift-click ticks everything in between) to verify, move them to another character, or remove them from {name}.
           </p>
         </div>
       </div>
-      {!pictures.isLoading && !items.length && <p className="muted">No pictures are tagged as {name} yet.</p>}
+      <div className="toolbar character-pictures-toolbar">
+        <div className="segmented" role="group" aria-label="Verification filter">
+          <button
+            type="button"
+            className={verifiedFilter === "all" ? "on" : ""}
+            aria-pressed={verifiedFilter === "all"}
+            onClick={() => changeFilter("all")}
+          >
+            All
+          </button>
+          <button
+            type="button"
+            className={verifiedFilter === "verified" ? "on" : ""}
+            aria-pressed={verifiedFilter === "verified"}
+            onClick={() => changeFilter("verified")}
+          >
+            Verified
+          </button>
+          <button
+            type="button"
+            className={verifiedFilter === "unverified" ? "on" : ""}
+            aria-pressed={verifiedFilter === "unverified"}
+            onClick={() => changeFilter("unverified")}
+          >
+            Unverified
+          </button>
+        </div>
+        <span className="spacer" />
+        <label className="muted sort-control">
+          Sort{" "}
+          <select
+            aria-label="Sort pictures"
+            value={sort}
+            onChange={(e) => changeSort(e.target.value as PictureSort)}
+          >
+            <option value="newest">Newest first</option>
+            <option value="oldest">Oldest first</option>
+            <option value="confidence_desc">Highest confidence</option>
+            <option value="confidence_asc">Lowest confidence</option>
+          </select>
+        </label>
+      </div>
+      {!pictures.isLoading && !items.length && (
+        <p className="muted">
+          {verifiedFilter === "verified"
+            ? `No manually verified pictures of ${name} yet.`
+            : verifiedFilter === "unverified"
+              ? `Every picture of ${name} has been manually verified.`
+              : `No pictures are tagged as ${name} yet.`}
+        </p>
+      )}
       <div className="simple-grid character-pictures" onMouseDown={noShiftTextSelect}>
-        {shown.map(({ image, source, people }) => {
+        {shown.map(({ image, source, people, verified, confidence }) => {
           const on = selected.has(image.id);
-          const blurred = safe.enabled && safe.style === "blur" && ratingAbove(image.rating, safe.ceiling);
+          const isVerified = verified ?? source === "manual";
+          const hidden = safe.enabled && ratingAbove(image.rating, safe.ceiling);
+          const hideImg = hidden && safe.style === "hide";
+          const confLabel = confidence != null ? ` · ${Math.round(confidence * 100)}%` : "";
           return (
             <div className={`art-card char-pic${on ? " selected" : ""}`} key={image.id} data-testid="character-picture">
               <button
@@ -816,7 +943,11 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
                 title={image.path ?? `Image ${image.id}`}
                 onClick={(e) => (selected.size || e.ctrlKey || e.metaKey || e.shiftKey ? pick(image.id, e.shiftKey) : onOpen(image.id))}
               >
-                <img loading="lazy" src={thumbUrl(image.id)} alt="" className={blurred ? "blurred" : ""} />
+                {hideImg ? (
+                  <span className="blur-cover">{image.rating}</span>
+                ) : (
+                  <img loading="lazy" src={thumbUrl(image.id)} alt="" className={hidden ? "blurred" : ""} />
+                )}
               </button>
               <button
                 className={`check${on ? " on" : ""}`}
@@ -828,10 +959,28 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
                 {on ? "✓" : ""}
               </button>
               <span className="image-meta">
-                <span>{SOURCE_LABEL[source] ?? source}</span>
+                {isVerified ? (
+                  <span className="verified-tag">✓ Verified</span>
+                ) : (
+                  <span>
+                    {SOURCE_LABEL[source] ?? source}
+                    {confLabel}
+                  </span>
+                )}
                 <span>{people ? `👤${people}` : ""}</span>
               </span>
               <div className="char-pic-actions">
+                {!isVerified && (
+                  <button
+                    className="secondary verify"
+                    title={`Mark ${name} as manually verified on this picture`}
+                    aria-label={`Verify picture ${image.id} as ${name}`}
+                    disabled={verify.isPending}
+                    onClick={() => verify.mutate([image.id])}
+                  >
+                    ✓
+                  </button>
+                )}
                 <button
                   className="secondary"
                   onClick={() => {
@@ -869,6 +1018,18 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
           <button className="link" onClick={() => setSelected(new Set())}>
             Clear
           </button>
+          {unverifiedSelected.length > 0 && (
+            <>
+              <span className="sep" />
+              <button
+                className="primary"
+                disabled={verify.isPending}
+                onClick={() => verify.mutate(unverifiedSelected)}
+              >
+                ✓ Verify {unverifiedSelected.length}
+              </button>
+            </>
+          )}
           <span className="sep" />
           <TagInput
             key={focusMove}

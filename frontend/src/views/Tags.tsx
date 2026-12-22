@@ -1,23 +1,25 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Fragment, useDeferredValue, useState } from "react";
+import { Fragment, useState } from "react";
 import { api, post, pretty, TagRow } from "../api";
 import { TagInput } from "../components/TagInput";
 import { useNotice } from "../notice";
 import { href } from "../router";
+import { useDebouncedValue } from "../useDebounce";
 
 /** Tag management: rename, merge, aliases, implications, series (spec section 7). */
 export function Tags() {
   const [q, setQ] = useState("");
-  const deferredQ = useDeferredValue(q);
+  const debouncedQ = useDebouncedValue(q, 200);
   const [category, setCategory] = useState("");
   const [sort, setSort] = useState("count");
   const [open, setOpen] = useState<number | null>(null);
   const PAGE = 200;
   const tags = useInfiniteQuery({
-    queryKey: ["tags", deferredQ, category, sort],
-    queryFn: ({ pageParam }) =>
+    queryKey: ["tags", debouncedQ, category, sort],
+    queryFn: ({ pageParam, signal }) =>
       api<{ total: number; offset: number; items: TagRow[] }>(
-        `/api/tags?limit=${PAGE}&offset=${pageParam}&sort=${sort}&q=${encodeURIComponent(deferredQ)}${category ? `&category=${category}` : ""}`,
+        `/api/tags?limit=${PAGE}&offset=${pageParam}&sort=${sort}&q=${encodeURIComponent(debouncedQ)}${category ? `&category=${category}` : ""}`,
+        { signal },
       ),
     initialPageParam: 0,
     getNextPageParam: (last) => {

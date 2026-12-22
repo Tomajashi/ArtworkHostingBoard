@@ -84,7 +84,7 @@ def available() -> bool:
 # --------------------------------------------------------------------------- addresses
 
 
-def clean_addresses(values: list[str]) -> list[str]:
+def clean_addresses(values: list[str], *, enforce_limit: bool = True) -> list[str]:
     """Host names and IP addresses the phone may use, normalised; raises on anything else."""
     out: list[str] = []
     for raw in values:
@@ -105,7 +105,7 @@ def clean_addresses(values: list[str]) -> list[str]:
                 raise TlsError(f"{raw!r} is not a host name or an IP address") from None
         if text not in out:
             out.append(text)
-    if len(out) > MAX_ADDRESSES:
+    if enforce_limit and len(out) > MAX_ADDRESSES:
         raise TlsError(f"at most {MAX_ADDRESSES} addresses")
     return out
 
@@ -136,7 +136,34 @@ def _private(path: Path) -> None:
         os.chmod(path, 0o600)
 
 
-def ensure_ca() -> None:
+LOCAL_DNS_SUFFIXES = ("local", "localhost", "home.arpa", "home", "lan", "internal")
+PRIVATE_IP_NETWORKS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+
+def _name_constraints(extra_names: list[str] | None = None) -> str:
+    """Restrict the private CA to local domains, private IPs, and configured hostnames."""
+    entries = [f"permitted;DNS:{suffix}" for suffix in LOCAL_DNS_SUFFIXES]
+    for net in PRIVATE_IP_NETWORKS:
+        entries.append(f"permitted;IP:{net.network_address}/{net.netmask}")
+    for name in clean_addresses(list(extra_names or ()), enforce_limit=False):
+        if _is_ip(name):
+            addr = ipaddress.ip_address(name)
+            if not any(addr in net for net in PRIVATE_IP_NETWORKS):
+                net = ipaddress.ip_network(f"{addr}/{addr.max_prefixlen}", strict=False)
+                entries.append(f"permitted;IP:{net.network_address}/{net.netmask}")
+        elif not any(name == s or name.endswith(f".{s}") for s in LOCAL_DNS_SUFFIXES):
+            entries.append(f"permitted;DNS:{name}")
+    return "critical, " + ", ".join(entries)
+
+
+def ensure_ca(extra_names: list[str] | None = None) -> None:
     """Create the private certificate authority once (kept across restarts and updates)."""
     with _lock:
         if ca_cert().is_file() and ca_key().is_file():
@@ -144,20 +171,26 @@ def ensure_ca() -> None:
         folder = tls_dir()
         folder.mkdir(parents=True, exist_ok=True)
         tag = secrets.token_hex(3)
+        constraints = _name_constraints(extra_names)
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
-            config = Path(tmp) / "ca.cnf"
+            work = Path(tmp)
+            config = work / "ca.cnf"
             config.write_text(
                 "[req]\ndistinguished_name = dn\nprompt = no\n"
                 f"[dn]\nCN = Artwork Board private CA {tag}\nO = Artwork Board\n"
                 "[v3_ca]\nbasicConstraints = critical, CA:TRUE, pathlen:0\n"
-                "keyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\n",
+                "keyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\n"
+                f"nameConstraints = {constraints}\n",
                 encoding="utf-8",
             )
             _openssl(
                 "req", "-x509", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-                "-nodes", "-keyout", str(ca_key()), "-out", str(ca_cert()), "-days", str(CA_DAYS),
-                "-config", str(config), "-extensions", "v3_ca", cwd=folder,
+                "-nodes", "-keyout", "ca.key", "-out", "ca.crt", "-days", str(CA_DAYS),
+                "-config", str(config), "-extensions", "v3_ca", cwd=work,
             )  # fmt: skip
+            _private(work / "ca.key")
+            os.replace(work / "ca.key", ca_key())
+            os.replace(work / "ca.crt", ca_cert())
         _private(ca_key())
         log.info("tls: created the board's private certificate authority")
 
@@ -165,9 +198,10 @@ def ensure_ca() -> None:
 def issue(names: list[str] | None = None) -> None:
     """Issue the server certificate for ``names`` (and localhost), signed by the CA."""
     with _lock:
-        ensure_ca()
-        names = clean_addresses(list(names if names is not None else addresses()))
-        everything = clean_addresses([*names, *ALWAYS])
+        raw_names = list(names if names is not None else addresses())
+        names = clean_addresses(raw_names)
+        ensure_ca(names)
+        everything = clean_addresses([*names, *ALWAYS], enforce_limit=False)
         dns = [n for n in everything if not _is_ip(n)]
         ips = [n for n in everything if _is_ip(n)]
         alt = [f"DNS.{i} = {n}" for i, n in enumerate(dns, 1)]
@@ -196,6 +230,7 @@ def issue(names: list[str] | None = None) -> None:
                 "server.crt", cwd=work,
             )  # fmt: skip
             # the key first: a reader that sees the new certificate must also find its key
+            _private(work / "server.key")
             os.replace(work / "server.key", server_key())
             _private(server_key())
             os.replace(work / "server.crt", server_cert())
@@ -246,7 +281,7 @@ def ca_fingerprint() -> str | None:
 
 def server_names() -> list[str]:
     """The names in the current certificate (what the phone may use without a warning)."""
-    return clean_addresses([*addresses(), *ALWAYS])
+    return clean_addresses([*addresses(), *ALWAYS], enforce_limit=False)
 
 
 # --------------------------------------------------------------------------- listeners
@@ -260,8 +295,27 @@ def reload_live() -> None:
             log.error("tls: could not reload the certificate: %s", exc)
 
 
+def ca_has_name_constraints() -> bool:
+    """True when no CA exists yet or the existing CA carries Name Constraints."""
+    if not ca_cert().is_file() or not available():
+        return True
+    try:
+        text = _openssl("x509", "-noout", "-text", "-in", str(ca_cert()), cwd=tls_dir())
+    except TlsError:
+        return True
+    return "name constraints" in text.lower()
+
+
 def status() -> dict[str, Any]:
     ends = expires()
+    warning = (
+        None
+        if ca_has_name_constraints()
+        else (
+            "Existing private CA lacks Name Constraints; "
+            "regenerate /data/tls/ca.* to restrict scope."
+        )
+    )
     return {
         "enabled": bool(settings.https_listen_port) and server_cert().is_file(),
         "port": settings.https_public_port or settings.https_listen_port,
@@ -270,4 +324,5 @@ def status() -> dict[str, Any]:
         "expires": ends.isoformat() if ends else None,
         "fingerprint": ca_fingerprint(),
         "openssl": available(),
+        "ca_warning": warning,
     }

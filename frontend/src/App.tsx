@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { api, authEvents, Config, post, setThumbSizes } from "./api";
 import { DetailModal } from "./components/DetailModal";
 import { Gallery, type OpenImage } from "./components/Gallery";
@@ -9,14 +9,17 @@ import { DeleteWatcher } from "./deleteJobs";
 import { NoticeContext } from "./notice";
 import { href, navigate, useRoute } from "./router";
 import { loadSafePrefs, SafeContext, SafeMode, saveSafePrefs, syncSafeCookie } from "./safe";
-import { CharacterPage, Characters } from "./views/Characters";
-import { Collections } from "./views/Collections";
-import { Duplicates } from "./views/Duplicates";
-import { Processing } from "./views/Processing";
-import { SeriesList, SeriesPage } from "./views/Series";
-import { Settings } from "./views/Settings";
-import { SetupScreen } from "./views/Setup";
-import { Tags } from "./views/Tags";
+
+const Characters = lazy(() => import("./views/Characters").then((m) => ({ default: m.Characters })));
+const CharacterPage = lazy(() => import("./views/Characters").then((m) => ({ default: m.CharacterPage })));
+const Collections = lazy(() => import("./views/Collections").then((m) => ({ default: m.Collections })));
+const Duplicates = lazy(() => import("./views/Duplicates").then((m) => ({ default: m.Duplicates })));
+const Processing = lazy(() => import("./views/Processing").then((m) => ({ default: m.Processing })));
+const SeriesList = lazy(() => import("./views/Series").then((m) => ({ default: m.SeriesList })));
+const SeriesPage = lazy(() => import("./views/Series").then((m) => ({ default: m.SeriesPage })));
+const Settings = lazy(() => import("./views/Settings").then((m) => ({ default: m.Settings })));
+const SetupScreen = lazy(() => import("./views/Setup").then((m) => ({ default: m.SetupScreen })));
+const Tags = lazy(() => import("./views/Tags").then((m) => ({ default: m.Tags })));
 
 const NAV: Array<[string, string]> = [
   ["library", "Library"],
@@ -36,7 +39,13 @@ export default function App() {
   const [unauthorized, setUnauthorized] = useState(false);
   const [modal, setModal] = useState<{ id: number; ids: number[]; findSource?: boolean } | null>(null);
   const config = useQuery({ queryKey: ["config"], queryFn: () => api<Config>("/api/config"), staleTime: 60_000 });
-  const [safePrefs, setSafePrefs] = useState<{ enabled: boolean; style: "hide" | "blur" } | null>(null);
+  const [safeOverride, setSafeOverride] = useState<{ enabled: boolean; style: "hide" | "blur" } | null>(null);
+
+  const safePrefs = useMemo(() => {
+    if (safeOverride) return safeOverride;
+    if (!config.data) return { enabled: false, style: "hide" as const };
+    return loadSafePrefs({ enabled: config.data.safe_mode_default, style: config.data.safe_mode_style });
+  }, [safeOverride, config.data]);
 
   useEffect(() => {
     const onUnauthorized = () => setUnauthorized(true);
@@ -46,12 +55,8 @@ export default function App() {
   useEffect(() => {
     if (!config.data) return;
     setThumbSizes(config.data.thumb_size, config.data.preview_size);
-    if (safePrefs === null) {
-      const loaded = loadSafePrefs({ enabled: config.data.safe_mode_default, style: config.data.safe_mode_style });
-      setSafePrefs(loaded);
-      syncSafeCookie(loaded.enabled);
-    }
-  }, [config.data, safePrefs]);
+    syncSafeCookie(safePrefs.enabled);
+  }, [config.data, safePrefs.enabled]);
   useEffect(() => {
     if (!notice) return;
     const timer = window.setTimeout(() => setNotice(""), 6000);
@@ -60,12 +65,12 @@ export default function App() {
 
   const safe: SafeMode = useMemo(
     () => ({
-      enabled: safePrefs?.enabled ?? false,
-      style: safePrefs?.style ?? "hide",
+      enabled: safePrefs.enabled,
+      style: safePrefs.style,
       ceiling: config.data?.safe_rating_ceiling ?? "sensitive",
       set: (patch) => {
-        const next = { enabled: safePrefs?.enabled ?? false, style: safePrefs?.style ?? "hide", ...patch };
-        setSafePrefs(next);
+        const next = { enabled: safePrefs.enabled, style: safePrefs.style, ...patch };
+        setSafeOverride(next);
         saveSafePrefs(next);
       },
     }),
@@ -97,7 +102,11 @@ export default function App() {
     return <main className="center error">Not signed in at the reverse proxy.</main>;
   }
   if (cfg.library?.needs_setup) {
-    return <SetupScreen onDone={() => void qc.invalidateQueries()} />;
+    return (
+      <Suspense fallback={<main className="center muted">Loading…</main>}>
+        <SetupScreen onDone={() => void qc.invalidateQueries()} />
+      </Suspense>
+    );
   }
 
   return (
@@ -124,16 +133,18 @@ export default function App() {
             </label>
           </header>
           <LibraryBanner initial={cfg.library} />
-          {route.view === "library" && <Library query={route.params.get("q") ?? ""} onOpen={openImage} />}
-          {route.view === "characters" && <Characters tab={route.sub} onOpen={(id) => openImage(id)} />}
-          {route.view === "character" && <CharacterPage id={Number(route.sub)} onOpen={(id) => openImage(id)} />}
-          {route.view === "tags" && <Tags />}
-          {route.view === "collections" && <Collections id={route.sub} onOpen={openImage} />}
-          {route.view === "series" &&
-            (route.sub ? <SeriesPage key={route.sub} id={Number(route.sub)} onOpen={openImage} /> : <SeriesList />)}
-          {route.view === "duplicates" && <Duplicates tab={route.sub} onOpen={openImage} />}
-          {route.view === "processing" && <Processing />}
-          {route.view === "settings" && <Settings />}
+          <Suspense fallback={<main className="center muted">Loading…</main>}>
+            {route.view === "library" && <Library query={route.params.get("q") ?? ""} onOpen={openImage} />}
+            {route.view === "characters" && <Characters tab={route.sub} onOpen={(id) => openImage(id)} />}
+            {route.view === "character" && <CharacterPage key={route.sub} id={Number(route.sub)} onOpen={(id) => openImage(id)} />}
+            {route.view === "tags" && <Tags />}
+            {route.view === "collections" && <Collections id={route.sub} onOpen={openImage} />}
+            {route.view === "series" &&
+              (route.sub ? <SeriesPage key={route.sub} id={Number(route.sub)} onOpen={openImage} /> : <SeriesList />)}
+            {route.view === "duplicates" && <Duplicates tab={route.sub} onOpen={openImage} />}
+            {route.view === "processing" && <Processing />}
+            {route.view === "settings" && <Settings />}
+          </Suspense>
           <DeleteWatcher />
           {notice && (
             <div className="toast" role="status" onClick={() => setNotice("")}>

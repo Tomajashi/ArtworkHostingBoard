@@ -403,3 +403,37 @@ def test_the_setup_page_never_returns_the_password(client):
     lc.save({"kind": "smb", "host": "nas", "share": "art", "username": "me"}, "hunter22")
     body = client.get("/api/library/setup").text
     assert "hunter22" not in body and '"has_password":true' in body.replace(" ", "")
+
+
+def test_keeper_apply_and_stuck_probe_unmount(monkeypatch, tmp_path):
+    import threading
+
+    fake = FakeMounts(monkeypatch)
+    keeper = mountd.Keeper(settings.library_path)
+    lc.save({"kind": "smb", "host": "nas", "share": "art"}, "")
+
+    t = threading.Thread(target=lambda: (time.sleep(0.05), keeper.step()), daemon=True)
+    t.start()
+    status = keeper.apply(wait=5.0)
+    t.join(timeout=2.0)
+    assert status["state"] == "online" and fake.mounts == 1
+
+    # Stuck unmount inside probe cleanup must break instead of spinning forever.
+    monkeypatch.setattr(lc, "run_dir", lambda: tmp_path)
+    calls = {"mounts": 0}
+
+    def fake_mounts_at(_p):
+        calls["mounts"] += 1
+        return [] if calls["mounts"] == 1 else [("cifs", "//nas/art")]
+
+    monkeypatch.setattr(mountd, "mounts_at", fake_mounts_at)
+    unmount_calls = 0
+
+    def stuck_unmount(_p):
+        nonlocal unmount_calls
+        unmount_calls += 1
+
+    monkeypatch.setattr(mountd, "unmount", stuck_unmount)
+    monkeypatch.setattr(mountd.Mounter, "mount", lambda *_a: "mount failed")
+    res = keeper.test({"kind": "smb", "host": "nas", "share": "art"}, "")
+    assert res["ok"] is False and unmount_calls == 1
