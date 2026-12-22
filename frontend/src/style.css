@@ -562,6 +562,7 @@ nav { height: 100%; display: flex; gap: 22px; overflow-x: auto; scrollbar-width:
 .series-card .check { top: 6px; left: 6px; }
 .check.inline { position: static; flex: 0 0 auto; width: 20px; height: 20px; }
 .series-page.picked { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+.series-assign-bar .tag-input { width: min(260px, 100%); }
 .series-picker { user-select: none; -webkit-user-select: none; margin-bottom: 72px; } /* room above the selection bar */
 .series-pick { cursor: pointer; }
 .series-pick .check { left: auto; right: 8px; pointer-events: none; }

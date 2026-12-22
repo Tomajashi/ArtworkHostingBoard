@@ -1,8 +1,9 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { api, del, ImageItem, patch, post, previewUrl, put, ratingAbove, SeriesDetail, SeriesListPage, thumbUrl } from "../api";
+import { api, del, ImageItem, patch, post, pretty, previewUrl, put, ratingAbove, SeriesDetail, SeriesListPage, thumbUrl } from "../api";
 import { DeleteDialog } from "../components/DeleteDialog";
 import { FindSourcesButton } from "../components/SauceNao";
+import { TagInput } from "../components/TagInput";
 import { useNotice } from "../notice";
 import { noShiftTextSelect, useRangeSelect } from "../rangeSelect";
 import { href, navigate } from "../router";
@@ -25,6 +26,13 @@ function toggled(set: Set<number>, id: number): Set<number> {
 }
 
 const fileName = (image: ImageItem) => image.path?.split(/[\\/]/).pop() ?? `#${image.id}`;
+
+function parseCharacters(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
 
 /** `set` with every id in `ids` added (`on`) or taken out. */
 function setAll(set: Set<number>, ids: number[], on: boolean): Set<number> {
@@ -198,6 +206,8 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
   const [over, setOver] = useState<number | null>(null);
   const [picked, setPicked] = useState<Set<number>>(new Set()); // ticked pages
   const [deleting, setDeleting] = useState<number[] | null>(null);
+  const [seriesChar, setSeriesChar] = useState("");
+  const [pageChar, setPageChar] = useState("");
   const series = useQuery({ queryKey: key, queryFn: () => api<SeriesDetail>(`/api/series/${id}`) });
   const pickPage = useRangeSelect(series.data?.images.map((image) => image.id) ?? [], picked, setPicked);
 
@@ -258,6 +268,31 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
     },
     onError: (e) => notice(e.message),
   });
+  const assignCharacters = useMutation({
+    mutationFn: ({ characters, imageIds }: { characters: string[]; imageIds?: number[] }) =>
+      post<{ applied: number; images: number; characters: Array<{ id: number; name: string }> }>(
+        `/api/series/${id}/characters`,
+        { characters, ...(imageIds ? { image_ids: imageIds } : {}) },
+      ),
+    onSuccess: (r, { imageIds }) => {
+      if (imageIds) setPageChar("");
+      else setSeriesChar("");
+      for (const k of ["image", "search", "characters", "character", "tags"]) void qc.invalidateQueries({ queryKey: [k] });
+      const names = r.characters.map((c) => pretty(c.name)).join(", ");
+      const pages = r.images === 1 ? "1 page" : `${r.images} pages`;
+      notice(`Assigned ${names} to ${pages}.`);
+    },
+    onError: (e) => notice(e.message),
+  });
+  const submitSeriesCharacters = (raw: string) => {
+    const characters = parseCharacters(raw);
+    if (characters.length) assignCharacters.mutate({ characters });
+  };
+  const submitPageCharacters = (raw: string) => {
+    const characters = parseCharacters(raw);
+    const selectedIds = ids.filter((i) => picked.has(i));
+    if (characters.length && selectedIds.length) assignCharacters.mutate({ characters, imageIds: selectedIds });
+  };
 
   const d = series.data;
   if (!d) return <section className="content">{series.isError ? <p className="error">{series.error.message}</p> : <p className="muted">Loading…</p>}</section>;
@@ -325,6 +360,27 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
         </div>
       </div>
       {d.size < 2 && <p className="muted">Fewer than two pictures are left, so this series no longer shows on its pictures.</p>}
+      {d.size > 0 && (
+        <div className="toolbar series-assign-bar">
+          <span className="muted">Assign characters:</span>
+          <TagInput
+            value={seriesChar}
+            onChange={setSeriesChar}
+            onSubmit={submitSeriesCharacters}
+            single
+            category="character"
+            placeholder="character name (or comma-separated)…"
+            ariaLabel="Assign character to series"
+          />
+          <button
+            className="primary"
+            disabled={!parseCharacters(seriesChar).length || assignCharacters.isPending}
+            onClick={() => submitSeriesCharacters(seriesChar)}
+          >
+            Assign to all {d.size} {d.size === 1 ? "page" : "pages"}
+          </button>
+        </div>
+      )}
 
       {selecting && (
         <>
@@ -401,6 +457,23 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
           )}
           <button className="link" disabled={!picked.size} onClick={() => setPicked(new Set())}>
             Clear
+          </button>
+          <span className="sep" />
+          <TagInput
+            value={pageChar}
+            onChange={setPageChar}
+            onSubmit={submitPageCharacters}
+            single
+            category="character"
+            placeholder="assign character…"
+            ariaLabel="Assign character to selected pages"
+          />
+          <button
+            className="primary"
+            disabled={!picked.size || !parseCharacters(pageChar).length || assignCharacters.isPending}
+            onClick={() => submitPageCharacters(pageChar)}
+          >
+            Assign {picked.size}
           </button>
           <span className="sep" />
           <button
@@ -535,6 +608,7 @@ export function SeriesList() {
   const [sort, setSort] = useState("pages");
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [deleting, setDeleting] = useState<number[] | null>(null);
+  const [bulkChar, setBulkChar] = useState("");
   useEffect(() => setSelected(new Set()), [debouncedQ]);
   const refresh = () => {
     setSelected(new Set());
@@ -558,6 +632,24 @@ export function SeriesList() {
     onSuccess: (r) => (r.image_ids.length ? setDeleting(r.image_ids) : notice("Those series have no pictures left.")),
     onError: (e) => notice(e.message),
   });
+  const bulkAssignCharacters = useMutation({
+    mutationFn: ({ seriesIds, characters }: { seriesIds: number[]; characters: string[] }) =>
+      post<{ applied: number; images: number; series: number; characters: Array<{ id: number; name: string }> }>(
+        "/api/series/bulk/characters",
+        { series_ids: seriesIds, characters },
+      ),
+    onSuccess: (r) => {
+      setBulkChar("");
+      for (const k of ["image", "search", "characters", "character", "tags"]) void qc.invalidateQueries({ queryKey: [k] });
+      const names = r.characters.map((c) => pretty(c.name)).join(", ");
+      notice(`Assigned ${names} to ${r.images} picture(s) across ${r.series} series.`);
+    },
+    onError: (e) => notice(e.message),
+  });
+  const submitBulkCharacters = (raw: string) => {
+    const characters = parseCharacters(raw);
+    if (characters.length && selected.size) bulkAssignCharacters.mutate({ seriesIds: [...selected], characters });
+  };
   const list = useInfiniteQuery({
     queryKey: ["series-list", debouncedQ, sort],
     queryFn: ({ pageParam, signal }) =>
@@ -664,6 +756,23 @@ export function SeriesList() {
           )}
           <button className="link" onClick={() => setSelected(new Set())}>
             Clear
+          </button>
+          <span className="sep" />
+          <TagInput
+            value={bulkChar}
+            onChange={setBulkChar}
+            onSubmit={submitBulkCharacters}
+            single
+            category="character"
+            placeholder="assign character…"
+            ariaLabel="Assign character to selected series"
+          />
+          <button
+            className="primary"
+            disabled={!parseCharacters(bulkChar).length || bulkAssignCharacters.isPending}
+            onClick={() => submitBulkCharacters(bulkChar)}
+          >
+            Assign
           </button>
           <span className="sep" />
           <button

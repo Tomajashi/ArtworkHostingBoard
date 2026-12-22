@@ -26,6 +26,18 @@ async function shelf(page: Page, state: MockState) {
       json({ id: 5, title: "Chapter one", kind: "auto", custom_order: false, size: 3, images: [3, 1, 2].map((i) => item(i)), removed: [] }),
     ),
   );
+  await page.route(/\/api\/series\/bulk\/characters$/, (route) => {
+    const body = route.request().postDataJSON() as { series_ids: number[]; characters: string[] };
+    state.calls.push({ method: "POST", path: "/api/series/bulk/characters", body });
+    return route.fulfill(
+      json({
+        applied: 5 * body.characters.length,
+        images: 5,
+        series: body.series_ids.length,
+        characters: body.characters.map((name, idx) => ({ id: 200 + idx, name: name.toLowerCase().replaceAll(" ", "_") })),
+      }),
+    );
+  });
 }
 
 test("the Series tab lists every series with its cover and page count, and opens one", async ({ page }) => {
@@ -68,4 +80,20 @@ test("library cards show which page of a series a picture is", async ({ page }) 
   await expect(cards.first().locator(".series-badge")).toHaveText("📑 2/3");
   await expect(cards.first().locator(".series-badge")).toHaveAttribute("title", "Chapter one · page 2 of 3");
   await expect(cards.nth(1).locator(".series-badge")).toHaveCount(0);
+});
+
+test("bulk assign characters to multiple selected series from the Series tab", async ({ page }) => {
+  const state = await mockApi(page);
+  await shelf(page, state);
+  await page.goto("/#/series");
+  await page.getByRole("checkbox", { name: "Select series Chapter one" }).click();
+  await page.getByRole("checkbox", { name: "Select series Holiday post" }).click();
+  const bar = page.getByRole("toolbar", { name: "Series actions" });
+  await bar.getByRole("combobox", { name: "Assign character to selected series" }).fill("Alice");
+  await bar.getByRole("button", { name: "Assign", exact: true }).click();
+  await expect(page.getByRole("status")).toContainText("Assigned alice to 5 picture(s) across 2 series.");
+  expect(state.calls.find((c) => c.path === "/api/series/bulk/characters")?.body).toEqual({
+    series_ids: [5, 9],
+    characters: ["Alice"],
+  });
 });
