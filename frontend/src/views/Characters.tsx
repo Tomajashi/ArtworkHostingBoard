@@ -752,7 +752,9 @@ export function CharacterPage({ id, onOpen }: { id: number; onOpen: (id: number)
 
 // --------------------------------------------------------------------------- a character's pictures
 
-type CharacterPicture = { image: ImageItem; source: string; people: number };
+type VerifiedFilter = "all" | "verified" | "unverified";
+type PictureSort = "newest" | "oldest" | "confidence_desc" | "confidence_asc";
+type CharacterPicture = { image: ImageItem; source: string; people: number; verified?: boolean; confidence?: number };
 type PicturePage = { total: number; offset: number; items: CharacterPicture[] };
 const PICTURE_PAGE = 60;
 const SOURCE_LABEL: Record<string, string> = {
@@ -763,25 +765,40 @@ const SOURCE_LABEL: Record<string, string> = {
   import: "imported",
 };
 
-/** Every picture of a character: open one, or move / remove one or a selection. */
+/** Every picture of a character: open one, verify, or move / remove one or a selection. */
 function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onOpen: (id: number) => void }) {
   const qc = useQueryClient();
   const notice = useNotice();
   const safe = useSafeMode();
+  const [verifiedFilter, setVerifiedFilter] = useState<VerifiedFilter>("all");
+  const [sort, setSort] = useState<PictureSort>("newest");
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [target, setTarget] = useState("");
   const [deleting, setDeleting] = useState<number[] | null>(null);
   const [focusMove, setFocusMove] = useState(0); // bumping it re-mounts and focuses the input
-  const key = ["character", id, "pictures"];
+  const key = ["character", id, "pictures", verifiedFilter, sort] as const;
   const pictures = useInfiniteQuery({
     queryKey: key,
-    queryFn: ({ pageParam }) => api<PicturePage>(`/api/characters/${id}/images?limit=${PICTURE_PAGE}&offset=${pageParam}`),
+    queryFn: ({ pageParam, signal }) =>
+      api<PicturePage>(
+        `/api/characters/${id}/images?limit=${PICTURE_PAGE}&offset=${pageParam}&verified=${verifiedFilter}&sort=${sort}`,
+        { signal },
+      ),
     initialPageParam: 0,
     getNextPageParam: (page) => (page.offset + page.items.length < page.total ? page.offset + page.items.length : undefined),
   });
   const items = pictures.data?.pages.flatMap((p) => p.items) ?? [];
   const total = pictures.data?.pages[0]?.total ?? 0;
   const shown = items.filter((p) => !(safe.enabled && safe.style === "hide" && ratingAbove(p.image.rating, safe.ceiling)));
+
+  const changeFilter = (next: VerifiedFilter) => {
+    setVerifiedFilter(next);
+    setSelected(new Set());
+  };
+  const changeSort = (next: PictureSort) => {
+    setSort(next);
+    setSelected(new Set());
+  };
 
   const move = useMutation({
     mutationFn: ({ ids, to }: { ids: number[]; to: string | null }) =>
@@ -794,6 +811,35 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
       setTarget("");
       const what = r.moved === 1 ? "1 picture" : `${r.moved} pictures`;
       notice(r.to ? `Moved ${what} to ${pretty(r.to.name)}.` : `Removed ${what} from ${name}.`);
+    },
+    onError: (e) => notice(e.message),
+  });
+
+  const verify = useMutation({
+    mutationFn: (ids: number[]) => post<{ verified: number }>(`/api/characters/${id}/images/verify`, { image_ids: ids }),
+    onSuccess: (r, ids) => {
+      if (verifiedFilter === "unverified") {
+        dropPictures(ids);
+      } else {
+        const done = new Set(ids);
+        qc.setQueryData<InfiniteData<PicturePage>>(key, (data) => {
+          if (!data) return data;
+          return {
+            ...data,
+            pages: data.pages.map((p) => ({
+              ...p,
+              items: p.items.map((item) =>
+                done.has(item.image.id) ? { ...item, verified: true, source: "manual", confidence: 1 } : item,
+              ),
+            })),
+          };
+        });
+        setSelected(new Set());
+        void qc.invalidateQueries({ queryKey: ["character", id] });
+        void qc.invalidateQueries({ queryKey: ["image"] });
+      }
+      const what = r.verified === 1 ? "1 picture" : `${r.verified} pictures`;
+      notice(`Verified ${what} as ${name}.`);
     },
     onError: (e) => notice(e.message),
   });
@@ -815,6 +861,9 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
 
   const pick = useRangeSelect(shown.map((p) => p.image.id), selected, setSelected);
   const ids = [...selected];
+  const unverifiedSelected = shown
+    .filter((p) => selected.has(p.image.id) && !(p.verified ?? p.source === "manual"))
+    .map((p) => p.image.id);
   const moveTo = (to: string) => {
     if (to.trim() && ids.length) move.mutate({ ids, to: to.trim() });
   };
@@ -825,16 +874,68 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
         <div>
           <h2>Pictures ({total.toLocaleString()})</h2>
           <p className="muted">
-            Click a picture to open it. Tick pictures (or Ctrl-click; Shift-click ticks everything in between) to move them to another character or remove them from {name}.
+            Click a picture to open it. Tick pictures (or Ctrl-click; Shift-click ticks everything in between) to verify, move them to another character, or remove them from {name}.
           </p>
         </div>
       </div>
-      {!pictures.isLoading && !items.length && <p className="muted">No pictures are tagged as {name} yet.</p>}
+      <div className="toolbar character-pictures-toolbar">
+        <div className="segmented" role="group" aria-label="Verification filter">
+          <button
+            type="button"
+            className={verifiedFilter === "all" ? "on" : ""}
+            aria-pressed={verifiedFilter === "all"}
+            onClick={() => changeFilter("all")}
+          >
+            All
+          </button>
+          <button
+            type="button"
+            className={verifiedFilter === "verified" ? "on" : ""}
+            aria-pressed={verifiedFilter === "verified"}
+            onClick={() => changeFilter("verified")}
+          >
+            Verified
+          </button>
+          <button
+            type="button"
+            className={verifiedFilter === "unverified" ? "on" : ""}
+            aria-pressed={verifiedFilter === "unverified"}
+            onClick={() => changeFilter("unverified")}
+          >
+            Unverified
+          </button>
+        </div>
+        <span className="spacer" />
+        <label className="muted sort-control">
+          Sort{" "}
+          <select
+            aria-label="Sort pictures"
+            value={sort}
+            onChange={(e) => changeSort(e.target.value as PictureSort)}
+          >
+            <option value="newest">Newest first</option>
+            <option value="oldest">Oldest first</option>
+            <option value="confidence_desc">Highest confidence</option>
+            <option value="confidence_asc">Lowest confidence</option>
+          </select>
+        </label>
+      </div>
+      {!pictures.isLoading && !items.length && (
+        <p className="muted">
+          {verifiedFilter === "verified"
+            ? `No manually verified pictures of ${name} yet.`
+            : verifiedFilter === "unverified"
+              ? `Every picture of ${name} has been manually verified.`
+              : `No pictures are tagged as ${name} yet.`}
+        </p>
+      )}
       <div className="simple-grid character-pictures" onMouseDown={noShiftTextSelect}>
-        {shown.map(({ image, source, people }) => {
+        {shown.map(({ image, source, people, verified, confidence }) => {
           const on = selected.has(image.id);
+          const isVerified = verified ?? source === "manual";
           const hidden = safe.enabled && ratingAbove(image.rating, safe.ceiling);
           const hideImg = hidden && safe.style === "hide";
+          const confLabel = confidence != null ? ` · ${Math.round(confidence * 100)}%` : "";
           return (
             <div className={`art-card char-pic${on ? " selected" : ""}`} key={image.id} data-testid="character-picture">
               <button
@@ -858,10 +959,28 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
                 {on ? "✓" : ""}
               </button>
               <span className="image-meta">
-                <span>{SOURCE_LABEL[source] ?? source}</span>
+                {isVerified ? (
+                  <span className="verified-tag">✓ Verified</span>
+                ) : (
+                  <span>
+                    {SOURCE_LABEL[source] ?? source}
+                    {confLabel}
+                  </span>
+                )}
                 <span>{people ? `👤${people}` : ""}</span>
               </span>
               <div className="char-pic-actions">
+                {!isVerified && (
+                  <button
+                    className="secondary verify"
+                    title={`Mark ${name} as manually verified on this picture`}
+                    aria-label={`Verify picture ${image.id} as ${name}`}
+                    disabled={verify.isPending}
+                    onClick={() => verify.mutate([image.id])}
+                  >
+                    ✓
+                  </button>
+                )}
                 <button
                   className="secondary"
                   onClick={() => {
@@ -899,6 +1018,18 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
           <button className="link" onClick={() => setSelected(new Set())}>
             Clear
           </button>
+          {unverifiedSelected.length > 0 && (
+            <>
+              <span className="sep" />
+              <button
+                className="primary"
+                disabled={verify.isPending}
+                onClick={() => verify.mutate(unverifiedSelected)}
+              >
+                ✓ Verify {unverifiedSelected.length}
+              </button>
+            </>
+          )}
           <span className="sep" />
           <TagInput
             key={focusMove}

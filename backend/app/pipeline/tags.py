@@ -694,17 +694,22 @@ def sync_character_tags(session: Session, image_id: int) -> int:
     Returns the number of links added.
     """
     rows = {
-        int(tag_id): (source, status)
-        for tag_id, source, status in session.execute(
-            select(ImageTag.tag_id, ImageTag.source, ImageTag.status).where(
+        int(tag_id): (source, status, confidence)
+        for tag_id, source, status, confidence in session.execute(
+            select(ImageTag.tag_id, ImageTag.source, ImageTag.status, ImageTag.confidence).where(
                 ImageTag.image_id == image_id
             )
         ).all()
     }
 
-    wanted: dict[int, tuple[TagStatus, TagSource]] = {}
-    for tag_id, status, source in session.execute(
-        select(Detection.character_tag_id, Detection.status, Detection.source).where(
+    wanted: dict[int, tuple[TagStatus, TagSource, float]] = {}
+    for tag_id, status, source, det_confidence in session.execute(
+        select(
+            Detection.character_tag_id,
+            Detection.status,
+            Detection.source,
+            Detection.confidence,
+        ).where(
             Detection.image_id == image_id,
             Detection.character_tag_id.is_not(None),
             Detection.status.in_([DetectionStatus.confirmed, DetectionStatus.suggested]),
@@ -714,13 +719,22 @@ def sync_character_tags(session: Session, image_id: int) -> int:
             TagStatus.confirmed if status == DetectionStatus.confirmed else TagStatus.suggested
         )
         link_source = TagSource.knn if source == TagSource.knn else TagSource.cluster
+        conf = (
+            round(float(det_confidence), 4)
+            if det_confidence is not None and det_confidence > 0
+            else (1.0 if tag_status == TagStatus.confirmed else 0.5)
+        )
         current = wanted.get(int(tag_id))
-        if current is None or tag_status == TagStatus.confirmed:
-            wanted[int(tag_id)] = (tag_status, link_source)
+        if (
+            current is None
+            or (tag_status == TagStatus.confirmed and current[0] != TagStatus.confirmed)
+            or (tag_status == current[0] and conf > current[2])
+        ):
+            wanted[int(tag_id)] = (tag_status, link_source, conf)
 
     derived = (TagSource.cluster, TagSource.knn)
     added = 0
-    for tag_id, (status, source) in wanted.items():
+    for tag_id, (status, source, conf) in wanted.items():
         existing = rows.get(tag_id)
         if existing is None:
             inserted = _insert_links(
@@ -731,7 +745,7 @@ def sync_character_tags(session: Session, image_id: int) -> int:
                         "tag_id": tag_id,
                         "source": source,
                         "status": status,
-                        "confidence": 1.0 if status == TagStatus.confirmed else 0.5,
+                        "confidence": conf,
                     }
                 ],
             )
@@ -739,18 +753,19 @@ def sync_character_tags(session: Session, image_id: int) -> int:
             added += len(inserted)
         elif existing[1] == TagStatus.rejected:
             continue  # the human said "not on this image"
-        elif existing[0] in derived and existing[1] != status:
+        elif existing[0] in derived and (existing[1] != status or existing[2] != conf):
             session.execute(
                 update(ImageTag)
                 .where(ImageTag.image_id == image_id, ImageTag.tag_id == tag_id)
-                .values(status=status, source=source)
+                .values(status=status, source=source, confidence=conf)
             )
-            bump_counts(session, [tag_id], -1, status=existing[1])
-            bump_counts(session, [tag_id], 1, status=status)
+            if existing[1] != status:
+                bump_counts(session, [tag_id], -1, status=existing[1])
+                bump_counts(session, [tag_id], 1, status=status)
 
     stale = [
         tag_id
-        for tag_id, (source, status) in rows.items()
+        for tag_id, (source, status, _conf) in rows.items()
         if source in derived and status != TagStatus.rejected and tag_id not in wanted
     ]
     if stale:

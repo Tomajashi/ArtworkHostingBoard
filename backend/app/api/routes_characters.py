@@ -12,7 +12,7 @@ import logging
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from ..db import get_session
@@ -48,6 +48,7 @@ from .schemas import (
     NameClusterInput,
     ReviewDecision,
     SplitInput,
+    VerifyImagesInput,
 )
 
 log = logging.getLogger(__name__)
@@ -391,12 +392,10 @@ def detection_decision(session: Db, detection_id: int, payload: ReviewDecision):
             tag = session.get(Tag, detection.character_tag_id)
         if tag is None:
             raise HTTPException(status_code=400, detail="accept needs a character (tag or name)")
-        changed_character = detection.character_tag_id != tag.id
         detection.character_tag_id = tag.id
         detection.status = DetectionStatus.confirmed
         detection.confidence = 1.0
-        if changed_character or payload.tag is not None or payload.name:
-            detection.source = TagSource.manual
+        detection.source = TagSource.manual
         current = session.get(Cluster, detection.cluster_id) if detection.cluster_id else None
         if current is None or current.named_tag_id != tag.id:
             # file it with the character so it becomes a kNN sample for future matches
@@ -940,46 +939,153 @@ def character_images(
     tag_id: int,
     limit: Annotated[int, Query(ge=1, le=500)] = 120,
     offset: Annotated[int, Query(ge=0)] = 0,
+    verified: Annotated[str, Query(description="all|verified|unverified")] = "all",
+    sort: Annotated[str, Query(description="newest|oldest|confidence_desc|confidence_asc")] = (
+        "newest"
+    ),
 ):
-    """Every picture tagged as this character (what search shows), newest first."""
+    """Every picture tagged as this character, with optional verification filter and sort."""
+    if verified not in ("all", "verified", "unverified"):
+        raise HTTPException(status_code=400, detail=f"unknown verified filter {verified!r}")
+    if sort not in ("newest", "oldest", "confidence_desc", "confidence_asc"):
+        raise HTTPException(status_code=400, detail=f"unknown sort {sort!r}")
     get_character_or_404(session, tag_id)
+
+    det_stats = (
+        select(
+            Detection.image_id.label("image_id"),
+            func.count().label("people"),
+            func.max(
+                case(
+                    (Detection.status == DetectionStatus.confirmed, Detection.confidence),
+                    else_=None,
+                )
+            ).label("det_confidence"),
+            func.max(
+                case(
+                    (
+                        (Detection.status == DetectionStatus.confirmed)
+                        & (Detection.source == TagSource.manual),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ).label("has_manual_det"),
+        )
+        .where(Detection.character_tag_id == tag_id)
+        .group_by(Detection.image_id)
+        .subquery()
+    )
+
+    is_verified_expr = (ImageTag.source == TagSource.manual) | (
+        func.coalesce(det_stats.c.has_manual_det, 0) == 1
+    )
+    confidence_expr = case(
+        (is_verified_expr, 1.0),
+        (
+            ImageTag.source.in_([TagSource.knn, TagSource.cluster]),
+            func.coalesce(det_stats.c.det_confidence, ImageTag.confidence, 0.0),
+        ),
+        (
+            det_stats.c.det_confidence.is_not(None)
+            & (det_stats.c.det_confidence > func.coalesce(ImageTag.confidence, 0.0)),
+            det_stats.c.det_confidence,
+        ),
+        else_=func.coalesce(ImageTag.confidence, 0.0),
+    )
+
     linked = (
-        select(ImageTag.image_id, ImageTag.source)
+        select(
+            ImageTag.image_id.label("image_id"),
+            ImageTag.source.label("source"),
+            func.coalesce(det_stats.c.people, 0).label("people"),
+            is_verified_expr.label("verified"),
+            confidence_expr.label("confidence"),
+        )
         .join(Image, Image.id == ImageTag.image_id)
+        .outerjoin(det_stats, det_stats.c.image_id == ImageTag.image_id)
         .where(
             ImageTag.tag_id == tag_id,
             ImageTag.status == TagStatus.confirmed,
             Image.trashed_at.is_(None),
         )
     )
+    if verified == "verified":
+        linked = linked.where(is_verified_expr)
+    elif verified == "unverified":
+        linked = linked.where(~is_verified_expr)
+
     total = session.execute(select(func.count()).select_from(linked.subquery())).scalar_one()
-    rows = session.execute(
-        linked.order_by(ImageTag.image_id.desc()).limit(limit).offset(offset)
-    ).all()
+
+    if sort == "oldest":
+        order_cols = (ImageTag.image_id.asc(),)
+    elif sort == "confidence_desc":
+        order_cols = (confidence_expr.desc(), ImageTag.image_id.desc())
+    elif sort == "confidence_asc":
+        order_cols = (confidence_expr.asc(), ImageTag.image_id.desc())
+    else:
+        order_cols = (ImageTag.image_id.desc(),)
+
+    rows = session.execute(linked.order_by(*order_cols).limit(limit).offset(offset)).all()
     ids = [int(r.image_id) for r in rows]
-    images = {
-        i.id: i
-        for i in session.execute(
-            select(Image).where(Image.id.in_(ids)).options(selectinload(Image.paths))
-        ).scalars()
-    }
-    people: dict[int, int] = dict(
-        session.execute(
-            select(Detection.image_id, func.count())
-            .where(Detection.image_id.in_(ids), Detection.character_tag_id == tag_id)
-            .group_by(Detection.image_id)
-        ).all()
+    images = (
+        {
+            i.id: i
+            for i in session.execute(
+                select(Image).where(Image.id.in_(ids)).options(selectinload(Image.paths))
+            ).scalars()
+        }
+        if ids
+        else {}
     )
     items = [
         {
-            "image": image_out(images[image_id]),
-            "source": source.value if hasattr(source, "value") else str(source),
-            "people": int(people.get(image_id, 0)),
+            "image": image_out(images[int(r.image_id)]),
+            "source": r.source.value if hasattr(r.source, "value") else str(r.source),
+            "people": int(r.people or 0),
+            "verified": bool(r.verified),
+            "confidence": round(float(r.confidence or 0.0), 4),
         }
-        for image_id, source in ((int(r.image_id), r.source) for r in rows)
-        if image_id in images
+        for r in rows
+        if int(r.image_id) in images
     ]
     return {"total": int(total), "offset": offset, "items": items}
+
+
+@router.post("/api/characters/{tag_id}/images/verify")
+def verify_character_images(session: Db, tag_id: int, payload: VerifyImagesInput):
+    """Mark tagged pictures of this character as manually verified."""
+    get_character_or_404(session, tag_id)
+    matched_ids = list(
+        session.execute(
+            select(ImageTag.image_id).where(
+                ImageTag.image_id.in_(payload.image_ids),
+                ImageTag.tag_id == tag_id,
+                ImageTag.status == TagStatus.confirmed,
+            )
+        ).scalars()
+    )
+    if matched_ids:
+        session.execute(
+            update(ImageTag)
+            .where(
+                ImageTag.image_id.in_(matched_ids),
+                ImageTag.tag_id == tag_id,
+                ImageTag.status == TagStatus.confirmed,
+            )
+            .values(source=TagSource.manual, confidence=1.0)
+        )
+        session.execute(
+            update(Detection)
+            .where(
+                Detection.image_id.in_(matched_ids),
+                Detection.character_tag_id == tag_id,
+                Detection.status == DetectionStatus.confirmed,
+            )
+            .values(source=TagSource.manual, confidence=1.0)
+        )
+        session.commit()
+    return {"verified": len(matched_ids)}
 
 
 @router.post("/api/characters/{tag_id}/images/move")

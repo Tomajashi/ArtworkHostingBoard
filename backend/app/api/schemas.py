@@ -259,6 +259,12 @@ class MoveImagesInput(BaseModel):
     name: str | None = None  # ... or to a (possibly new) character by name
 
 
+class VerifyImagesInput(BaseModel):
+    """Mark pictures of a character as manually verified."""
+
+    image_ids: list[int] = Field(min_length=1, max_length=2000)
+
+
 # --------------------------------------------------------------------------- jobs / system
 
 
