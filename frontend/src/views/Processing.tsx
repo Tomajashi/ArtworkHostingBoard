@@ -48,6 +48,7 @@ const ACTIONS: Array<[string, string, string]> = [
   ["/api/backfill?outdated=true", "Re-run outdated", "After switching a model"],
   ["/api/cluster", "Cluster characters", "Group new crops for the inbox"],
   ["/api/characters/calibrate", "Calibrate thresholds", "From your confirmed characters"],
+  ["/api/characters/prune-missing", "Prune missing characters", "Remove character tags not present on detected images"],
   ["/api/tags/rethreshold", "Re-apply thresholds", "WD14 tags from stored scores"],
   ["/api/rules/apply", "Import artists", "Folder rules + sidecars + metadata"],
   ["/api/dedup", "Group duplicates", "Near-duplicate versions"],
@@ -131,7 +132,22 @@ export function Processing() {
       )}
       <div className="action-grid">
         {ACTIONS.map(([path, label, hint]) => (
-          <button key={path} className="action" disabled={run.isPending} onClick={() => run.mutate(async () => { await post(path); notice(`${label}: queued.`); })}>
+          <button
+            key={path}
+            className="action"
+            disabled={run.isPending}
+            onClick={() =>
+              run.mutate(async () => {
+                if (path === "/api/characters/prune-missing") {
+                  const r = await post<{ tags_removed: number; images_affected: number }>(path, { dry_run: false });
+                  notice(`Removed ${r.tags_removed} non-present character tag(s) from ${r.images_affected} image(s).`);
+                  return;
+                }
+                await post(path);
+                notice(`${label}: queued.`);
+              })
+            }
+          >
             <b>{label}</b>
             <small>{hint}</small>
           </button>

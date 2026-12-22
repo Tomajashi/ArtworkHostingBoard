@@ -218,3 +218,47 @@ test("character pictures can be filtered by verified status and sorted by confid
   await expect(page.getByRole("heading", { name: "Pictures (2)" })).toBeVisible();
   await expect(pictures).toHaveCount(2);
 });
+
+test("Check missing characters modal previews and removes non-present character tags", async ({ page }) => {
+  const state = await mockApi(page);
+  await page.route(/\/api\/characters\?/, (route) =>
+    route.fulfill({ contentType: "application/json", body: JSON.stringify({ total: 1, offset: 0, items: [{ id: 7, name: "alice", display_name: null, count: 5, series: null, sample_image_ids: [1] }] }) }),
+  );
+  await page.route(/\/api\/characters\/prune-missing$/, (route) => {
+    const body = route.request().postDataJSON() as { dry_run: boolean; include_unassigned: boolean };
+    state.calls.push({ method: "POST", path: "/api/characters/prune-missing", body });
+    const count = body.include_unassigned ? 5 : 2;
+    return route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        dry_run: body.dry_run,
+        images_checked: 20,
+        images_affected: count,
+        tags_removed: count,
+        reasons: {
+          no_people: 1,
+          other_characters_only: 1,
+          stale_derived: 0,
+          no_matching_detection: body.include_unassigned ? 3 : 0,
+        },
+        samples: [{ image_id: 1, tag_id: 7, character: "alice", source: "wd14", reason: "no_people" }],
+      }),
+    });
+  });
+
+  await page.goto("/#/characters/named");
+  await page.getByRole("button", { name: "Check missing characters…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Check missing characters" });
+  await expect(dialog).toContainText("found 2 character tag(s)");
+
+  await dialog.getByRole("checkbox").check();
+  await expect(dialog).toContainText("found 5 character tag(s)");
+
+  await dialog.getByRole("button", { name: "Remove 5 character tag(s)" }).click();
+  await expect(page.getByRole("status")).toContainText("Removed 5 non-present character tag(s) from 5 image(s).");
+  await expect(dialog).toBeHidden();
+  expect(state.calls.filter((c) => c.path === "/api/characters/prune-missing").at(-1)?.body).toEqual({
+    dry_run: false,
+    include_unassigned: true,
+  });
+});

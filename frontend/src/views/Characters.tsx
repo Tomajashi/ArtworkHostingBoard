@@ -82,7 +82,7 @@ export function Characters({ tab, onOpen }: { tab: string; onOpen: (id: number) 
       {current === "inbox" && <ClusterList state="new" onOpen={onOpen} />}
       {current === "ignored" && <ClusterList state="ignored" onOpen={onOpen} />}
       {current === "review" && <ReviewQueue onOpen={onOpen} />}
-      {current === "named" && <CharacterList />}
+      {current === "named" && <CharacterList onOpen={onOpen} />}
     </section>
   );
 }
@@ -566,9 +566,141 @@ function ReviewCard({
 
 // --------------------------------------------------------------------------- characters
 
-function CharacterList() {
+type PruneResult = {
+  dry_run: boolean;
+  images_checked: number;
+  images_affected: number;
+  tags_removed: number;
+  reasons: {
+    no_people: number;
+    other_characters_only: number;
+    stale_derived: number;
+    no_matching_detection: number;
+  };
+  samples: Array<{ image_id: number; tag_id: number; character: string; source: string; reason: string }>;
+};
+
+const PRUNE_REASON_LABEL: Record<string, string> = {
+  no_people: "no people detected",
+  other_characters_only: "all people confirmed as other characters",
+  stale_derived: "stale face match",
+  no_matching_detection: "no matching face detection",
+};
+
+function PruneMissingModal({ onClose, onOpen }: { onClose: () => void; onOpen: (id: number) => void }) {
+  const notice = useNotice();
+  const invalidate = useInvalidate();
+  const [includeUnassigned, setIncludeUnassigned] = useState(false);
+  const dialogRef = useRef<HTMLElement>(null);
+  useModalFocusTrap(dialogRef, onClose);
+  const preview = useQuery({
+    queryKey: ["prune-missing-preview", includeUnassigned],
+    queryFn: () =>
+      post<PruneResult>("/api/characters/prune-missing", {
+        dry_run: true,
+        include_unassigned: includeUnassigned,
+      }),
+  });
+  const apply = useMutation({
+    mutationFn: () =>
+      post<PruneResult>("/api/characters/prune-missing", {
+        dry_run: false,
+        include_unassigned: includeUnassigned,
+      }),
+    onSuccess: (r) => {
+      invalidate();
+      notice(`Removed ${r.tags_removed} non-present character tag(s) from ${r.images_affected} image(s).`);
+      onClose();
+    },
+    onError: (e) => notice(e.message),
+  });
+  const data = preview.data;
+  return (
+    <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      <section className="panel-modal" ref={dialogRef} role="dialog" aria-modal="true" aria-label="Check missing characters">
+        <button className="modal-close" onClick={onClose} aria-label="Close">
+          ×
+        </button>
+        <h2>Check missing characters</h2>
+        <p className="muted">
+          Scans detected images for non-manual character tags where the character is not present on the image, and removes them (remembered so WD14 won&apos;t re-apply them). Manually verified tags are never touched.
+        </p>
+        <label className="muted" style={{ display: "flex", gap: 8, alignItems: "center", margin: "10px 0" }}>
+          <input
+            type="checkbox"
+            checked={includeUnassigned}
+            onChange={(e) => setIncludeUnassigned(e.target.checked)}
+          />
+          Also remove unverified character tags when unassigned people exist on the image
+        </label>
+        {preview.isLoading && <p className="muted">Checking images…</p>}
+        {preview.isError && <p className="error">{preview.error.message}</p>}
+        {data && (
+          <>
+            <p>
+              Checked <b>{data.images_checked.toLocaleString()}</b> detected image(s):{" "}
+              {data.tags_removed > 0 ? (
+                <>
+                  found <b>{data.tags_removed.toLocaleString()}</b> character tag(s) to remove across{" "}
+                  <b>{data.images_affected.toLocaleString()}</b> image(s).
+                </>
+              ) : (
+                <span className="ok">no non-present character tags found.</span>
+              )}
+            </p>
+            {data.tags_removed > 0 && (
+              <p className="muted">
+                {Object.entries(data.reasons)
+                  .filter(([, count]) => count > 0)
+                  .map(([key, count]) => `${PRUNE_REASON_LABEL[key] ?? key}: ${count.toLocaleString()}`)
+                  .join(" · ")}
+              </p>
+            )}
+            {data.samples.length > 0 && (
+              <div className="list-rows" style={{ maxHeight: 260, overflowY: "auto", margin: "10px 0" }}>
+                {data.samples.map((s) => (
+                  <div className="list-row" key={`${s.image_id}-${s.tag_id}`}>
+                    <button
+                      type="button"
+                      className="link"
+                      onClick={() => {
+                        onClose();
+                        onOpen(s.image_id);
+                      }}
+                    >
+                      Image #{s.image_id}
+                    </button>
+                    <b>{pretty(s.character)}</b>
+                    <span className="muted">{PRUNE_REASON_LABEL[s.reason] ?? s.reason}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+        <div className="button-row" style={{ marginTop: 14 }}>
+          <button
+            className="primary"
+            disabled={!data || data.tags_removed === 0 || apply.isPending}
+            onClick={() => apply.mutate()}
+          >
+            {apply.isPending
+              ? "Removing…"
+              : `Remove ${data?.tags_removed.toLocaleString() ?? 0} character tag(s)`}
+          </button>
+          <button className="secondary" onClick={onClose}>
+            Close
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function CharacterList({ onOpen }: { onOpen: (id: number) => void }) {
   const safe = useSafeMode();
   const [q, setQ] = useState("");
+  const [pruning, setPruning] = useState(false);
   const debouncedQ = useDebouncedValue(q, 200);
   const PAGE = 120;
   const list = useInfiniteQuery({
@@ -591,8 +723,12 @@ function CharacterList() {
       <div className="toolbar">
         <input placeholder="Find a character…" value={q} onChange={(e) => setQ(e.target.value)} />
         <span className="spacer" />
+        <button className="secondary" onClick={() => setPruning(true)}>
+          Check missing characters…
+        </button>
         <span className="count-pill">{total ?? "…"} characters</span>
       </div>
+      {pruning && <PruneMissingModal onClose={() => setPruning(false)} onOpen={onOpen} />}
       <div className="character-grid">
         {allCharacters.map((c) => (
           <a
