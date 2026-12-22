@@ -277,10 +277,25 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
     onSuccess: (r, { imageIds }) => {
       if (imageIds) setPageChar("");
       else setSeriesChar("");
+      void qc.invalidateQueries({ queryKey: key });
       for (const k of ["image", "search", "characters", "character", "tags"]) void qc.invalidateQueries({ queryKey: [k] });
       const names = r.characters.map((c) => pretty(c.name)).join(", ");
       const pages = r.images === 1 ? "1 page" : `${r.images} pages`;
       notice(`Assigned ${names} to ${pages}.`);
+    },
+    onError: (e) => notice(e.message),
+  });
+  const removeCharacter = useMutation({
+    mutationFn: ({ tagId }: { tagId: number; label: string }) =>
+      post<{ removed: number; images: number; characters: Array<{ id: number; name: string }> }>(
+        `/api/series/${id}/characters/remove`,
+        { tag_ids: [tagId] },
+      ),
+    onSuccess: (r, { label }) => {
+      void qc.invalidateQueries({ queryKey: key });
+      for (const k of ["image", "search", "characters", "character", "tags"]) void qc.invalidateQueries({ queryKey: [k] });
+      const pages = r.images === 1 ? "1 page" : `${r.images} pages`;
+      notice(`Removed ${label} from ${pages}; it will not be re-applied.`);
     },
     onError: (e) => notice(e.message),
   });
@@ -361,24 +376,50 @@ export function SeriesPage({ id, onOpen }: { id: number; onOpen: (id: number, id
       </div>
       {d.size < 2 && <p className="muted">Fewer than two pictures are left, so this series no longer shows on its pictures.</p>}
       {d.size > 0 && (
-        <div className="toolbar series-assign-bar">
-          <span className="muted">Assign characters:</span>
-          <TagInput
-            value={seriesChar}
-            onChange={setSeriesChar}
-            onSubmit={submitSeriesCharacters}
-            single
-            category="character"
-            placeholder="character name (or comma-separated)…"
-            ariaLabel="Assign character to series"
-          />
-          <button
-            className="primary"
-            disabled={!parseCharacters(seriesChar).length || assignCharacters.isPending}
-            onClick={() => submitSeriesCharacters(seriesChar)}
-          >
-            Assign to all {d.size} {d.size === 1 ? "page" : "pages"}
-          </button>
+        <div className="series-characters-box">
+          {(d.characters ?? []).length > 0 && (
+            <div className="chip-list series-characters" aria-label="Characters in this series">
+              <span className="muted">Characters in series:</span>
+              {(d.characters ?? []).map((c) => {
+                const label = pretty(c.display_name || c.name);
+                return (
+                  <span key={c.id} className="chip cat-character" data-testid="series-character-chip">
+                    <a href={href("character", String(c.id))} title={`Open ${label} (on ${c.count} of ${d.size} pages)`}>
+                      {label} <small className="muted">{c.count}/{d.size}</small>
+                    </a>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${label} from series`}
+                      title={`Remove ${label} from all pages of this series`}
+                      disabled={removeCharacter.isPending}
+                      onClick={() => removeCharacter.mutate({ tagId: c.id, label })}
+                    >
+                      ×
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+          )}
+          <div className="toolbar series-assign-bar">
+            <span className="muted">Assign characters:</span>
+            <TagInput
+              value={seriesChar}
+              onChange={setSeriesChar}
+              onSubmit={submitSeriesCharacters}
+              single
+              category="character"
+              placeholder="character name (or comma-separated)…"
+              ariaLabel="Assign character to series"
+            />
+            <button
+              className="primary"
+              disabled={!parseCharacters(seriesChar).length || assignCharacters.isPending}
+              onClick={() => submitSeriesCharacters(seriesChar)}
+            >
+              Assign to all {d.size} {d.size === 1 ? "page" : "pages"}
+            </button>
+          </div>
         </div>
       )}
 

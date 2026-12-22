@@ -135,6 +135,15 @@ class SearchResponse(BaseModel):
 # --------------------------------------------------------------------------- series
 
 
+class SeriesCharacterRef(BaseModel):
+    """A character appearing in a series and how many of its pages carry it."""
+
+    id: int
+    name: str
+    display_name: str | None = None
+    count: int
+
+
 class SeriesOut(BaseModel):
     id: int
     title: str
@@ -143,6 +152,7 @@ class SeriesOut(BaseModel):
     size: int
     images: list[ImageOut] = Field(default_factory=list)  # in reading order
     removed: list[ImageOut] = Field(default_factory=list)  # taken out by hand, kept out
+    characters: list[SeriesCharacterRef] = Field(default_factory=list)
     created_at: dt.datetime | None = None
     updated_at: dt.datetime | None = None
 
@@ -187,6 +197,13 @@ class SeriesCharactersInput(BaseModel):
     """Bulk-assign one or more characters to a series (or selected pages of it)."""
 
     characters: list[str] = Field(min_length=1, max_length=50)
+    image_ids: list[int] | None = Field(default=None, max_length=5000)
+
+
+class SeriesRemoveCharactersInput(BaseModel):
+    """Remove one or more characters from a series (or selected pages of it)."""
+
+    tag_ids: list[int] = Field(min_length=1, max_length=50)
     image_ids: list[int] | None = Field(default=None, max_length=5000)
 
 

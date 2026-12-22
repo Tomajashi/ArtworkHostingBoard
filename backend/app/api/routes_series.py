@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from ..db import get_session
@@ -13,18 +13,20 @@ from ..enums import JobType, SeriesMemberStatus, TagCategory, TagSource, TagStat
 from ..models import Image, ImageTag, Series, SeriesImage, Tag
 from ..pipeline import queue
 from ..pipeline import series as series_layer
-from ..pipeline.tags import get_tag, set_manual_tag_bulk
+from ..pipeline.tags import get_tag, reject_tag_bulk, set_manual_tag_bulk, sync_character_tags
 from .routes_library import image_out
 from .schemas import (
     JobOut,
     SeriesBulkCharactersInput,
     SeriesBulkInput,
+    SeriesCharacterRef,
     SeriesCharactersInput,
     SeriesCreateInput,
     SeriesImagesInput,
     SeriesListOut,
     SeriesOut,
     SeriesPatch,
+    SeriesRemoveCharactersInput,
     SeriesSummary,
 )
 
@@ -59,6 +61,35 @@ def series_out(session: Session, series: Series) -> SeriesOut:
         .scalars()
         .all()
     )
+    member_ids = [image.id for image in members]
+    characters: list[SeriesCharacterRef] = []
+    if member_ids:
+        char_rows = session.execute(
+            select(
+                Tag.id,
+                Tag.name,
+                Tag.display_name,
+                func.count(func.distinct(ImageTag.image_id)).label("cnt"),
+            )
+            .join(ImageTag, ImageTag.tag_id == Tag.id)
+            .where(
+                ImageTag.image_id.in_(member_ids),
+                ImageTag.status == TagStatus.confirmed,
+                Tag.category == TagCategory.character,
+                Tag.merged_into_id.is_(None),
+            )
+            .group_by(Tag.id, Tag.name, Tag.display_name)
+            .order_by(func.count(func.distinct(ImageTag.image_id)).desc(), Tag.name)
+        ).all()
+        characters = [
+            SeriesCharacterRef(
+                id=int(tag_id),
+                name=name,
+                display_name=display_name,
+                count=int(cnt),
+            )
+            for tag_id, name, display_name, cnt in char_rows
+        ]
     return SeriesOut(
         id=series.id,
         title=series.title,
@@ -67,6 +98,7 @@ def series_out(session: Session, series: Series) -> SeriesOut:
         size=len(members),
         images=[image_out(image) for image in members],
         removed=[image_out(image) for image in removed],
+        characters=characters,
         created_at=series.created_at,
         updated_at=series.updated_at,
     )
@@ -252,6 +284,46 @@ def assign_series_characters(
     return {
         "applied": applied,
         "images": len(target_ids),
+        "characters": [{"id": t.id, "name": t.name} for t in tags],
+    }
+
+
+@router.post("/api/series/{series_id}/characters/remove")
+def remove_series_characters(
+    session: Db, series_id: int, payload: SeriesRemoveCharactersInput
+) -> dict[str, Any]:
+    """Remove one or more characters from all (or selected) pages of a series."""
+    get_series_or_404(session, series_id)
+    member_ids = [image.id for _row, image in series_layer.visible_members(session, series_id)]
+    if payload.image_ids is not None:
+        wanted = set(payload.image_ids)
+        target_ids = [iid for iid in member_ids if iid in wanted]
+    else:
+        target_ids = member_ids
+    tags = (
+        session.execute(
+            select(Tag).where(
+                Tag.id.in_(set(payload.tag_ids)),
+                Tag.category == TagCategory.character,
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not tags or not target_ids:
+        return {"removed": 0, "images": 0, "characters": []}
+    removed = 0
+    changed_images: set[int] = set()
+    for tag in tags:
+        delta, changed = reject_tag_bulk(session, target_ids, tag)
+        removed += delta
+        changed_images.update(changed)
+    for image_id in sorted(changed_images):
+        sync_character_tags(session, image_id)
+    session.commit()
+    return {
+        "removed": removed,
+        "images": len(changed_images),
         "characters": [{"id": t.id, "name": t.name} for t in tags],
     }
 

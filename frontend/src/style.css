@@ -562,6 +562,10 @@ nav { height: 100%; display: flex; gap: 22px; overflow-x: auto; scrollbar-width:
 .series-card .check { top: 6px; left: 6px; }
 .check.inline { position: static; flex: 0 0 auto; width: 20px; height: 20px; }
 .series-page.picked { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+.series-characters-box { display: grid; gap: 10px; margin: 0 0 18px; }
+.series-characters-box .series-assign-bar { margin: 0; }
+.series-characters { font-size: 13px; }
+.series-characters .chip small { opacity: 0.75; margin-left: 3px; }
 .series-assign-bar .tag-input { width: min(260px, 100%); }
 .series-picker { user-select: none; -webkit-user-select: none; margin-bottom: 72px; } /* room above the selection bar */
 .series-pick { cursor: pointer; }

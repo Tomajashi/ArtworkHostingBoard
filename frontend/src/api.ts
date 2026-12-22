@@ -73,6 +73,13 @@ export type SeriesRef = { id: number; title: string; position: number; size: num
 export type SeriesSummary = { id: number; title: string; kind: "auto" | "manual"; size: number; cover: ImageItem | null };
 export type SeriesListPage = { total: number; offset: number; items: SeriesSummary[] };
 
+export type SeriesCharacterRef = {
+  id: number;
+  name: string;
+  display_name?: string | null;
+  count: number;
+};
+
 export type SeriesDetail = {
   id: number;
   title: string;
@@ -81,6 +88,7 @@ export type SeriesDetail = {
   size: number;
   images: ImageItem[];
   removed: ImageItem[];
+  characters?: SeriesCharacterRef[];
 };
 
 export type ClusterItem = {

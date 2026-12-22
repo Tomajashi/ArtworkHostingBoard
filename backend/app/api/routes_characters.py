@@ -447,14 +447,11 @@ def list_clusters(
     floor = min_size if min_size is not None else default_floor
     stmt = stmt.where(Cluster.size >= floor)
     if q:
-        from .deps import like_escape
+        from ..search.query import token_like_clause
 
-        needle = f"%{like_escape(q.lower())}%"
-        stmt = stmt.outerjoin(Tag, Tag.id == Cluster.named_tag_id).where(
-            func.lower(func.coalesce(Tag.name, Cluster.suggested_name, "")).like(
-                needle, escape="\\"
-            )
-        )
+        clause = token_like_clause(func.coalesce(Tag.name, Cluster.suggested_name, ""), q)
+        if clause is not None:
+            stmt = stmt.outerjoin(Tag, Tag.id == Cluster.named_tag_id).where(clause)
     total = session.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
     stmt = stmt.options(joinedload(Cluster.named_tag)).order_by(
         Cluster.size.desc(), Cluster.suggested_score.desc(), Cluster.id.desc()
@@ -765,10 +762,18 @@ def list_characters(
         .where(Tag.category == TagCategory.character, Tag.merged_into_id.is_(None))
     )
     if q:
-        from .deps import like_escape
+        from sqlalchemy import or_
+        from sqlalchemy.orm import aliased
 
-        needle = f"%{like_escape(q.replace(' ', '_').lower())}%"
-        stmt = stmt.where(func.lower(Tag.name).like(needle, escape="\\"))
+        from ..search.query import token_like_clause
+
+        series_tag = aliased(Tag)
+        name_clause = token_like_clause(Tag.name, q)
+        series_clause = token_like_clause(series_tag.name, q)
+        if name_clause is not None and series_clause is not None:
+            stmt = stmt.outerjoin(series_tag, series_tag.id == Tag.series_tag_id).where(
+                or_(name_clause, series_clause)
+            )
     total = session.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
     if sort == "name":
         stmt = stmt.order_by(Tag.name)
