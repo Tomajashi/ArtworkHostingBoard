@@ -367,12 +367,48 @@ def _implying(session: Session, tag_ids: set[int]) -> set[int]:
     return found
 
 
+def _name_tokens(value: str) -> list[str]:
+    return [tok for tok in re.split(r"[\s_]+", (value or "").strip().lower()) if tok]
+
+
+def _swapped_character_names(needle: str) -> list[str]:
+    """Return word-order variants of a character name, preserving any ``_(series)`` suffix."""
+    match = re.match(r"^(.+?)_(\([^()]+\))$", needle)
+    base, suffix = (match.group(1), f"_{match.group(2)}") if match else (needle, "")
+    parts = [p for p in base.split("_") if p]
+    if len(parts) == 2:
+        swapped = f"{parts[1]}_{parts[0]}{suffix}"
+        return [swapped] if swapped != needle else []
+    if len(parts) == 3:
+        candidates = [
+            f"{parts[2]}_{parts[0]}_{parts[1]}{suffix}",
+            f"{parts[1]}_{parts[2]}_{parts[0]}{suffix}",
+            f"{parts[2]}_{parts[1]}_{parts[0]}{suffix}",
+        ]
+        return list(dict.fromkeys(c for c in candidates if c != needle))
+    return []
+
+
+def token_like_clause(column, query: str):
+    """Match ``column`` when every whitespace/underscore-separated token in ``query`` appears."""
+    tokens = _name_tokens(query)
+    if not tokens:
+        return None
+    lowered = func.lower(column)
+    return and_(*(lowered.like(f"%{_like_escape(tok)}%", escape="\\") for tok in tokens))
+
+
 def resolve_tag(session: Session, name: str, category: TagCategory | None = None) -> Resolved:
     """Resolve a query term to tag ids, following aliases, merges, implications and series."""
     needle = name.lower().replace(" ", "_")
     tag = _lookup(session, needle, category)
     if tag is None and ":" in needle:
         tag = _lookup(session, needle.replace(":", "_"), category)
+    if tag is None and category in (None, TagCategory.character):
+        for variant in _swapped_character_names(needle):
+            tag = _lookup(session, variant, TagCategory.character)
+            if tag is not None:
+                break
 
     # Merged tags redirect to their survivor.
     seen: set[int] = set()
@@ -888,17 +924,36 @@ def autocomplete(session: Session, prefix: str, *, limit: int = 10) -> list[dict
     if not prefix:
         return []
     pattern = _like_escape(prefix) + "%"
+    tokens = _name_tokens(prefix)
+
+    direct_match = func.lower(Tag.name).like(pattern, escape="\\")
+    if len(tokens) >= 2:
+        char_word_match = and_(
+            Tag.category == TagCategory.character,
+            *(func.lower(Tag.name).like(f"%{_like_escape(tok)}%", escape="\\") for tok in tokens),
+        )
+    else:
+        char_word_match = and_(
+            Tag.category == TagCategory.character,
+            func.lower(Tag.name).like(f"%_{_like_escape(tokens[0])}%", escape="\\"),
+        )
+    match_expr = (
+        or_(direct_match, char_word_match)
+        if category in (None, TagCategory.character)
+        else direct_match
+    )
 
     stmt = (
         select(Tag, TagCount.total)
         .outerjoin(TagCount, TagCount.tag_id == Tag.id)
-        .where(func.lower(Tag.name).like(pattern, escape="\\"))
+        .where(match_expr)
         .where(Tag.merged_into_id.is_(None))
     )
     if category is not None:
         stmt = stmt.where(Tag.category == category)
+    prefix_rank = case((direct_match, 0), else_=1)
     rows = session.execute(
-        stmt.order_by(func.coalesce(TagCount.total, 0).desc(), Tag.name).limit(limit)
+        stmt.order_by(prefix_rank, func.coalesce(TagCount.total, 0).desc(), Tag.name).limit(limit)
     ).all()
 
     def entry(name: str, tag: Tag, usage: int, alias_of: str | None = None) -> dict:
@@ -930,5 +985,14 @@ def autocomplete(session: Session, prefix: str, *, limit: int = 10) -> list[dict
         # Insert the canonical name (what the search understands), show the alias as a hint.
         out.append(entry(tag.name, tag, int(total or 0), alias_of=alias.alias))
         seen.add(tag.name)
-    out.sort(key=lambda item: -item["usage"])
+    out.sort(
+        key=lambda item: (
+            0
+            if item["name"].lower().startswith(prefix)
+            or (item.get("alias_of") or "").lower().startswith(prefix)
+            else 1,
+            -item["usage"],
+            item["name"],
+        )
+    )
     return out[:limit]

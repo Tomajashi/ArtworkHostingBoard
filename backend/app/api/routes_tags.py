@@ -81,10 +81,11 @@ def list_tags(
     ).outerjoin(TagCount, TagCount.tag_id == Tag.id)
     stmt = stmt.where(Tag.merged_into_id.is_(None))  # merged tags are redirect tombstones
     if q:
-        from .deps import like_escape
+        from ..search.query import token_like_clause
 
-        needle = f"%{like_escape(q.replace(' ', '_').lower())}%"
-        stmt = stmt.where(func.lower(Tag.name).like(needle, escape="\\"))
+        clause = token_like_clause(Tag.name, q)
+        if clause is not None:
+            stmt = stmt.where(clause)
     if category:
         try:
             stmt = stmt.where(Tag.category == TagCategory(category))

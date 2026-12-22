@@ -461,3 +461,48 @@ def test_folder_filter_uses_trailing_slash_and_bad_cursor_is_422(client, session
     ).decode()
     assert client.get(f"/api/search?cursor={bad_cursor}").status_code == 422
     assert client.get("/api/search?cursor=!!!not-base64!!!").status_code == 422
+
+
+def test_character_search_ignores_firstname_lastname_order(client, session):
+    miku = _tag(session, "hatsune_miku", TagCategory.character)
+    marisa = _tag(session, "kirisame_marisa_(touhou)", TagCategory.character)
+    blue_hair = _tag(session, "blue_hair", TagCategory.general)
+    img_miku = _image(session, "miku.png")
+    img_marisa = _image(session, "marisa.png")
+    _link(session, img_miku, miku)
+    _link(session, img_miku, blue_hair)
+    _link(session, img_marisa, marisa)
+    session.commit()
+
+    # Exact and swapped character queries (with and without character: prefix or series suffix)
+    for q in ("character:hatsune_miku", "character:miku_hatsune", "miku_hatsune"):
+        ids, warnings = _search(client, q)
+        assert ids == {img_miku.id}, (q, warnings)
+        assert not warnings
+
+    for q in (
+        "character:kirisame_marisa_(touhou)",
+        "character:marisa_kirisame_(touhou)",
+        "marisa_kirisame_(touhou)",
+    ):
+        ids, warnings = _search(client, q)
+        assert ids == {img_marisa.id}, (q, warnings)
+        assert not warnings
+
+    # Non-character tags are not swapped
+    ids, warnings = _search(client, "hair_blue")
+    assert ids == set() and warnings
+
+    # Autocomplete finds characters regardless of word order or second-word prefix
+    for q in ("character:miku_hatsune", "character:miku_hat", "miku_hatsune", "character:miku"):
+        names = [it["name"] for it in client.get(f"/api/autocomplete?q={q}").json()]
+        assert "hatsune_miku" in names, (q, names)
+
+    # Characters tab and Tags tab search also ignore word order
+    for q in ("miku_hatsune", "miku hatsune", "hatsune_miku"):
+        chars = [it["name"] for it in client.get(f"/api/characters?q={q}").json()["items"]]
+        assert "hatsune_miku" in chars, (q, chars)
+        tags = [
+            it["name"] for it in client.get(f"/api/tags?q={q}&category=character").json()["items"]
+        ]
+        assert "hatsune_miku" in tags, (q, tags)
