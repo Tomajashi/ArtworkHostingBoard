@@ -65,6 +65,7 @@ class DetectionOut(ORMModel):
     h: float
     status: str
     confidence: float | None = None
+    is_master: bool = False
     detector_score: float | None = None
     character_tag_id: int | None = None
     character: str | None = None
@@ -294,6 +295,21 @@ class VerifyImagesInput(BaseModel):
     """Mark pictures of a character as manually verified."""
 
     image_ids: list[int] = Field(min_length=1, max_length=2000)
+
+
+class MasterImagesInput(BaseModel):
+    """Mark or unmark pictures of a character as master reference pictures."""
+
+    image_ids: list[int] = Field(min_length=1, max_length=2000)
+    is_master: bool = True
+    rerun: bool = True
+
+
+class MasterDetectionInput(BaseModel):
+    """Toggle master reference status on a single detection."""
+
+    is_master: bool = True
+    rerun: bool = True
 
 
 class PruneCharacterTagsInput(BaseModel):

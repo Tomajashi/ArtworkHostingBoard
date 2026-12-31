@@ -42,6 +42,7 @@ export type DetectionItem = {
   status: "unassigned" | "suggested" | "confirmed" | "rejected" | "ignored";
   source: string | null;
   confidence: number | null;
+  is_master?: boolean;
   detector: string | null;
   detector_score: number | null;
   character_tag_id: number | null;

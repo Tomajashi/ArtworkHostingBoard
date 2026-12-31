@@ -343,6 +343,9 @@ class Detection(Base):
         pg_enum(TagSource, "detection_source"), default=TagSource.cluster
     )
     confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    is_master: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
     weak_label: Mapped[str | None] = mapped_column(String(256))
     embed_model: Mapped[str] = mapped_column(String(64), default="")
     clustered_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))

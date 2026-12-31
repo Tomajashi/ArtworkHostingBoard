@@ -990,10 +990,12 @@ ASSIGN_REFRESH_PAGES = 20  # reload named characters every 20 pages (10k detecti
 
 
 def handle_assign(session: Session, job: Job) -> None:
-    from ..ml.assign import assign_pending, bulk_accept, named_clusters
+    from ..ml.assign import assign_pending, bulk_accept, named_clusters, recheck_character
 
     payload: dict[str, Any] = job.payload or {}
     embedder = get_embedder()
+    if payload.get("recheck_character") and payload.get("character_tag_id"):
+        recheck_character(session, embedder, int(payload["character_tag_id"]), job=job)
     totals = {"considered": 0, "confirmed": 0, "suggested": 0, "unmatched": 0}
     after_id = 0
     targets = None

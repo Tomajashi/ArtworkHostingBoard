@@ -21,7 +21,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 import numpy as np
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session, joinedload
 
 from app.enums import ClusterState, DetectionStatus, TagCategory, TagSource, TagStatus
@@ -43,12 +43,23 @@ class AssignStats:
 
 
 @dataclass
+class RecheckCharacterStats:
+    considered: int = 0
+    confirmed: int = 0
+    suggested: int = 0
+    removed: int = 0
+    skipped_manual: int = 0
+
+
+@dataclass
 class NamedCluster:
     cluster_id: int
     tag_id: int
     name: str
     centroid: np.ndarray
     samples: np.ndarray | None = None
+    master_samples: np.ndarray | None = None
+    sample_weights: np.ndarray | None = None
 
 
 def has_named_characters(session: Session) -> bool:
@@ -71,16 +82,20 @@ def named_clusters(session: Session, with_samples: bool = True) -> list[NamedClu
         .where(Cluster.centroid.isnot(None))
     ).all()
 
-    samples: dict[int, list] = {}
+    samples: dict[int, list[tuple[list[float], bool]]] = {}
     if with_samples and rows:
-        # The newest confirmed crops of every named cluster in ONE query (a per-cluster
-        # query was thousands of round trips, re-run for every page of assignments).
+        # Master crops first, then newest confirmed crops of every named cluster in ONE query
+        # (a per-cluster query was thousands of round trips, re-run for every page of assignments).
         ranked = (
             select(
                 Detection.cluster_id.label("cluster_id"),
                 Detection.embedding.label("embedding"),
+                Detection.is_master.label("is_master"),
                 func.row_number()
-                .over(partition_by=Detection.cluster_id, order_by=Detection.id.desc())
+                .over(
+                    partition_by=Detection.cluster_id,
+                    order_by=(Detection.is_master.desc(), Detection.id.desc()),
+                )
                 .label("rank"),
             )
             .join(Cluster, Cluster.id == Detection.cluster_id)
@@ -91,13 +106,14 @@ def named_clusters(session: Session, with_samples: bool = True) -> list[NamedClu
             )
             .subquery()
         )
-        for cluster_id, embedding in session.execute(
-            select(ranked.c.cluster_id, ranked.c.embedding).where(
-                ranked.c.rank <= _MAX_SAMPLES_PER_CHARACTER
-            )
+        for cluster_id, embedding, is_master in session.execute(
+            select(ranked.c.cluster_id, ranked.c.embedding, ranked.c.is_master)
+            .where(ranked.c.rank <= _MAX_SAMPLES_PER_CHARACTER)
+            .order_by(ranked.c.cluster_id, ranked.c.rank)
         ).all():
-            samples.setdefault(int(cluster_id), []).append(embedding)
+            samples.setdefault(int(cluster_id), []).append((embedding, bool(is_master)))
 
+    master_w = max(1.0, float(settings.master_weight))
     out: list[NamedCluster] = []
     for cluster_id, tag_id, centroid, name in rows:
         entry = NamedCluster(
@@ -106,9 +122,15 @@ def named_clusters(session: Session, with_samples: bool = True) -> list[NamedClu
             name=name,
             centroid=np.asarray(centroid, dtype=np.float32),
         )
-        feats = samples.get(int(cluster_id), [])
-        if len(feats) >= 2:
-            entry.samples = np.asarray(feats, dtype=np.float32)
+        pairs = samples.get(int(cluster_id), [])
+        master_feats = [emb for emb, is_m in pairs if is_m]
+        if master_feats:
+            entry.master_samples = np.asarray(master_feats, dtype=np.float32)
+        if len(pairs) >= 2 or master_feats:
+            entry.samples = np.asarray([emb for emb, _m in pairs], dtype=np.float32)
+            entry.sample_weights = np.asarray(
+                [master_w if is_m else 1.0 for _emb, is_m in pairs], dtype=np.float32
+            )
         out.append(entry)
     return out
 
@@ -132,18 +154,40 @@ def _thresholds(embedder: Embedder) -> tuple[float, float, bool]:
     return settings.assign_confirm_sim, settings.assign_suggest_sim, False
 
 
+def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
+    """Weighted median of 1-D ``values`` with positive ``weights``."""
+    order = np.argsort(values)
+    sorted_vals = values[order]
+    sorted_w = weights[order]
+    cum_w = np.cumsum(sorted_w)
+    cutoff = 0.5 * float(cum_w[-1])
+    idx = int(np.searchsorted(cum_w, cutoff, side="left"))
+    return float(sorted_vals[min(idx, len(sorted_vals) - 1)])
+
+
 def score_against(
     embedder: Embedder, feat: np.ndarray, target: NamedCluster, use_diff: bool
 ) -> tuple[float, float]:
     """Return (score, confidence) for one detection against one named cluster.
 
-    Uses the kNN median when the character has confirmed samples, else the centroid.
+    Uses weighted kNN when the character has confirmed samples, giving master pictures
+    higher weight (``settings.master_weight``); falls back to the centroid otherwise.
     """
+    master_w = max(1.0, float(settings.master_weight))
     if use_diff:
-        if target.samples is not None:
+        if target.samples is not None and len(target.samples) > 0:
             diffs = embedder.differences(np.vstack([feat.reshape(1, -1), target.samples]))[0, 1:]
             k = min(settings.knn_k, len(diffs))
-            score = float(np.median(np.sort(diffs)[:k]))
+            order = np.argsort(diffs)[:k]
+            if target.sample_weights is not None:
+                score = _weighted_median(diffs[order], target.sample_weights[order])
+            else:
+                score = float(np.median(diffs[order]))
+            if target.master_samples is not None and len(target.master_samples) > 0:
+                master_diffs = diffs[: len(target.master_samples)]
+                master_k = min(max(1, settings.knn_k // 2), len(master_diffs))
+                master_score = float(np.median(np.sort(master_diffs)[:master_k]))
+                score = (master_w * master_score + score) / (master_w + 1.0)
         else:
             score = pair_difference(embedder, feat, target.centroid)
         return score, float(max(0.0, 1.0 - score))
@@ -152,14 +196,25 @@ def score_against(
         np.dot(feat, target.centroid)
         / (np.linalg.norm(feat) * np.linalg.norm(target.centroid) + 1e-9)
     )
-    if target.samples is not None:
+    if target.samples is not None and len(target.samples) > 0:
         sims = (
             target.samples
             @ feat
             / (np.linalg.norm(target.samples, axis=1) * np.linalg.norm(feat) + 1e-9)
         )
         k = min(settings.knn_k, len(sims))
-        sim = max(sim, float(np.median(np.sort(sims)[::-1][:k])))
+        order = np.argsort(sims)[::-1][:k]
+        if target.sample_weights is not None:
+            knn_sim = _weighted_median(sims[order], target.sample_weights[order])
+        else:
+            knn_sim = float(np.median(sims[order]))
+        if target.master_samples is not None and len(target.master_samples) > 0:
+            master_sims = sims[: len(target.master_samples)]
+            master_k = min(max(1, settings.knn_k // 2), len(master_sims))
+            master_score = float(np.median(np.sort(master_sims)[::-1][:master_k]))
+            sim = (master_w * master_score + knn_sim) / (master_w + 1.0)
+        else:
+            sim = max(sim, knn_sim)
     return sim, sim
 
 
@@ -259,9 +314,11 @@ def assign_pending(
 
         # kNN refinement for the single best candidate only (keeps cost linear). `score` is
         # a distance in both modes here; score_against returns a similarity for cosine.
+        # When the character has master pictures, their weighted reference governs the score.
         if target.samples is not None:
             refined, _conf = score_against(embedder, feats[i], target, use_diff)
-            score = min(score, refined if use_diff else 1.0 - refined)
+            refined_dist = refined if use_diff else 1.0 - refined
+            score = refined_dist if target.master_samples is not None else min(score, refined_dist)
         confidence = max(0.0, 1.0 - score)
 
         if use_diff:
@@ -330,6 +387,217 @@ def assign_pending(
         stats.unmatched,
     )
     return stats, last_id
+
+
+def recheck_character(
+    session: Session,
+    embedder: Embedder,
+    tag_id: int,
+    *,
+    job=None,
+) -> RecheckCharacterStats:
+    """Re-evaluate all non-manual images/detections of one character against its current clusters.
+
+    Called after applying or changing master pictures so the character's images are re-run
+    to verify whether they still apply. Master detections and manually verified tags/crops
+    are never downgraded or removed.
+    """
+    from app.ml.cluster import recompute_centroid
+    from app.pipeline import queue
+    from app.pipeline.tags import bump_counts, sync_character_tags
+
+    stats = RecheckCharacterStats()
+    cluster_ids = list(
+        session.execute(
+            select(Cluster.id).where(
+                Cluster.named_tag_id == tag_id, Cluster.state == ClusterState.named
+            )
+        ).scalars()
+    )
+    for cid in cluster_ids:
+        recompute_centroid(session, int(cid), commit=False)
+    session.flush()
+
+    targets = [t for t in named_clusters(session) if t.tag_id == tag_id]
+    if not targets:
+        return stats
+
+    confirm, suggest, use_diff = _thresholds(embedder)
+
+    tag_image_ids = set(
+        session.execute(
+            select(ImageTag.image_id)
+            .join(Image, Image.id == ImageTag.image_id)
+            .where(
+                ImageTag.tag_id == tag_id,
+                ImageTag.status.in_([TagStatus.confirmed, TagStatus.suggested]),
+                Image.trashed_at.is_(None),
+            )
+        ).scalars()
+    )
+    det_image_ids = set(
+        session.execute(
+            select(Detection.image_id)
+            .join(Image, Image.id == Detection.image_id)
+            .where(
+                Detection.character_tag_id == tag_id,
+                Detection.status.in_([DetectionStatus.confirmed, DetectionStatus.suggested]),
+                Image.trashed_at.is_(None),
+            )
+        ).scalars()
+    )
+    image_ids = sorted(tag_image_ids | det_image_ids)
+    total = len(image_ids)
+    if not total:
+        return stats
+
+    touched_clusters: set[int] = set()
+    for idx, image_id in enumerate(image_ids, start=1):
+        img_tag = session.execute(
+            select(ImageTag).where(ImageTag.image_id == image_id, ImageTag.tag_id == tag_id)
+        ).scalar_one_or_none()
+        dets = (
+            session.execute(
+                select(Detection).where(
+                    Detection.image_id == image_id,
+                    Detection.embedding.isnot(None),
+                    Detection.status.notin_([DetectionStatus.rejected, DetectionStatus.ignored]),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not dets:
+            continue
+
+        is_manual_tag = (
+            img_tag is not None
+            and img_tag.source == TagSource.manual
+            and img_tag.status == TagStatus.confirmed
+        )
+        has_protected_det = any(
+            d.character_tag_id == tag_id
+            and (
+                d.is_master
+                or (d.status == DetectionStatus.confirmed and d.source == TagSource.manual)
+            )
+            for d in dets
+        )
+        if is_manual_tag or has_protected_det:
+            stats.skipped_manual += 1
+            if job is not None and (idx % 50 == 0 or idx == total):
+                queue.set_progress(session, job, idx, total)
+            continue
+
+        stats.considered += 1
+        any_confirmed = False
+        any_suggested = False
+        det_removed_on_image = False
+
+        for d in dets:
+            # Never touch detections already confirmed for a different character.
+            if d.character_tag_id not in (None, tag_id) and d.status == DetectionStatus.confirmed:
+                continue
+            feat = np.asarray(d.embedding, dtype=np.float32)
+            best_target: NamedCluster | None = None
+            best_score: float | None = None
+            best_conf = 0.0
+            for t in targets:
+                sc, conf = score_against(embedder, feat, t, use_diff)
+                if best_score is None or (sc < best_score if use_diff else sc > best_score):
+                    best_score = sc
+                    best_conf = conf
+                    best_target = t
+            if best_target is None or best_score is None:
+                continue
+
+            if use_diff:
+                is_confirmed = best_score <= confirm
+                is_suggested = best_score <= suggest
+                if not is_suggested and d.weak_label and d.weak_label == best_target.name:
+                    is_suggested = best_score <= suggest * 1.25
+            else:
+                is_confirmed = best_score >= confirm
+                is_suggested = best_score >= suggest
+                if not is_suggested and d.weak_label and d.weak_label == best_target.name:
+                    is_suggested = best_score >= suggest * 0.8
+
+            old_cluster = d.cluster_id
+            if is_confirmed:
+                d.cluster_id = best_target.cluster_id
+                d.character_tag_id = tag_id
+                d.status = DetectionStatus.confirmed
+                d.source = TagSource.knn
+                d.confidence = round(min(max(best_conf, 0.0), 1.0), 4)
+                any_confirmed = True
+                stats.confirmed += 1
+                if old_cluster and old_cluster != best_target.cluster_id:
+                    touched_clusters.add(int(old_cluster))
+                touched_clusters.add(best_target.cluster_id)
+            elif is_suggested:
+                d.cluster_id = best_target.cluster_id
+                d.character_tag_id = tag_id
+                d.status = DetectionStatus.suggested
+                d.source = TagSource.knn
+                d.confidence = round(min(max(best_conf, 0.0), 1.0), 4)
+                any_suggested = True
+                stats.suggested += 1
+                if old_cluster and old_cluster != best_target.cluster_id:
+                    touched_clusters.add(int(old_cluster))
+                touched_clusters.add(best_target.cluster_id)
+            elif d.character_tag_id == tag_id:
+                d.cluster_id = None
+                d.character_tag_id = None
+                d.status = DetectionStatus.unassigned
+                d.confidence = 0.0
+                det_removed_on_image = True
+                stats.removed += 1
+                if old_cluster:
+                    touched_clusters.add(int(old_cluster))
+
+        session.flush()
+        sync_character_tags(session, image_id)
+
+        # Also reconcile non-derived, non-manual tags (e.g. WD14 / import) on images whose
+        # embedded people were all evaluated and did not confirm this character.
+        if (
+            img_tag is not None
+            and img_tag.source not in (TagSource.manual, TagSource.knn, TagSource.cluster)
+            and img_tag.status != TagStatus.rejected
+        ):
+            if any_confirmed:
+                pass
+            elif any_suggested:
+                if img_tag.status == TagStatus.confirmed:
+                    img_tag.status = TagStatus.suggested
+                    bump_counts(session, [tag_id], -1, status=TagStatus.confirmed)
+                    bump_counts(session, [tag_id], 1, status=TagStatus.suggested)
+            else:
+                prev_status = img_tag.status
+                session.execute(delete(ImageTag).where(ImageTag.id == img_tag.id))
+                bump_counts(session, [tag_id], -1, status=prev_status)
+                if not det_removed_on_image:
+                    stats.removed += 1
+
+        if idx % 50 == 0 or idx == total:
+            if job is not None:
+                queue.set_progress(session, job, idx, total)
+            session.commit()
+
+    for cid in sorted(touched_clusters):
+        recompute_centroid(session, cid, commit=False)
+    session.commit()
+    log.info(
+        "Recheck character %d: %d considered -> %d confirmed, %d suggested, "
+        "%d removed, %d manual skipped",
+        tag_id,
+        stats.considered,
+        stats.confirmed,
+        stats.suggested,
+        stats.removed,
+        stats.skipped_manual,
+    )
+    return stats
 
 
 # --------------------------------------------------------------------------- cluster naming
@@ -661,6 +929,7 @@ def image_ids_for_tag(session: Session, tag_id: int) -> list[int]:
 __all__ = [
     "AssignStats",
     "Image",
+    "RecheckCharacterStats",
     "apply_cluster_name",
     "apply_weak_labels",
     "assign_pending",
@@ -669,6 +938,7 @@ __all__ = [
     "character_stats",
     "has_named_characters",
     "named_clusters",
+    "recheck_character",
     "refresh_weak_label",
     "review_queue",
     "spot_check",

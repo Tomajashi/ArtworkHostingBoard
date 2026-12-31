@@ -40,13 +40,20 @@ class ClusterStats:
     noise: int = 0
 
 
-def merge_features(feats: np.ndarray) -> np.ndarray:
-    """``imgutils.metrics.ccip.ccip_merge``: mean direction, mean length."""
+def merge_features(feats: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
+    """``imgutils.metrics.ccip.ccip_merge``: mean direction, mean length (optionally weighted)."""
     feats = np.asarray(feats, dtype=np.float32)
     lengths = np.linalg.norm(feats, axis=-1)
     unit = feats / np.maximum(lengths, 1e-9).reshape(-1, 1)
-    mean = unit.mean(axis=0)
-    return mean / max(float(np.linalg.norm(mean)), 1e-9) * float(lengths.mean())
+    if weights is None:
+        mean = unit.mean(axis=0)
+        mean_len = float(lengths.mean())
+    else:
+        w = np.asarray(weights, dtype=np.float32).reshape(-1)
+        total_w = float(max(float(w.sum()), 1e-9))
+        mean = (unit * w.reshape(-1, 1)).sum(axis=0) / total_w
+        mean_len = float((lengths * w).sum() / total_w)
+    return mean / max(float(np.linalg.norm(mean)), 1e-9) * mean_len
 
 
 def cohesion_from_sum(unit_sum, n: int) -> float:
@@ -394,7 +401,7 @@ def recompute_centroid(
             session.flush()
         return
     rows = session.execute(
-        select(Detection.embedding, Detection.status).where(
+        select(Detection.embedding, Detection.status, Detection.is_master).where(
             Detection.cluster_id == cluster_id,
             Detection.status.notin_([DetectionStatus.rejected, DetectionStatus.ignored]),
         )
@@ -404,14 +411,21 @@ def recompute_centroid(
         return
     cluster.size = len(rows)
     feats = [r[0] for r in rows if r[0] is not None]
-    confirmed = [r[0] for r in rows if r[0] is not None and r[1] == DetectionStatus.confirmed]
+    confirmed = [
+        (r[0], bool(r[2])) for r in rows if r[0] is not None and r[1] == DetectionStatus.confirmed
+    ]
     if not feats:
         cluster.centroid = None
         cluster.cohesion = 0.0
     else:
         arr = np.asarray(feats, dtype=np.float32)
-        basis = np.asarray(confirmed, dtype=np.float32) if confirmed else arr
-        cluster.centroid = [float(v) for v in merge_features(basis)]
+        if confirmed:
+            master_w = max(1.0, float(settings.master_weight))
+            basis = np.asarray([e for e, _m in confirmed], dtype=np.float32)
+            weights = np.asarray([master_w if m else 1.0 for _e, m in confirmed], dtype=np.float32)
+            cluster.centroid = [float(v) for v in merge_features(basis, weights=weights)]
+        else:
+            cluster.centroid = [float(v) for v in merge_features(arr)]
         cluster.cohesion = cohesion_of(arr)
     if commit:
         session.commit()
@@ -429,16 +443,33 @@ def _recompute_in_database(session: Session, cluster_id: int) -> None:
         Detection.status.notin_([DetectionStatus.rejected, DetectionStatus.ignored]),
     )
     confirmed = Detection.status == DetectionStatus.confirmed
+    master_conf = confirmed & Detection.is_master.is_(True)
+    regular_conf = confirmed & Detection.is_master.is_(False)
     unit = func.l2_normalize(Detection.embedding)
-    size, n, unit_sum, mean_len, n_conf, conf_sum, conf_len = session.execute(
+    vec_len = func.vector_norm(Detection.embedding)
+    (
+        size,
+        n,
+        unit_sum,
+        mean_len,
+        n_reg,
+        reg_sum,
+        reg_len_sum,
+        n_master,
+        master_sum,
+        master_len_sum,
+    ) = session.execute(
         select(
             func.count(),
             func.count(Detection.embedding),
             func.sum(unit, type_=Vector(EMBED_DIM)),
-            func.avg(func.vector_norm(Detection.embedding)),
-            func.count(Detection.embedding).filter(confirmed),
-            func.sum(unit, type_=Vector(EMBED_DIM)).filter(confirmed),
-            func.avg(func.vector_norm(Detection.embedding)).filter(confirmed),
+            func.avg(vec_len),
+            func.count(Detection.embedding).filter(regular_conf),
+            func.sum(unit, type_=Vector(EMBED_DIM)).filter(regular_conf),
+            func.sum(vec_len).filter(regular_conf),
+            func.count(Detection.embedding).filter(master_conf),
+            func.sum(unit, type_=Vector(EMBED_DIM)).filter(master_conf),
+            func.sum(vec_len).filter(master_conf),
         ).where(*live)
     ).one()
     cluster.size = int(size)
@@ -446,8 +477,24 @@ def _recompute_in_database(session: Session, cluster_id: int) -> None:
         cluster.centroid = None
         cluster.cohesion = 0.0
         return
-    basis_sum, basis_len = (conf_sum, conf_len) if n_conf else (unit_sum, mean_len)
-    direction = np.asarray(basis_sum, dtype=np.float64)
-    direction /= max(float(np.linalg.norm(direction)), 1e-9)
-    cluster.centroid = [float(v) for v in direction * float(basis_len)]
+    if n_reg or n_master:
+        master_w = max(1.0, float(settings.master_weight))
+        direction = np.zeros(EMBED_DIM, dtype=np.float64)
+        total_w = 0.0
+        len_sum = 0.0
+        if n_reg and reg_sum is not None:
+            direction += np.asarray(reg_sum, dtype=np.float64)
+            total_w += float(n_reg)
+            len_sum += float(reg_len_sum or 0.0)
+        if n_master and master_sum is not None:
+            direction += master_w * np.asarray(master_sum, dtype=np.float64)
+            total_w += master_w * float(n_master)
+            len_sum += master_w * float(master_len_sum or 0.0)
+        direction /= max(float(np.linalg.norm(direction)), 1e-9)
+        basis_len = len_sum / max(total_w, 1e-9)
+        cluster.centroid = [float(v) for v in direction * basis_len]
+    else:
+        direction = np.asarray(unit_sum, dtype=np.float64)
+        direction /= max(float(np.linalg.norm(direction)), 1e-9)
+        cluster.centroid = [float(v) for v in direction * float(mean_len)]
     cluster.cohesion = cohesion_from_sum(unit_sum, int(n))

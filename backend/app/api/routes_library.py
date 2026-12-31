@@ -281,6 +281,7 @@ def detection_out(detection: Detection) -> dict[str, Any]:
         "status": detection.status.value,
         "source": detection.source.value if detection.source else None,
         "confidence": detection.confidence,
+        "is_master": bool(detection.is_master),
         "detector": detection.detector,
         "detector_score": detection.detector_score,
         "character_tag_id": detection.character_tag_id,

@@ -16,7 +16,7 @@ const GROUPS: Array<[string, string[]]> = [
   [
     "Characters",
     [
-      "assign_confirm_diff", "assign_suggest_diff", "assign_confirm_sim", "assign_suggest_sim", "knn_k",
+      "assign_confirm_diff", "assign_suggest_diff", "assign_confirm_sim", "assign_suggest_sim", "knn_k", "master_weight",
       "cluster_method", "cluster_min_size", "cluster_min_samples", "inbox_min_size", "cluster_batch",
       "cluster_cosine_eps", "cluster_name_majority", "weak_label_min_sim", "auto_accept_confidence",
       "cluster_interval_minutes",
