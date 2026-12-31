@@ -155,6 +155,7 @@ class Settings(BaseSettings):
     assign_confirm_sim: float = 0.62  # cosine equivalents (fallback embedder)
     assign_suggest_sim: float = 0.45
     knn_k: int = 10
+    master_weight: float = 5.0  # weight multiplier for user-selected master reference crops
     weak_label_min_sim: float = 0.85  # WD character score that counts as a weak label
     auto_accept_confidence: float = 0.90  # bulk-accept floor when a job asks for auto-accept
 

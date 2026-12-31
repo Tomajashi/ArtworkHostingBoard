@@ -594,6 +594,7 @@ def reject_tag(session: Session, image_id: int, tag_id: int) -> bool:
             status=DetectionStatus.unassigned,
             cluster_id=None,
             confidence=0.0,
+            is_master=False,
         )
     )
     session.flush()
@@ -652,6 +653,7 @@ def reject_tag_bulk(session: Session, image_ids: Sequence[int], tag: Tag) -> tup
                     status=DetectionStatus.unassigned,
                     cluster_id=None,
                     confidence=0.0,
+                    is_master=False,
                 )
                 .execution_options(synchronize_session=False)
             )

@@ -168,10 +168,14 @@ nav { height: 100%; display: flex; gap: 22px; overflow-x: auto; scrollbar-width:
 .character-pictures-toolbar .sort-control { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
 .char-pic-open { display: block; width: 100%; padding: 0; border: 0; background: none; cursor: pointer; }
 .char-pic .image-meta { bottom: 44px; }
+.char-pic.is-master { border-color: var(--warn, #e5a93c); }
 .verified-tag { color: var(--ok); font-weight: 600; }
+.master-tag { color: var(--warn, #e5a93c); font-weight: 600; }
 .char-pic-actions { display: flex; gap: 6px; padding: 6px; background: var(--inset); }
 .char-pic-actions .secondary { flex: 1; padding: 6px 8px; font-size: 12px; }
-.char-pic-actions .verify, .char-pic-actions .danger { flex: 0 0 auto; }
+.char-pic-actions .master, .char-pic-actions .verify, .char-pic-actions .danger { flex: 0 0 auto; }
+.char-pic-actions .master { color: var(--muted); }
+.char-pic-actions .master.on { color: var(--warn, #e5a93c); border-color: var(--warn, #e5a93c); }
 .char-pic-actions .verify { color: var(--ok); }
 .load-more { display: flex; margin: 16px auto; }
 .bulk-bar { position: fixed; left: 50%; transform: translateX(-50%); bottom: 18px; z-index: 8; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; max-width: calc(100vw - 24px); background: var(--raised); border: 1px solid var(--line3); border-radius: var(--r-lg); padding: 10px 12px; box-shadow: 0 12px 40px #000a; font-size: 13px; }

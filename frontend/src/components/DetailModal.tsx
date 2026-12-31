@@ -370,6 +370,7 @@ export function DetailModal({
                           title={d.character ? pretty(d.character) : `Unassigned (${d.status})`}
                         >
                           <span className="bbox-label">
+                            {d.is_master ? "★ " : ""}
                             {d.character ? pretty(d.character) : d.status === "ignored" ? "ignored" : "?"}
                             {d.status === "suggested" ? " ?" : ""}
                           </span>
@@ -1001,16 +1002,31 @@ function DetectionPopover({
   onClose: () => void;
   onAction: (fn: () => Promise<unknown>) => void;
 }) {
+  const notice = useNotice();
   const [name, setName] = useState("");
   const decide = (body: Record<string, unknown>) =>
     onAction(async () => {
       await post(`/api/detections/${detection.id}/decision`, body);
       onClose();
     });
+  const toggleMaster = () =>
+    onAction(async () => {
+      const next = !detection.is_master;
+      await post(`/api/detections/${detection.id}/master`, { is_master: next, rerun: true });
+      notice(
+        next
+          ? "Marked as master reference picture; re-running character images."
+          : "Removed master status; re-running character images.",
+      );
+      onClose();
+    });
   return (
     <div className="popover">
       <div className="popover-head">
-        <b>{detection.character ? pretty(detection.character) : "Unknown character"}</b>
+        <b>
+          {detection.is_master ? "★ " : ""}
+          {detection.character ? pretty(detection.character) : "Unknown character"}
+        </b>
         <span className={`status-pill s-${detection.status}`}>{detection.status}</span>
         <button className="clear" onClick={onClose} aria-label="Close">
           ×
@@ -1019,6 +1035,7 @@ function DetectionPopover({
       <p className="muted">
         {detection.detector === "manual" ? "drawn by hand" : `detector ${((detection.detector_score ?? 0) * 100).toFixed(0)}%`}
         {detection.confidence ? ` · match ${(detection.confidence * 100).toFixed(0)}%` : ""}
+        {detection.is_master ? " · master reference" : ""}
         {detection.weak_label ? ` · WD14 thinks: ${pretty(detection.weak_label)}` : ""}
       </p>
       <TagInput
@@ -1039,6 +1056,15 @@ function DetectionPopover({
         {detection.status === "suggested" && detection.character && (
           <button className="primary" onClick={() => decide({ action: "accept" })}>
             ✓ Yes, {pretty(detection.character)}
+          </button>
+        )}
+        {detection.character_tag_id != null && (
+          <button
+            className="secondary"
+            onClick={toggleMaster}
+            title="Master pictures carry higher weight when recognising this character and trigger a re-run of its images"
+          >
+            {detection.is_master ? "★ Remove master" : "★ Set as master"}
           </button>
         )}
         <button className="secondary" onClick={() => decide({ action: "reject" })} title="Not a character / false detection">

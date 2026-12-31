@@ -768,6 +768,8 @@ type CharacterDetail = {
   series: { id: number; name: string } | null;
   aliases: string[];
   image_count: number;
+  master_count?: number;
+  master_weight?: number;
   suggested: number;
   detections_by_source: Record<string, number>;
   clusters: ClusterItem[];
@@ -811,6 +813,7 @@ export function CharacterPage({ id, onOpen }: { id: number; onOpen: (id: number)
           <h1>{pretty(d.display_name || d.name)}</h1>
           <p>
             {d.image_count.toLocaleString()} images
+            {d.master_count ? ` · ★ ${d.master_count} master (${d.master_weight ?? 5}× weight)` : ""}
             {d.series && (
               <>
                 {" "}
@@ -841,7 +844,12 @@ export function CharacterPage({ id, onOpen }: { id: number; onOpen: (id: number)
           <input placeholder="add alias (JP/EN name)" value={alias} onChange={(e) => setAlias(e.target.value)} />
         </form>
       </div>
-      <CharacterPictures id={id} name={pretty(d.display_name || d.name)} onOpen={onOpen} />
+      <CharacterPictures
+        id={id}
+        name={pretty(d.display_name || d.name)}
+        suggestedCount={d.suggested}
+        onOpen={onOpen}
+      />
       <div className="section-heading small">
         <div>
           <h2>Precision spot-check</h2>
@@ -888,10 +896,24 @@ export function CharacterPage({ id, onOpen }: { id: number; onOpen: (id: number)
 
 // --------------------------------------------------------------------------- a character's pictures
 
-type VerifiedFilter = "all" | "verified" | "unverified";
+type VerifiedFilter = "all" | "master" | "verified" | "unverified" | "suggested";
 type PictureSort = "newest" | "oldest" | "confidence_desc" | "confidence_asc";
-type CharacterPicture = { image: ImageItem; source: string; people: number; verified?: boolean; confidence?: number };
+type CharacterPicture = {
+  image: ImageItem;
+  source: string;
+  people: number;
+  verified?: boolean;
+  is_master?: boolean;
+  suggested?: boolean;
+  confidence?: number;
+};
 type PicturePage = { total: number; offset: number; items: CharacterPicture[] };
+type MasterResult = {
+  updated: number;
+  skipped_no_detection: number;
+  master_count: number;
+  job_id: number | null;
+};
 const PICTURE_PAGE = 60;
 const SOURCE_LABEL: Record<string, string> = {
   wd14: "WD14 tag",
@@ -901,8 +923,18 @@ const SOURCE_LABEL: Record<string, string> = {
   import: "imported",
 };
 
-/** Every picture of a character: open one, verify, or move / remove one or a selection. */
-function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onOpen: (id: number) => void }) {
+/** Every picture of a character: open one, review suggestions, set master references, verify, or move / remove. */
+function CharacterPictures({
+  id,
+  name,
+  suggestedCount,
+  onOpen,
+}: {
+  id: number;
+  name: string;
+  suggestedCount: number;
+  onOpen: (id: number) => void;
+}) {
   const qc = useQueryClient();
   const notice = useNotice();
   const safe = useSafeMode();
@@ -912,6 +944,7 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
   const [target, setTarget] = useState("");
   const [deleting, setDeleting] = useState<number[] | null>(null);
   const [focusMove, setFocusMove] = useState(0); // bumping it re-mounts and focuses the input
+  const [rerunJobId, setRerunJobId] = useState<number | null>(null);
   const key = ["character", id, "pictures", verifiedFilter, sort] as const;
   const pictures = useInfiniteQuery({
     queryKey: key,
@@ -923,12 +956,39 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
     initialPageParam: 0,
     getNextPageParam: (page) => (page.offset + page.items.length < page.total ? page.offset + page.items.length : undefined),
   });
+  const rerunJob = useQuery({
+    queryKey: ["character-rerun-job", rerunJobId],
+    queryFn: () => api<Job>(`/api/jobs/${rerunJobId!}`),
+    enabled: rerunJobId !== null,
+    refetchInterval: (query) =>
+      query.state.status === "error" || (query.state.data && JOB_FINISHED.includes(query.state.data.status))
+        ? false
+        : 1500,
+  });
+  useEffect(() => {
+    if (rerunJobId === null || !rerunJob.isError) return;
+    setRerunJobId(null);
+    notice(rerunJob.error?.message || "Could not check re-run job status.");
+  }, [rerunJob.isError, rerunJob.error, rerunJobId, notice]);
+  useEffect(() => {
+    const done = rerunJob.data;
+    if (rerunJobId === null || !done || done.id !== rerunJobId || !JOB_FINISHED.includes(done.status)) return;
+    setRerunJobId(null);
+    if (done.status !== "done") {
+      notice(`Character image re-run did not finish: ${done.error || done.status}`);
+      return;
+    }
+    invalidateAll(qc);
+    notice(`Finished re-running pictures for ${name}.`);
+  }, [rerunJob.data, rerunJobId, qc, notice, name]);
+
   const items = pictures.data?.pages.flatMap((p) => p.items) ?? [];
   const total = pictures.data?.pages[0]?.total ?? 0;
   const shown = items.filter((p) => !(safe.enabled && safe.style === "hide" && ratingAbove(p.image.rating, safe.ceiling)));
 
   const changeFilter = (next: VerifiedFilter) => {
     setVerifiedFilter(next);
+    if (next === "suggested" && sort === "newest") setSort("confidence_desc");
     setSelected(new Set());
   };
   const changeSort = (next: PictureSort) => {
@@ -952,7 +1012,8 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
   });
 
   const verify = useMutation({
-    mutationFn: (ids: number[]) => post<{ verified: number }>(`/api/characters/${id}/images/verify`, { image_ids: ids }),
+    mutationFn: (ids: number[]) =>
+      post<{ verified: number; job_id?: number | null }>(`/api/characters/${id}/images/verify`, { image_ids: ids }),
     onSuccess: (r, ids) => {
       if (verifiedFilter === "unverified") {
         dropPictures(ids);
@@ -974,8 +1035,94 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
         void qc.invalidateQueries({ queryKey: ["character", id] });
         void qc.invalidateQueries({ queryKey: ["image"] });
       }
+      if (r.job_id) setRerunJobId(r.job_id);
       const what = r.verified === 1 ? "1 picture" : `${r.verified} pictures`;
-      notice(`Verified ${what} as ${name}.`);
+      notice(`Verified ${what} as ${name}.${r.job_id ? " Searching for suggestions…" : ""}`);
+    },
+    onError: (e) => notice(e.message),
+  });
+
+  const acceptSuggestions = useMutation({
+    mutationFn: (ids: number[]) =>
+      post<{ accepted: number; job_id?: number | null }>(`/api/characters/${id}/images/suggestions/accept`, {
+        image_ids: ids,
+      }),
+    onSuccess: (r, ids) => {
+      dropPictures(ids);
+      if (r.job_id) setRerunJobId(r.job_id);
+      const what = r.accepted === 1 ? "1 suggestion" : `${r.accepted} suggestions`;
+      notice(`Accepted ${what} as ${name}.`);
+    },
+    onError: (e) => notice(e.message),
+  });
+
+  const setMaster = useMutation({
+    mutationFn: ({ ids, isMaster }: { ids: number[]; isMaster: boolean }) =>
+      post<MasterResult>(`/api/characters/${id}/images/master`, {
+        image_ids: ids,
+        is_master: isMaster,
+        rerun: true,
+      }),
+    onSuccess: (r, { ids, isMaster }) => {
+      if (r.updated > 0) {
+        if (
+          (isMaster && (verifiedFilter === "unverified" || verifiedFilter === "suggested")) ||
+          (!isMaster && verifiedFilter === "master")
+        ) {
+          dropPictures(ids);
+        } else {
+          const done = new Set(ids);
+          qc.setQueryData<InfiniteData<PicturePage>>(key, (data) => {
+            if (!data) return data;
+            return {
+              ...data,
+              pages: data.pages.map((p) => ({
+                ...p,
+                items: p.items.map((item) =>
+                  done.has(item.image.id)
+                    ? {
+                        ...item,
+                        is_master: isMaster,
+                        verified: isMaster ? true : item.verified,
+                        source: isMaster ? "manual" : item.source,
+                        confidence: isMaster ? 1 : item.confidence,
+                      }
+                    : item,
+                ),
+              })),
+            };
+          });
+          setSelected(new Set());
+          void qc.invalidateQueries({ queryKey: ["character", id] });
+          void qc.invalidateQueries({ queryKey: ["image"] });
+        }
+      }
+      if (r.job_id) setRerunJobId(r.job_id);
+      const what = r.updated === 1 ? "1 picture" : `${r.updated} pictures`;
+      const skippedNote = r.skipped_no_detection
+        ? ` (${r.skipped_no_detection} had no face/person crop for ${name})`
+        : "";
+      const rerunNote = r.job_id ? " Re-running character images…" : "";
+      if (r.updated === 0 && r.skipped_no_detection > 0) {
+        notice(`No face/person crop found for ${name} on the selected picture(s); draw a box on the image first.`);
+      } else {
+        notice(
+          isMaster
+            ? `Marked ${what} as master for ${name}${skippedNote}.${rerunNote}`
+            : `Removed master status from ${what}${skippedNote}.${rerunNote}`,
+        );
+      }
+    },
+    onError: (e) => notice(e.message),
+  });
+
+  const rerun = useMutation({
+    mutationFn: () => post<{ job_id: number | null }>(`/api/characters/${id}/recheck`),
+    onSuccess: (r) => {
+      if (r.job_id) {
+        setRerunJobId(r.job_id);
+        notice(`Re-running pictures for ${name}…`);
+      }
     },
     onError: (e) => notice(e.message),
   });
@@ -1000,9 +1147,18 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
   const unverifiedSelected = shown
     .filter((p) => selected.has(p.image.id) && !(p.verified ?? p.source === "manual"))
     .map((p) => p.image.id);
+  const nonMasterSelected = shown
+    .filter((p) => selected.has(p.image.id) && !p.is_master)
+    .map((p) => p.image.id);
+  const masterSelected = shown
+    .filter((p) => selected.has(p.image.id) && Boolean(p.is_master))
+    .map((p) => p.image.id);
   const moveTo = (to: string) => {
     if (to.trim() && ids.length) move.mutate({ ids, to: to.trim() });
   };
+  const rerunState = rerunJob.data?.id === rerunJobId ? rerunJob.data?.status : undefined;
+  const rerunLabel =
+    rerunJobId === null ? "↻ Re-run images" : rerunState === "running" ? "Re-running…" : "Queued…";
 
   return (
     <>
@@ -1010,7 +1166,7 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
         <div>
           <h2>Pictures ({total.toLocaleString()})</h2>
           <p className="muted">
-            Click a picture to open it. Tick pictures (or Ctrl-click; Shift-click ticks everything in between) to verify, move them to another character, or remove them from {name}.
+            Click a picture to open it. Mark ★ Master pictures to give them higher weight during recognition — applying master pictures automatically re-runs {name}&apos;s images to check if they still match.
           </p>
         </div>
       </div>
@@ -1023,6 +1179,14 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
             onClick={() => changeFilter("all")}
           >
             All
+          </button>
+          <button
+            type="button"
+            className={verifiedFilter === "master" ? "on" : ""}
+            aria-pressed={verifiedFilter === "master"}
+            onClick={() => changeFilter("master")}
+          >
+            ★ Master
           </button>
           <button
             type="button"
@@ -1040,8 +1204,25 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
           >
             Unverified
           </button>
+          <button
+            type="button"
+            className={verifiedFilter === "suggested" ? "on" : ""}
+            aria-pressed={verifiedFilter === "suggested"}
+            onClick={() => changeFilter("suggested")}
+          >
+            Suggestions{suggestedCount > 0 ? ` (${suggestedCount.toLocaleString()})` : ""}
+          </button>
         </div>
         <span className="spacer" />
+        <button
+          type="button"
+          className="secondary"
+          disabled={rerun.isPending || rerunJobId !== null}
+          onClick={() => rerun.mutate()}
+          title={`Re-evaluate ${name}'s unverified pictures against its current master and confirmed references`}
+        >
+          {rerunLabel}
+        </button>
         <label className="muted sort-control">
           Sort{" "}
           <select
@@ -1058,22 +1239,32 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
       </div>
       {!pictures.isLoading && !items.length && (
         <p className="muted">
-          {verifiedFilter === "verified"
-            ? `No manually verified pictures of ${name} yet.`
-            : verifiedFilter === "unverified"
-              ? `Every picture of ${name} has been manually verified.`
-              : `No pictures are tagged as ${name} yet.`}
+          {verifiedFilter === "suggested"
+            ? `No suggestions for ${name} yet. Verify pictures, mark ★ Master references, or click ↻ Re-run images to search unverified pictures across your library.`
+            : verifiedFilter === "master"
+              ? `No master pictures set for ${name} yet. Click ★ on clear reference pictures to boost recognition accuracy.`
+              : verifiedFilter === "verified"
+                ? `No manually verified pictures of ${name} yet.`
+                : verifiedFilter === "unverified"
+                  ? `Every picture of ${name} has been manually verified.`
+                  : `No pictures are tagged as ${name} yet.`}
         </p>
       )}
       <div className="simple-grid character-pictures" onMouseDown={noShiftTextSelect}>
-        {shown.map(({ image, source, people, verified, confidence }) => {
+        {shown.map(({ image, source, people, verified, is_master, suggested, confidence }) => {
           const on = selected.has(image.id);
-          const isVerified = verified ?? source === "manual";
+          const isSuggested = Boolean(suggested) || verifiedFilter === "suggested";
+          const isMaster = !isSuggested && Boolean(is_master);
+          const isVerified = !isSuggested && (verified ?? source === "manual");
           const hidden = safe.enabled && ratingAbove(image.rating, safe.ceiling);
           const hideImg = hidden && safe.style === "hide";
           const confLabel = confidence != null ? ` · ${Math.round(confidence * 100)}%` : "";
           return (
-            <div className={`art-card char-pic${on ? " selected" : ""}`} key={image.id} data-testid="character-picture">
+            <div
+              className={`art-card char-pic${on ? " selected" : ""}${isMaster ? " is-master" : ""}`}
+              key={image.id}
+              data-testid="character-picture"
+            >
               <button
                 className="char-pic-open"
                 title={image.path ?? `Image ${image.id}`}
@@ -1095,7 +1286,11 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
                 {on ? "✓" : ""}
               </button>
               <span className="image-meta">
-                {isVerified ? (
+                {isSuggested ? (
+                  <span>Suggested{confLabel}</span>
+                ) : isMaster ? (
+                  <span className="master-tag">★ Master</span>
+                ) : isVerified ? (
                   <span className="verified-tag">✓ Verified</span>
                 ) : (
                   <span>
@@ -1106,16 +1301,46 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
                 <span>{people ? `👤${people}` : ""}</span>
               </span>
               <div className="char-pic-actions">
-                {!isVerified && (
+                <button
+                  className={`secondary master${isMaster ? " on" : ""}`}
+                  title={
+                    isMaster
+                      ? `Remove master status from picture ${image.id} and re-run ${name}'s images`
+                      : `Set picture ${image.id} as a master reference for ${name} (higher weight) and re-run images`
+                  }
+                  aria-label={
+                    isMaster
+                      ? `Remove master status from picture ${image.id}`
+                      : `Set picture ${image.id} as master for ${name}`
+                  }
+                  aria-pressed={isMaster}
+                  disabled={setMaster.isPending}
+                  onClick={() => setMaster.mutate({ ids: [image.id], isMaster: !isMaster })}
+                >
+                  ★
+                </button>
+                {isSuggested ? (
                   <button
                     className="secondary verify"
-                    title={`Mark ${name} as manually verified on this picture`}
-                    aria-label={`Verify picture ${image.id} as ${name}`}
-                    disabled={verify.isPending}
-                    onClick={() => verify.mutate([image.id])}
+                    title={`Accept suggestion and tag picture ${image.id} as ${name}`}
+                    aria-label={`Accept suggestion ${image.id} as ${name}`}
+                    disabled={acceptSuggestions.isPending}
+                    onClick={() => acceptSuggestions.mutate([image.id])}
                   >
                     ✓
                   </button>
+                ) : (
+                  !isVerified && (
+                    <button
+                      className="secondary verify"
+                      title={`Mark ${name} as manually verified on this picture`}
+                      aria-label={`Verify picture ${image.id} as ${name}`}
+                      disabled={verify.isPending}
+                      onClick={() => verify.mutate([image.id])}
+                    >
+                      ✓
+                    </button>
+                  )
                 )}
                 <button
                   className="secondary"
@@ -1154,17 +1379,54 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
           <button className="link" onClick={() => setSelected(new Set())}>
             Clear
           </button>
-          {unverifiedSelected.length > 0 && (
+          {nonMasterSelected.length > 0 && (
             <>
               <span className="sep" />
               <button
                 className="primary"
-                disabled={verify.isPending}
-                onClick={() => verify.mutate(unverifiedSelected)}
+                disabled={setMaster.isPending}
+                onClick={() => setMaster.mutate({ ids: nonMasterSelected, isMaster: true })}
               >
-                ✓ Verify {unverifiedSelected.length}
+                ★ Set master ({nonMasterSelected.length})
               </button>
             </>
+          )}
+          {masterSelected.length > 0 && (
+            <>
+              <span className="sep" />
+              <button
+                className="secondary"
+                disabled={setMaster.isPending}
+                onClick={() => setMaster.mutate({ ids: masterSelected, isMaster: false })}
+              >
+                Remove master ({masterSelected.length})
+              </button>
+            </>
+          )}
+          {verifiedFilter === "suggested" ? (
+            <>
+              <span className="sep" />
+              <button
+                className="primary"
+                disabled={acceptSuggestions.isPending}
+                onClick={() => acceptSuggestions.mutate(ids)}
+              >
+                ✓ Accept {ids.length}
+              </button>
+            </>
+          ) : (
+            unverifiedSelected.length > 0 && (
+              <>
+                <span className="sep" />
+                <button
+                  className="primary"
+                  disabled={verify.isPending}
+                  onClick={() => verify.mutate(unverifiedSelected)}
+                >
+                  ✓ Verify {unverifiedSelected.length}
+                </button>
+              </>
+            )
           )}
           <span className="sep" />
           <TagInput

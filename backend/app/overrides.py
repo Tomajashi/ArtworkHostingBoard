@@ -46,6 +46,7 @@ NUMERIC_KEYS: dict[str, tuple[str, float | None, float | None]] = {
     "assign_confirm_sim": ("float", 0.0, 1.0),
     "assign_suggest_sim": ("float", 0.0, 1.0),
     "knn_k": ("int", 1, 100),
+    "master_weight": ("float", 1.0, 20.0),
     "weak_label_min_sim": ("float", 0.0, 1.0),
     "auto_accept_confidence": ("float", 0.0, 1.0),
     "worker_throttle_ms": ("int", 0, 60000),
