@@ -284,7 +284,7 @@ def test_verify_character_images_and_accept_decision(client, session):
     # Manually verify one picture directly
     r = client.post(f"/api/characters/{alice.id}/images/verify", json={"image_ids": [images[0].id]})
     assert r.status_code == 200, r.text
-    assert r.json() == {"verified": 1}
+    assert r.json()["verified"] == 1
 
     # Accept the suggested detection via review decision: also counts as manually verified
     acc = client.post(f"/api/detections/{sug_det.id}/decision", json={"action": "accept"})

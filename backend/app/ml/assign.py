@@ -52,6 +52,12 @@ class RecheckCharacterStats:
 
 
 @dataclass
+class CharacterSuggestionStats:
+    considered: int = 0
+    suggested: int = 0
+
+
+@dataclass
 class NamedCluster:
     cluster_id: int
     tag_id: int
@@ -600,6 +606,198 @@ def recheck_character(
     return stats
 
 
+def find_character_suggestions(
+    session: Session,
+    embedder: Embedder,
+    tag_id: int,
+    *,
+    batch_size: int = 500,
+    job=None,
+) -> CharacterSuggestionStats:
+    """Search unverified detections across the library for possible matches of one character.
+
+    Skips images that already have ``tag_id`` confirmed or rejected, skips any detection
+    that is confirmed/rejected/ignored, and skips images whose people are all already
+    manually verified. Matching detections are marked ``suggested`` so they appear in the
+    character's Suggestions tab.
+    """
+    from app.pipeline import queue
+    from app.pipeline.tags import rejected_pairs, sync_character_tags
+
+    stats = CharacterSuggestionStats()
+    targets = [t for t in named_clusters(session) if t.tag_id == tag_id]
+    if not targets:
+        return stats
+
+    _confirm, suggest, use_diff = _thresholds(embedder)
+    target_feats = np.asarray([t.centroid for t in targets], dtype=np.float32)
+    norm_t = target_feats / (np.linalg.norm(target_feats, axis=1, keepdims=True) + 1e-9)
+
+    already_applied = (
+        select(ImageTag.id)
+        .where(
+            ImageTag.image_id == Detection.image_id,
+            ImageTag.tag_id == tag_id,
+            ImageTag.status.in_([TagStatus.confirmed, TagStatus.rejected]),
+        )
+        .exists()
+    )
+
+    base_where = (
+        Detection.embedding.isnot(None),
+        Detection.status.in_([DetectionStatus.unassigned, DetectionStatus.suggested]),
+        Image.trashed_at.is_(None),
+        ~already_applied,
+    )
+    total = int(
+        session.execute(
+            select(func.count())
+            .select_from(Detection)
+            .join(Image, Image.id == Detection.image_id)
+            .where(*base_where)
+        ).scalar_one()
+        or 0
+    )
+    if not total:
+        return stats
+
+    after_id = 0
+    done = 0
+    while True:
+        rows = session.execute(
+            select(
+                Detection.id,
+                Detection.embedding,
+                Detection.image_id,
+                Detection.weak_label,
+                Detection.status,
+                Detection.character_tag_id,
+                Detection.confidence,
+            )
+            .join(Image, Image.id == Detection.image_id)
+            .where(Detection.id > after_id, *base_where)
+            .order_by(Detection.id)
+            .limit(batch_size)
+        ).all()
+        if not rows:
+            break
+        after_id = int(rows[-1][0])
+        stats.considered += len(rows)
+        done += len(rows)
+
+        batch_image_ids = list({int(r[2]) for r in rows})
+        # Skip images that already have manually verified character tags covering all people.
+        manual_counts = dict(
+            session.execute(
+                select(ImageTag.image_id, func.count())
+                .join(Tag, Tag.id == ImageTag.tag_id)
+                .where(
+                    ImageTag.image_id.in_(batch_image_ids),
+                    Tag.category == TagCategory.character,
+                    ImageTag.source == TagSource.manual,
+                    ImageTag.status == TagStatus.confirmed,
+                )
+                .group_by(ImageTag.image_id)
+            ).all()
+        )
+        skip_images: set[int] = set()
+        if manual_counts:
+            live_counts = dict(
+                session.execute(
+                    select(Detection.image_id, func.count())
+                    .where(
+                        Detection.image_id.in_(list(manual_counts)),
+                        Detection.status.notin_(
+                            [DetectionStatus.rejected, DetectionStatus.ignored]
+                        ),
+                    )
+                    .group_by(Detection.image_id)
+                ).all()
+            )
+            for iid, m_cnt in manual_counts.items():
+                if int(m_cnt or 0) >= int(live_counts.get(iid, 0) or 0):
+                    skip_images.add(int(iid))
+
+        rejected = rejected_pairs(session, batch_image_ids)
+        feats = np.asarray([r[1] for r in rows], dtype=np.float32)
+        norm_f = feats / (np.linalg.norm(feats, axis=1, keepdims=True) + 1e-9)
+        cos_dist = 1.0 - (norm_t @ norm_f.T)  # (C, B)
+
+        if use_diff:
+            matrix = embedder.differences(np.vstack([target_feats, feats]))[
+                : len(targets), len(targets) :
+            ]
+        else:
+            matrix = cos_dist
+
+        touched_images: set[int] = set()
+        for i, (det_id, _emb, image_id, weak_label, status, cur_tag_id, cur_conf) in enumerate(
+            rows
+        ):
+            iid = int(image_id)
+            if iid in skip_images or (iid, tag_id) in rejected:
+                continue
+            best_idx = int(np.argmin(matrix[:, i]))
+            target = targets[best_idx]
+            score = float(matrix[best_idx, i])
+
+            if target.samples is not None:
+                refined, _conf = score_against(embedder, feats[i], target, use_diff)
+                refined_dist = refined if use_diff else 1.0 - refined
+                score = (
+                    refined_dist if target.master_samples is not None else min(score, refined_dist)
+                )
+            confidence = round(min(max(1.0 - score, 0.0), 1.0), 4)
+
+            if use_diff:
+                is_suggested = score <= suggest
+                if not is_suggested and weak_label and weak_label == target.name:
+                    is_suggested = score <= suggest * 1.25
+            else:
+                similarity = 1.0 - score
+                is_suggested = similarity >= suggest
+                if not is_suggested and weak_label and weak_label == target.name:
+                    is_suggested = similarity >= suggest * 0.8
+
+            if not is_suggested:
+                continue
+            # If already suggested for a different character with higher confidence, keep it.
+            if (
+                status == DetectionStatus.suggested
+                and cur_tag_id not in (None, tag_id)
+                and float(cur_conf or 0.0) >= confidence
+            ):
+                continue
+
+            session.execute(
+                update(Detection)
+                .where(Detection.id == det_id)
+                .values(
+                    cluster_id=target.cluster_id,
+                    character_tag_id=tag_id,
+                    status=DetectionStatus.suggested,
+                    source=TagSource.knn,
+                    confidence=confidence,
+                )
+            )
+            touched_images.add(iid)
+            stats.suggested += 1
+
+        for iid in touched_images:
+            sync_character_tags(session, iid)
+        if job is not None:
+            queue.set_progress(session, job, min(done, total), total)
+        session.commit()
+
+    log.info(
+        "Find suggestions for character %d: %d considered -> %d suggested",
+        tag_id,
+        stats.considered,
+        stats.suggested,
+    )
+    return stats
+
+
 # --------------------------------------------------------------------------- cluster naming
 
 
@@ -928,6 +1126,7 @@ def image_ids_for_tag(session: Session, tag_id: int) -> list[int]:
 
 __all__ = [
     "AssignStats",
+    "CharacterSuggestionStats",
     "Image",
     "RecheckCharacterStats",
     "apply_cluster_name",
@@ -936,6 +1135,7 @@ __all__ = [
     "bulk_accept",
     "calibrate_thresholds",
     "character_stats",
+    "find_character_suggestions",
     "has_named_characters",
     "named_clusters",
     "recheck_character",

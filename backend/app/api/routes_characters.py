@@ -224,6 +224,36 @@ def _master_image_count(session: Session, tag_id: int) -> int:
     )
 
 
+def _suggested_image_count(session: Session, tag_id: int) -> int:
+    return int(
+        session.execute(
+            select(func.count(func.distinct(ImageTag.image_id)))
+            .join(Image, Image.id == ImageTag.image_id)
+            .where(
+                ImageTag.tag_id == tag_id,
+                ImageTag.status == TagStatus.suggested,
+                Image.trashed_at.is_(None),
+            )
+        ).scalar_one()
+        or 0
+    )
+
+
+def _has_character_reference(session: Session, tag_id: int) -> bool:
+    return (
+        session.execute(
+            select(Cluster.id)
+            .where(
+                Cluster.named_tag_id == tag_id,
+                Cluster.state == ClusterState.named,
+                Cluster.centroid.isnot(None),
+            )
+            .limit(1)
+        ).first()
+        is not None
+    )
+
+
 def named_cluster_for(session: Session, tag: Tag) -> Cluster:
     """The character's main cluster (created on demand), where manual crops are filed."""
     cluster = session.execute(
@@ -1010,16 +1040,7 @@ def character_detail(session: Db, tag_id: int):
         "detections_by_source": {
             (k.value if hasattr(k, "value") else str(k)): int(v) for k, v in by_source.items()
         },
-        "suggested": int(
-            session.execute(
-                select(func.count())
-                .select_from(Detection)
-                .where(
-                    Detection.character_tag_id == tag_id,
-                    Detection.status == DetectionStatus.suggested,
-                )
-            ).scalar_one()
-        ),
+        "suggested": _suggested_image_count(session, tag_id),
         "clusters": clusters,
     }
 
@@ -1055,17 +1076,21 @@ def character_images(
     tag_id: int,
     limit: Annotated[int, Query(ge=1, le=500)] = 120,
     offset: Annotated[int, Query(ge=0)] = 0,
-    verified: Annotated[str, Query(description="all|master|verified|unverified")] = "all",
+    verified: Annotated[str, Query(description="all|master|verified|unverified|suggested")] = "all",
     sort: Annotated[str, Query(description="newest|oldest|confidence_desc|confidence_asc")] = (
         "newest"
     ),
 ):
-    """Every picture tagged as this character, with optional verification/master filter and sort."""
-    if verified not in ("all", "master", "verified", "unverified"):
+    """Every picture tagged (or suggested) as this character, with filter and sort."""
+    if verified not in ("all", "master", "verified", "unverified", "suggested"):
         raise HTTPException(status_code=400, detail=f"unknown verified filter {verified!r}")
     if sort not in ("newest", "oldest", "confidence_desc", "confidence_asc"):
         raise HTTPException(status_code=400, detail=f"unknown sort {sort!r}")
     get_character_or_404(session, tag_id)
+
+    is_suggestions = verified == "suggested"
+    target_det_status = DetectionStatus.suggested if is_suggestions else DetectionStatus.confirmed
+    target_tag_status = TagStatus.suggested if is_suggestions else TagStatus.confirmed
 
     det_stats = (
         select(
@@ -1073,7 +1098,7 @@ def character_images(
             func.count().label("people"),
             func.max(
                 case(
-                    (Detection.status == DetectionStatus.confirmed, Detection.confidence),
+                    (Detection.status == target_det_status, Detection.confidence),
                     else_=None,
                 )
             ).label("det_confidence"),
@@ -1110,7 +1135,7 @@ def character_images(
         | is_master_expr
     )
     confidence_expr = case(
-        (is_verified_expr, 1.0),
+        (is_verified_expr & (ImageTag.status == TagStatus.confirmed), 1.0),
         (
             ImageTag.source.in_([TagSource.knn, TagSource.cluster]),
             func.coalesce(det_stats.c.det_confidence, ImageTag.confidence, 0.0),
@@ -1136,7 +1161,7 @@ def character_images(
         .outerjoin(det_stats, det_stats.c.image_id == ImageTag.image_id)
         .where(
             ImageTag.tag_id == tag_id,
-            ImageTag.status == TagStatus.confirmed,
+            ImageTag.status == target_tag_status,
             Image.trashed_at.is_(None),
         )
     )
@@ -1175,8 +1200,9 @@ def character_images(
             "image": image_out(images[int(r.image_id)]),
             "source": r.source.value if hasattr(r.source, "value") else str(r.source),
             "people": int(r.people or 0),
-            "verified": bool(r.verified),
-            "is_master": bool(r.is_master),
+            "verified": False if is_suggestions else bool(r.verified),
+            "is_master": False if is_suggestions else bool(r.is_master),
+            "suggested": is_suggestions,
             "confidence": round(float(r.confidence or 0.0), 4),
         }
         for r in rows
@@ -1298,21 +1324,9 @@ def set_character_master_images(session: Db, tag_id: int, payload: MasterImagesI
 
 @router.post("/api/characters/{tag_id}/recheck")
 def recheck_character_images(session: Db, tag_id: int):
-    """Re-run recognition on this character's images and pending pool using current references."""
+    """Re-run recognition on this character's images and search unverified ones for suggestions."""
     tag = get_character_or_404(session, tag_id)
-    has_cluster = (
-        session.execute(
-            select(Cluster.id)
-            .where(
-                Cluster.named_tag_id == tag.id,
-                Cluster.state == ClusterState.named,
-                Cluster.centroid.isnot(None),
-            )
-            .limit(1)
-        ).first()
-        is not None
-    )
-    if not has_cluster:
+    if not _has_character_reference(session, tag.id):
         raise HTTPException(
             status_code=409,
             detail=(
@@ -1325,10 +1339,72 @@ def recheck_character_images(session: Db, tag_id: int):
     return {"job_id": job_id}
 
 
+@router.post("/api/characters/{tag_id}/images/suggestions/accept")
+def accept_character_suggestions(session: Db, tag_id: int, payload: VerifyImagesInput):
+    """Accept suggested pictures for this character, confirming their detections and tags."""
+    tag = get_character_or_404(session, tag_id)
+    unique_ids = list(dict.fromkeys(int(i) for i in payload.image_ids))
+    accepted = 0
+    touched_clusters: set[int] = set()
+    default_cluster: Cluster | None = None
+
+    for image_id in unique_ids:
+        if session.get(Image, image_id) is None:
+            continue
+        dets = (
+            session.execute(
+                select(Detection).where(
+                    Detection.image_id == image_id,
+                    Detection.character_tag_id == tag.id,
+                    Detection.status == DetectionStatus.suggested,
+                )
+            )
+            .scalars()
+            .all()
+        )
+        img_tag = session.execute(
+            select(ImageTag).where(
+                ImageTag.image_id == image_id,
+                ImageTag.tag_id == tag.id,
+                ImageTag.status == TagStatus.suggested,
+            )
+        ).scalar_one_or_none()
+        if not dets and img_tag is None:
+            continue
+        for d in dets:
+            old_cid = d.cluster_id
+            current_cluster = session.get(Cluster, old_cid) if old_cid else None
+            if current_cluster is None or current_cluster.named_tag_id != tag.id:
+                if default_cluster is None:
+                    default_cluster = named_cluster_for(session, tag)
+                d.cluster_id = default_cluster.id
+            d.status = DetectionStatus.confirmed
+            d.source = TagSource.manual
+            d.confidence = 1.0
+            if old_cid:
+                touched_clusters.add(int(old_cid))
+            if d.cluster_id:
+                touched_clusters.add(int(d.cluster_id))
+        set_manual_tag(session, image_id, tag)
+        session.flush()
+        sync_character_tags(session, image_id)
+        accepted += 1
+
+    for cid in sorted(touched_clusters):
+        recompute_centroid(session, cid, commit=False)
+    job_id = (
+        queue_character_recheck(session, tag, f"accepted suggestions for {tag.name}")
+        if accepted > 0 and _has_character_reference(session, tag.id)
+        else None
+    )
+    session.commit()
+    return {"accepted": accepted, "job_id": job_id}
+
+
 @router.post("/api/characters/{tag_id}/images/verify")
 def verify_character_images(session: Db, tag_id: int, payload: VerifyImagesInput):
-    """Mark tagged pictures of this character as manually verified."""
-    get_character_or_404(session, tag_id)
+    """Mark tagged pictures of this character as manually verified and search for suggestions."""
+    tag = get_character_or_404(session, tag_id)
     matched_ids = list(
         session.execute(
             select(ImageTag.image_id).where(
@@ -1338,6 +1414,7 @@ def verify_character_images(session: Db, tag_id: int, payload: VerifyImagesInput
             )
         ).scalars()
     )
+    job_id: int | None = None
     if matched_ids:
         session.execute(
             update(ImageTag)
@@ -1357,8 +1434,11 @@ def verify_character_images(session: Db, tag_id: int, payload: VerifyImagesInput
             )
             .values(source=TagSource.manual, confidence=1.0)
         )
+        session.flush()
+        if _has_character_reference(session, tag.id):
+            job_id = queue_character_recheck(session, tag, f"verified pictures for {tag.name}")
         session.commit()
-    return {"verified": len(matched_ids)}
+    return {"verified": len(matched_ids), "job_id": job_id}
 
 
 @router.post("/api/characters/{tag_id}/images/move")

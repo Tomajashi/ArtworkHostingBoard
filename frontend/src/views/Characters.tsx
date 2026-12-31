@@ -844,7 +844,12 @@ export function CharacterPage({ id, onOpen }: { id: number; onOpen: (id: number)
           <input placeholder="add alias (JP/EN name)" value={alias} onChange={(e) => setAlias(e.target.value)} />
         </form>
       </div>
-      <CharacterPictures id={id} name={pretty(d.display_name || d.name)} onOpen={onOpen} />
+      <CharacterPictures
+        id={id}
+        name={pretty(d.display_name || d.name)}
+        suggestedCount={d.suggested}
+        onOpen={onOpen}
+      />
       <div className="section-heading small">
         <div>
           <h2>Precision spot-check</h2>
@@ -891,7 +896,7 @@ export function CharacterPage({ id, onOpen }: { id: number; onOpen: (id: number)
 
 // --------------------------------------------------------------------------- a character's pictures
 
-type VerifiedFilter = "all" | "master" | "verified" | "unverified";
+type VerifiedFilter = "all" | "master" | "verified" | "unverified" | "suggested";
 type PictureSort = "newest" | "oldest" | "confidence_desc" | "confidence_asc";
 type CharacterPicture = {
   image: ImageItem;
@@ -899,6 +904,7 @@ type CharacterPicture = {
   people: number;
   verified?: boolean;
   is_master?: boolean;
+  suggested?: boolean;
   confidence?: number;
 };
 type PicturePage = { total: number; offset: number; items: CharacterPicture[] };
@@ -917,8 +923,18 @@ const SOURCE_LABEL: Record<string, string> = {
   import: "imported",
 };
 
-/** Every picture of a character: open one, set master references, verify, or move / remove. */
-function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onOpen: (id: number) => void }) {
+/** Every picture of a character: open one, review suggestions, set master references, verify, or move / remove. */
+function CharacterPictures({
+  id,
+  name,
+  suggestedCount,
+  onOpen,
+}: {
+  id: number;
+  name: string;
+  suggestedCount: number;
+  onOpen: (id: number) => void;
+}) {
   const qc = useQueryClient();
   const notice = useNotice();
   const safe = useSafeMode();
@@ -972,6 +988,7 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
 
   const changeFilter = (next: VerifiedFilter) => {
     setVerifiedFilter(next);
+    if (next === "suggested" && sort === "newest") setSort("confidence_desc");
     setSelected(new Set());
   };
   const changeSort = (next: PictureSort) => {
@@ -995,7 +1012,8 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
   });
 
   const verify = useMutation({
-    mutationFn: (ids: number[]) => post<{ verified: number }>(`/api/characters/${id}/images/verify`, { image_ids: ids }),
+    mutationFn: (ids: number[]) =>
+      post<{ verified: number; job_id?: number | null }>(`/api/characters/${id}/images/verify`, { image_ids: ids }),
     onSuccess: (r, ids) => {
       if (verifiedFilter === "unverified") {
         dropPictures(ids);
@@ -1017,8 +1035,23 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
         void qc.invalidateQueries({ queryKey: ["character", id] });
         void qc.invalidateQueries({ queryKey: ["image"] });
       }
+      if (r.job_id) setRerunJobId(r.job_id);
       const what = r.verified === 1 ? "1 picture" : `${r.verified} pictures`;
-      notice(`Verified ${what} as ${name}.`);
+      notice(`Verified ${what} as ${name}.${r.job_id ? " Searching for suggestions…" : ""}`);
+    },
+    onError: (e) => notice(e.message),
+  });
+
+  const acceptSuggestions = useMutation({
+    mutationFn: (ids: number[]) =>
+      post<{ accepted: number; job_id?: number | null }>(`/api/characters/${id}/images/suggestions/accept`, {
+        image_ids: ids,
+      }),
+    onSuccess: (r, ids) => {
+      dropPictures(ids);
+      if (r.job_id) setRerunJobId(r.job_id);
+      const what = r.accepted === 1 ? "1 suggestion" : `${r.accepted} suggestions`;
+      notice(`Accepted ${what} as ${name}.`);
     },
     onError: (e) => notice(e.message),
   });
@@ -1032,7 +1065,10 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
       }),
     onSuccess: (r, { ids, isMaster }) => {
       if (r.updated > 0) {
-        if ((isMaster && verifiedFilter === "unverified") || (!isMaster && verifiedFilter === "master")) {
+        if (
+          (isMaster && (verifiedFilter === "unverified" || verifiedFilter === "suggested")) ||
+          (!isMaster && verifiedFilter === "master")
+        ) {
           dropPictures(ids);
         } else {
           const done = new Set(ids);
@@ -1168,6 +1204,14 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
           >
             Unverified
           </button>
+          <button
+            type="button"
+            className={verifiedFilter === "suggested" ? "on" : ""}
+            aria-pressed={verifiedFilter === "suggested"}
+            onClick={() => changeFilter("suggested")}
+          >
+            Suggestions{suggestedCount > 0 ? ` (${suggestedCount.toLocaleString()})` : ""}
+          </button>
         </div>
         <span className="spacer" />
         <button
@@ -1195,20 +1239,23 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
       </div>
       {!pictures.isLoading && !items.length && (
         <p className="muted">
-          {verifiedFilter === "master"
-            ? `No master pictures set for ${name} yet. Click ★ on clear reference pictures to boost recognition accuracy.`
-            : verifiedFilter === "verified"
-              ? `No manually verified pictures of ${name} yet.`
-              : verifiedFilter === "unverified"
-                ? `Every picture of ${name} has been manually verified.`
-                : `No pictures are tagged as ${name} yet.`}
+          {verifiedFilter === "suggested"
+            ? `No suggestions for ${name} yet. Verify pictures, mark ★ Master references, or click ↻ Re-run images to search unverified pictures across your library.`
+            : verifiedFilter === "master"
+              ? `No master pictures set for ${name} yet. Click ★ on clear reference pictures to boost recognition accuracy.`
+              : verifiedFilter === "verified"
+                ? `No manually verified pictures of ${name} yet.`
+                : verifiedFilter === "unverified"
+                  ? `Every picture of ${name} has been manually verified.`
+                  : `No pictures are tagged as ${name} yet.`}
         </p>
       )}
       <div className="simple-grid character-pictures" onMouseDown={noShiftTextSelect}>
-        {shown.map(({ image, source, people, verified, is_master, confidence }) => {
+        {shown.map(({ image, source, people, verified, is_master, suggested, confidence }) => {
           const on = selected.has(image.id);
-          const isMaster = Boolean(is_master);
-          const isVerified = verified ?? source === "manual";
+          const isSuggested = Boolean(suggested) || verifiedFilter === "suggested";
+          const isMaster = !isSuggested && Boolean(is_master);
+          const isVerified = !isSuggested && (verified ?? source === "manual");
           const hidden = safe.enabled && ratingAbove(image.rating, safe.ceiling);
           const hideImg = hidden && safe.style === "hide";
           const confLabel = confidence != null ? ` · ${Math.round(confidence * 100)}%` : "";
@@ -1239,7 +1286,9 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
                 {on ? "✓" : ""}
               </button>
               <span className="image-meta">
-                {isMaster ? (
+                {isSuggested ? (
+                  <span>Suggested{confLabel}</span>
+                ) : isMaster ? (
                   <span className="master-tag">★ Master</span>
                 ) : isVerified ? (
                   <span className="verified-tag">✓ Verified</span>
@@ -1270,16 +1319,28 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
                 >
                   ★
                 </button>
-                {!isVerified && (
+                {isSuggested ? (
                   <button
                     className="secondary verify"
-                    title={`Mark ${name} as manually verified on this picture`}
-                    aria-label={`Verify picture ${image.id} as ${name}`}
-                    disabled={verify.isPending}
-                    onClick={() => verify.mutate([image.id])}
+                    title={`Accept suggestion and tag picture ${image.id} as ${name}`}
+                    aria-label={`Accept suggestion ${image.id} as ${name}`}
+                    disabled={acceptSuggestions.isPending}
+                    onClick={() => acceptSuggestions.mutate([image.id])}
                   >
                     ✓
                   </button>
+                ) : (
+                  !isVerified && (
+                    <button
+                      className="secondary verify"
+                      title={`Mark ${name} as manually verified on this picture`}
+                      aria-label={`Verify picture ${image.id} as ${name}`}
+                      disabled={verify.isPending}
+                      onClick={() => verify.mutate([image.id])}
+                    >
+                      ✓
+                    </button>
+                  )
                 )}
                 <button
                   className="secondary"
@@ -1342,17 +1403,30 @@ function CharacterPictures({ id, name, onOpen }: { id: number; name: string; onO
               </button>
             </>
           )}
-          {unverifiedSelected.length > 0 && (
+          {verifiedFilter === "suggested" ? (
             <>
               <span className="sep" />
               <button
                 className="primary"
-                disabled={verify.isPending}
-                onClick={() => verify.mutate(unverifiedSelected)}
+                disabled={acceptSuggestions.isPending}
+                onClick={() => acceptSuggestions.mutate(ids)}
               >
-                ✓ Verify {unverifiedSelected.length}
+                ✓ Accept {ids.length}
               </button>
             </>
+          ) : (
+            unverifiedSelected.length > 0 && (
+              <>
+                <span className="sep" />
+                <button
+                  className="primary"
+                  disabled={verify.isPending}
+                  onClick={() => verify.mutate(unverifiedSelected)}
+                >
+                  ✓ Verify {unverifiedSelected.length}
+                </button>
+              </>
+            )
           )}
           <span className="sep" />
           <TagInput

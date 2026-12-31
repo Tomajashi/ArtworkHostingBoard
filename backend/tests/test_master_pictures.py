@@ -299,10 +299,26 @@ def test_recheck_character_reevaluates_images_and_assigns_pool(client, session, 
         )
     )
 
-    # 6. Unassigned image in pool that matches the master picture (should be picked up!)
+    # 6. Unassigned image in pool that matches the master picture (should land in Suggestions!)
     img_pool = make_image(session, 9306)
     det_pool = _add_det(
         session, img_pool, _unit_vec(10, 12, 0.05), status=DetectionStatus.unassigned
+    )
+
+    # 7. Another image already manually verified as a different character (must NOT be suggested!)
+    other_tag = get_tag(session, "remilia", TagCategory.character)
+    img_other_verified = make_image(session, 9307)
+    _add_det(
+        session, img_other_verified, _unit_vec(10, 13, 0.05), status=DetectionStatus.unassigned
+    )
+    session.add(
+        ImageTag(
+            image_id=img_other_verified.id,
+            tag_id=other_tag.id,
+            source=TagSource.manual,
+            status=TagStatus.confirmed,
+            confidence=1.0,
+        )
     )
     recompute_centroid(session, cluster.id)
 
@@ -342,9 +358,33 @@ def test_recheck_character_reevaluates_images_and_assigns_pool(client, session, 
         .status
         == TagStatus.confirmed
     )
-    # Unassigned pool image matching the master was assigned!
-    assert session.get(Detection, det_pool.id).status == DetectionStatus.confirmed
+    # Unassigned pool image matching the master landed in Suggestions; other-verified was skipped.
+    assert session.get(Detection, det_pool.id).status == DetectionStatus.suggested
     assert session.get(Detection, det_pool.id).character_tag_id == tag.id
+
+    sug_page = client.get(f"/api/characters/{tag.id}/images?verified=suggested").json()
+    assert sug_page["total"] == 1
+    assert sug_page["items"][0]["image"]["id"] == img_pool.id
+    assert sug_page["items"][0]["suggested"] is True
+    assert client.get(f"/api/characters/{tag.id}").json()["suggested"] == 1
+
+    # Accepting the suggestion confirms it and removes it from Suggestions.
+    acc = client.post(
+        f"/api/characters/{tag.id}/images/suggestions/accept",
+        json={"image_ids": [img_pool.id]},
+    )
+    assert acc.status_code == 200, acc.text
+    assert acc.json()["accepted"] == 1
+    assert acc.json()["job_id"] is not None
+    assert client.get(f"/api/characters/{tag.id}/images?verified=suggested").json()["total"] == 0
+    session.expire_all()
+    assert session.get(Detection, det_pool.id).status == DetectionStatus.confirmed
+
+    # Verifying an unverified picture also queues a suggestion search.
+    ver = client.post(f"/api/characters/{tag.id}/images/verify", json={"image_ids": [img_match.id]})
+    assert ver.status_code == 200, ver.text
+    assert ver.json()["verified"] == 1
+    assert ver.json()["job_id"] is not None
 
 
 def test_detection_master_toggle_and_clear_on_undo(client, session):
